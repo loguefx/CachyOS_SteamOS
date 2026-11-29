@@ -97,6 +97,36 @@ def primary_label(kind):
     return dict(pads.CHOICES).get(kind, kind)
 
 
+# Starting points for every game; Quick Access → Performance changes them per
+# game from the couch.
+FPS_CHOICES = (("off", "No limit"), ("30", "30 fps"), ("40", "40 fps"),
+               ("45", "45 fps"), ("60", "60 fps"), ("90", "90 fps"),
+               ("120", "120 fps"))
+FILTER_CHOICES = (("auto", "Linear (gamescope's default)"),
+                  ("fsr", "AMD FSR"), ("nis", "NVIDIA Image Scaling"),
+                  ("pixel", "Pixel art"), ("nearest", "Nearest neighbour"))
+
+
+def _choice(value, choices, default):
+    value = (value or "").strip().lower()
+    return value if value in dict(choices) else default
+
+
+def saved_perf():
+    """(frame limit, upscale filter, overlay on) as the config has them."""
+    config = ccd.read_config()
+    overlay = (config.get("PERF_OVERLAY") or "auto").strip().lower()
+    return (_choice(config.get("FPS_LIMIT"), FPS_CHOICES, "off"),
+            _choice(config.get("UPSCALE_FILTER"), FILTER_CHOICES, "auto"),
+            overlay not in ("off", "no", "0", "false"))
+
+
+def save_perf(fps, upscale, overlay):
+    ccd.update_config({"FPS_LIMIT": _choice(fps, FPS_CHOICES, "off"),
+                       "UPSCALE_FILTER": _choice(upscale, FILTER_CHOICES, "auto"),
+                       "PERF_OVERLAY": "auto" if overlay else "off"})
+
+
 def snapshot_input():
     """Microphones, plus the saved one ("" means the session default)."""
     return ccd.audio_input_choices(), ccd.saved_audio_input_device() or ""
@@ -186,6 +216,15 @@ ONLY_HINT = (
     "Needs the USB helper from ./install.sh or the AUR package. A change "
     "takes effect the next time console mode starts."
 )
+
+PERF_HINT = (
+    "Where every game starts. Quick Access → Performance changes these per "
+    "game from the couch, the way it does on a Steam Deck. The upscaling "
+    "filter is used when a game renders below the TV's resolution. Takes effect "
+    "the next time console mode starts."
+)
+
+OVERLAY_LABEL = "Performance overlay in Quick Access (needs mangohud)"
 
 TILES_HINT = (
     "Adds Discord and Spotify to your Steam library. "
@@ -297,6 +336,32 @@ def run_gtk():
             only_hint.set_max_width_chars(56)
             box.pack_start(only_hint, False, False, 0)
 
+            perf_title = Gtk.Label()
+            perf_title.set_markup("<b>Performance</b>")
+            perf_title.set_xalign(0)
+            box.pack_start(perf_title, False, False, 0)
+            perf_hint = Gtk.Label(label=PERF_HINT)
+            perf_hint.set_line_wrap(True)
+            perf_hint.set_xalign(0)
+            perf_hint.set_max_width_chars(56)
+            box.pack_start(perf_hint, False, False, 0)
+            grid = Gtk.Grid(column_spacing=12, row_spacing=6)
+            self.fps_combo = Gtk.ComboBoxText()
+            for value, label in FPS_CHOICES:
+                self.fps_combo.append(value, label)
+            self.filter_combo = Gtk.ComboBoxText()
+            for value, label in FILTER_CHOICES:
+                self.filter_combo.append(value, label)
+            for row, (text, combo) in enumerate((("Frame limit", self.fps_combo),
+                                                 ("Upscaling", self.filter_combo))):
+                label = Gtk.Label(label=text)
+                label.set_xalign(0)
+                grid.attach(label, 0, row, 1, 1)
+                grid.attach(combo, 1, row, 1, 1)
+            box.pack_start(grid, False, False, 0)
+            self.overlay_check = Gtk.CheckButton(label=OVERLAY_LABEL)
+            box.pack_start(self.overlay_check, False, False, 0)
+
             self.status = Gtk.Label()
             self.status.set_line_wrap(True)
             self.status.set_xalign(0)
@@ -396,6 +461,10 @@ def run_gtk():
                 radio.set_active(kind == saved_kind)
                 self.primary_box.pack_start(radio, False, False, 0)
             self.only_check.set_active(saved_primary_only())
+            fps, upscale, overlay = saved_perf()
+            self.fps_combo.set_active_id(fps)
+            self.filter_combo.set_active_id(upscale)
+            self.overlay_check.set_active(overlay)
 
             if saved:
                 extra = " Console mode is running on the previous display." if console_running() else ""
@@ -450,6 +519,8 @@ def run_gtk():
             save_primary(primary)
             only = self.only_check.get_active()
             save_primary_only(only)
+            save_perf(self.fps_combo.get_active_id(), self.filter_combo.get_active_id(),
+                      self.overlay_check.get_active())
             applied = False
             if audio and console_running():
                 applied = apply_audio_now()
@@ -538,10 +609,33 @@ def run_tk():
                     variable=only_var).pack(anchor="w", pady=(8, 0))
     ttk.Label(frame, text=ONLY_HINT, wraplength=460, justify="left").pack(
         anchor="w", pady=(4, 8))
+    ttk.Label(frame, text="Performance", font=("", 12, "bold")).pack(
+        anchor="w", pady=(8, 0))
+    ttk.Label(frame, text=PERF_HINT, wraplength=460, justify="left").pack(
+        anchor="w", pady=(4, 8))
+    perf_row = ttk.Frame(frame)
+    perf_row.pack(fill="x")
+    fps_labels, filter_labels = dict(FPS_CHOICES), dict(FILTER_CHOICES)
+    fps_var, filter_var, overlay_var = tk.StringVar(), tk.StringVar(), tk.BooleanVar()
+    ttk.Label(perf_row, text="Frame limit").grid(row=0, column=0, sticky="w")
+    ttk.Combobox(perf_row, textvariable=fps_var, state="readonly",
+                 values=[label for _, label in FPS_CHOICES]).grid(row=0, column=1, padx=8, pady=2)
+    ttk.Label(perf_row, text="Upscaling").grid(row=1, column=0, sticky="w")
+    ttk.Combobox(perf_row, textvariable=filter_var, state="readonly",
+                 values=[label for _, label in FILTER_CHOICES]).grid(row=1, column=1, padx=8, pady=2)
+    ttk.Checkbutton(frame, text=OVERLAY_LABEL, variable=overlay_var).pack(
+        anchor="w", pady=(4, 0))
+
+    def value_of(label, choices):
+        return next((value for value, text in choices if text == label), "")
 
     def reload():
         primary_var.set(saved_primary())
         only_var.set(saved_primary_only())
+        fps, upscale, overlay = saved_perf()
+        fps_var.set(fps_labels[fps])
+        filter_var.set(filter_labels[upscale])
+        overlay_var.set(overlay)
         for child in radios.winfo_children():
             child.destroy()
         for child in audio_radios.winfo_children():
@@ -609,6 +703,8 @@ def run_tk():
         save_primary(primary)
         only = bool(only_var.get())
         save_primary_only(only)
+        save_perf(value_of(fps_var.get(), FPS_CHOICES),
+                  value_of(filter_var.get(), FILTER_CHOICES), bool(overlay_var.get()))
         applied = bool(audio and console_running() and apply_audio_now())
         reload()
         hidden = " others hidden." if only else " others left visible."

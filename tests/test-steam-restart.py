@@ -99,6 +99,7 @@ CONSOLE_ENV = {
     "DISABLE_LAYER_MESA_ANTI_LAG": "1",
     "GDK_BACKEND": "x11",
     "QT_QPA_PLATFORM": "xcb",
+    "MANGOHUD_CONFIGFILE": "/run/user/1000/cachy-console/mangohud.conf",
 }
 
 
@@ -267,6 +268,8 @@ check("gamescope's nested-session workarounds are dropped",
       [k for k in ("SDL_VIDEODRIVER", "NODEVICE_SELECT",
                    "DISABLE_LAYER_MESA_ANTI_LAG", "GDK_BACKEND",
                    "QT_QPA_PLATFORM") if k in env], [])
+check("the session's performance overlay settings stay with the session",
+      "MANGOHUD_CONFIGFILE" in env, False)
 check("controllers hidden from console mode are gamepads again",
       "SDL_GAMECONTROLLER_IGNORE_DEVICES" in env, False)
 # The watcher used to preload extest into the desktop client whether or not the

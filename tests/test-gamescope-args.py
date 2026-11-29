@@ -115,6 +115,9 @@ if command -v kreadconfig6 >/dev/null; then
         --key acceptfocus > {state}/wayland-rule-during
 fi
 cat {state}/kscreen-hdr > {state}/hdr-during 2>/dev/null
+if [[ -n "${{MANGOHUD_CONFIGFILE:-}}" ]]; then
+    cat "$MANGOHUD_CONFIGFILE" > {state}/mangohud-during
+fi
 while (( $# )) && [[ "$1" != "--" ]]; do shift; done
 shift
 "$@"
@@ -195,7 +198,7 @@ class World:
 
     def __init__(self, config="", strict_fails=0, answer2=None, flip_after=None,
                  desktop_steam=False, extest_guard=True, pads=False,
-                 wayland=False, hdr="off", kwin_refuses=False):
+                 wayland=False, hdr="off", kwin_refuses=False, mangoapp=False):
         # The SDL backend unless a case is about the Wayland one: these tests
         # run on desks with a real KWin, and nothing here should reach it.
         if not wayland and "BACKEND=" not in config:
@@ -246,6 +249,11 @@ class World:
             path = os.path.join(self.bin, "cachy-console-pads")
             with open(path, "w") as fh:
                 fh.write(PADS)
+            os.chmod(path, 0o755)
+        if mangoapp:
+            path = os.path.join(self.bin, "mangoapp")
+            with open(path, "w") as fh:
+                fh.write("#!/bin/bash\nexit 0\n")
             os.chmod(path, 0o755)
         self.steam_root = os.path.join(self.dir, "steamroot")
         os.makedirs(self.steam_root)
@@ -793,6 +801,57 @@ w.clean()
 w = World("DISPLAY=HDMI-A-1\nHDR=off\n", wayland=True, hdr="on")
 check("HDR=off keeps the session SDR whatever the screen is set to",
       "--hdr-enabled" in w.argv(), False)
+w.clean()
+
+print()
+print("Quick Access → Performance")
+w = World("DISPLAY=HDMI-A-1\n", mangoapp=True)
+argv = w.argv()
+check("with mangohud installed, the performance overlay is started with the session",
+      argv.count("--mangoapp"), 1)
+check("and Steam is told it can drive it, presets and all",
+      [e for e in ("STEAM_USE_MANGOAPP=1", "STEAM_MANGOAPP_PRESETS_SUPPORTED=1")
+       if e in argv], ["STEAM_USE_MANGOAPP=1", "STEAM_MANGOAPP_PRESETS_SUPPORTED=1"])
+check("Steam offers the scaling filters gamescope applies",
+      ("STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1" in argv,
+       "STEAM_GAMESCOPE_NIS_SUPPORTED=1" in argv), (True, True))
+check("and the VRR toggle, since VRR is on",
+      "STEAM_GAMESCOPE_VRR_SUPPORTED=1" in argv, True)
+check("no frame limit or filter is imposed unless asked for",
+      ("--framerate-limit" in argv, "-F" in argv), (False, False))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\n", mangoapp=True)
+w.started()
+check("the overlay starts hidden: its settings file says so before mangoapp reads it",
+      w.read("mangohud-during"), ["no_display"])
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nPERF_OVERLAY=off\n", mangoapp=True)
+argv = w.argv()
+check("PERF_OVERLAY=off leaves the overlay out",
+      ("--mangoapp" in argv, "STEAM_USE_MANGOAPP=1" in argv), (False, False))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nEXTRA_GAMESCOPE_ARGS=--mangoapp\n", mangoapp=True)
+check("an old EXTRA_GAMESCOPE_ARGS=--mangoapp does not start a second overlay",
+      w.argv().count("--mangoapp"), 1)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nFPS_LIMIT=40\nUPSCALE_FILTER=FSR\nVRR=off\n")
+argv = w.argv()
+check("FPS_LIMIT and UPSCALE_FILTER are the session's starting points",
+      (argv[argv.index("--framerate-limit") + 1] if "--framerate-limit" in argv else None,
+       argv[argv.index("-F") + 1] if "-F" in argv else None), ("40", "fsr"))
+check("with VRR off, Steam is not offered a VRR toggle that does nothing",
+      "STEAM_GAMESCOPE_VRR_SUPPORTED=1" in argv, False)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nFPS_LIMIT=fast\nUPSCALE_FILTER=sharp\n")
+argv = w.argv()
+check("values gamescope would not understand are left out rather than passed on",
+      ("--framerate-limit" in argv, "-F" in argv), (False, False))
+check("nor warned about as unknown settings", "unknown setting" in w.output, False)
 w.clean()
 
 print()

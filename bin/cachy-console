@@ -83,6 +83,9 @@ CFG = {
     "STEAM_PAD_AS_XBOX": "on",
     "SHARE_DESK": "on",
     "GAME_FIXES": "on",
+    "PERF_OVERLAY": "auto",
+    "FPS_LIMIT": "off",
+    "UPSCALE_FILTER": "auto",
     "EXTRA_GAMESCOPE_ARGS": "",
 }
 
@@ -543,6 +546,7 @@ SESSION_ONLY_ENV = (
     "SDL_APP_ID", "SDL_VIDEO_X11_WMCLASS",
     "NODEVICE_SELECT", "DISABLE_LAYER_MESA_ANTI_LAG",
     "GDK_BACKEND", "QT_QPA_PLATFORM",
+    "MANGOHUD_CONFIGFILE",
 )
 
 
@@ -826,6 +830,84 @@ def restore_hdr():
         HDR_TURNED_ON = False
 
 
+# ---- Quick Access → Performance -----------------------------------------
+#
+# On a Steam Deck the Performance tab drives gamescope: the frame limit, the
+# scaling filter, VRR, and the overlay's level are all gamescope's, set by Steam
+# through X atoms. Steam only shows the controls a session says it has, by
+# environment variable, so these are the ones SteamOS's own session sets that
+# a nested gamescope genuinely honours. The refresh-rate slider and anything
+# about the panel itself are left out: those need gamescope to own the screen.
+#
+# The overlay is mangoapp, which gamescope starts beside Steam. Steam writes the
+# overlay level to MANGOHUD_CONFIGFILE and mangoapp reads it, so the file has to
+# exist, saying "no_display", before either of them starts -- otherwise the
+# overlay is on at full detail the moment the session opens.
+
+FILTERS = ("linear", "nearest", "fsr", "nis", "pixel", "sgsr")
+
+
+def perf_overlay_wanted():
+    mode = CFG["PERF_OVERLAY"].strip().lower()
+    if mode in ("off", "no", "0", "false"):
+        return False
+    return have("mangoapp") or is_on(mode)
+
+
+def fps_limit():
+    value = CFG["FPS_LIMIT"].strip().lower()
+    return value if value.isdigit() and int(value) > 0 else ""
+
+
+def upscale_filter():
+    value = CFG["UPSCALE_FILTER"].strip().lower()
+    return value if value in FILTERS else ""
+
+
+def mangohud_config_path():
+    return os.path.join(runtime_dir(), "mangohud.conf")
+
+
+def prepare_perf_overlay():
+    if not perf_overlay_wanted():
+        return
+    path = mangohud_config_path()
+    try:
+        os.makedirs(runtime_dir(), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("no_display\n")
+    except OSError:
+        warn("could not write the performance overlay's settings; it may start visible")
+    # Exported, not handed to Steam alone: mangoapp is gamescope's child.
+    os.environ["MANGOHUD_CONFIGFILE"] = path
+
+
+def steam_perf_env(hdr):
+    env = ["STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1",
+           "STEAM_GAMESCOPE_NIS_SUPPORTED=1"]
+    if is_on(CFG["VRR"]):
+        env.append("STEAM_GAMESCOPE_VRR_SUPPORTED=1")
+    if perf_overlay_wanted():
+        env += ["STEAM_USE_MANGOAPP=1",
+                "STEAM_MANGOAPP_PRESETS_SUPPORTED=1",
+                "STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1",
+                "STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1"]
+    # DXVK only presents HDR when asked to, and Steam only offers its HDR
+    # settings in a gamescope that says it can.
+    if hdr:
+        env += ["DXVK_HDR=1", "STEAM_GAMESCOPE_HDR_SUPPORTED=1"]
+    return env
+
+
+def perf_summary():
+    parts = []
+    parts.append("overlay in Quick Access → Performance" if perf_overlay_wanted()
+                 else "no overlay (PERF_OVERLAY=off, or mangohud is not installed)")
+    parts.append(f"frame limit {fps_limit()} fps" if fps_limit() else "no frame limit")
+    parts.append(f"{upscale_filter()} upscaling" if upscale_filter() else "default upscaling")
+    return ", ".join(parts)
+
+
 def gamescope_argv():
     s = SCREEN
     wayland = BACKEND == "wayland"
@@ -874,7 +956,19 @@ def gamescope_argv():
     if is_on(CFG["GRAB_CURSOR"]):
         argv.append("--force-grab-cursor")
 
-    argv += extra_gamescope_args()
+    # Session-wide starting points. Quick Access → Performance changes them per
+    # game from the couch, the way it does on a Deck.
+    if fps_limit():
+        argv += ["--framerate-limit", fps_limit()]
+    if upscale_filter():
+        argv += ["-F", upscale_filter()]
+
+    extra = extra_gamescope_args()
+    # Once only: an EXTRA_GAMESCOPE_ARGS=--mangoapp from before this was built in
+    # would otherwise start two overlays.
+    if perf_overlay_wanted() and "--mangoapp" not in extra:
+        argv.append("--mangoapp")
+    argv += extra
 
     # Steam and games must not inherit the *host* Wayland display. If they do,
     # a Vulkan game creates a swapchain on GNOME/KWin instead of inside
@@ -898,10 +992,7 @@ def gamescope_argv():
     if is_on(CFG["STEAM_PAD_AS_XBOX"]):
         argv.append("PROTON_SPOOF_STEAMINPUT_VIDPID=1")
 
-    # DXVK only presents HDR when asked to, and Steam only offers its HDR
-    # settings in a gamescope that says it can.
-    if hdr:
-        argv += ["DXVK_HDR=1", "STEAM_GAMESCOPE_HDR_SUPPORTED=1"]
+    argv += steam_perf_env(hdr)
 
     # The preload is never exported, because gamescope carries CAP_SYS_NICE for
     # realtime scheduling and file capabilities put a process into glibc's
@@ -1340,6 +1431,7 @@ def dry_run_report(argv):
     say("  " + " ".join(argv))
     say(f"  backend: {backend_summary()}")
     say(f"  HDR: {hdr_summary()}")
+    say(f"  performance: {perf_summary()}")
     say("  HDMI audio:")
     _, route = display_helper("audio-route", "--dry-run")
     indent(route, "    ")
@@ -1493,6 +1585,7 @@ def start_console():
     await_steam_relaunch()
 
     session_environment()
+    prepare_perf_overlay()
     share_desk()
 
     # Ask which screen it is one last time, as late as possible. SDL reads the
@@ -1694,8 +1787,20 @@ SHARE_DESK={SHARE_DESK}
 # something else put there. See them with: cachy-console compat
 GAME_FIXES={GAME_FIXES}
 
+# Quick Access → Performance. "auto" starts the performance overlay (mangoapp,
+# from the mangohud package) hidden, so its level slider works from the couch.
+# Off leaves it out.
+PERF_OVERLAY={PERF_OVERLAY}
+
+# Session-wide starting points; the Performance tab changes them per game.
+# FPS_LIMIT: off, or a frame rate such as 30, 40 or 60.
+# UPSCALE_FILTER: auto (gamescope's linear), fsr, nis, pixel or nearest. Used
+# when a game renders below the screen's resolution. Also in Cachy Console.
+FPS_LIMIT={FPS_LIMIT}
+UPSCALE_FILTER={UPSCALE_FILTER}
+
 # Extra arguments passed straight to gamescope, for anything not covered above.
-# For example: EXTRA_GAMESCOPE_ARGS=--mangoapp
+# For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled
 EXTRA_GAMESCOPE_ARGS={EXTRA_GAMESCOPE_ARGS}
 """
 
@@ -2137,6 +2242,7 @@ def status():
             say(f"  display: {s.connector} (gamescope index {s.index}) at {s.width}x{s.height}@{s.refresh}Hz")
         say(f"  backend: {backend_summary()}")
         say(f"  HDR: {hdr_summary()}")
+        say(f"  performance: {perf_summary()}")
         say("  " + " ".join(argv))
     else:
         warn(RESOLVE_ERROR or "cannot resolve the configured display")

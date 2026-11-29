@@ -492,7 +492,10 @@ VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 | `PRIMARY_ONLY` | `on` | Hide every other controller while that one is connected, so Big Picture and games only see player one. Off for local multiplayer. Needs the USB helper `./install.sh` can grant |
 | `STEAM_PAD_AS_XBOX` | `on` | Show games Steam's controller as an Xbox 360 pad (`045e:028e`) instead of Steam's own virtual pad (`28de:11ff`), which older games that only accept pads they know refuse — Dead Rising 2 among them. Off only for a game that needs to see the real Steam pad |
 | `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch). See them with `cachy-console compat` |
-| `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, e.g. `--mangoapp` |
+| `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
+| `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
+| `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |
+| `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |
 
 ## How it works
 
@@ -530,6 +533,17 @@ Settings. With `HDR=on` it switches HDR on for that screen with
 TV is console mode's screen for that time anyway. A screen that does not report
 HDR is never asked to. When the session is HDR, games are started with
 `DXVK_HDR=1` and Steam is told it can offer its HDR settings.
+
+**Quick Access → Performance.** On a Steam Deck that tab drives gamescope: the
+frame limit, the scaling filter, VRR and the overlay level are all gamescope's,
+set by Steam through X atoms, and a nested gamescope honours them just the same.
+Steam only shows the controls a session says it has, so console mode tells it
+the ones that work here (`STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT`,
+`…_NIS_SUPPORTED`, `…_VRR_SUPPORTED` with VRR on, the mangoapp presets). The
+refresh-rate slider is left out, because that needs gamescope to own the screen.
+The overlay is mangoapp, started by gamescope with `--mangoapp`; Steam writes
+the chosen level to `MANGOHUD_CONFIGFILE`, which console mode creates first
+saying `no_display`, so the overlay opens hidden rather than at full detail.
 
 **Picking the display (SDL backend).** gamescope's `--display-index` is an SDL index, so SDL
 is asked directly rather than any compositor — that is why the same build works
