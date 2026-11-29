@@ -42,6 +42,7 @@ back out of, not a different way to boot the machine.
   cachy-console hide-controllers  hide those from games too (asks for your password)
   cachy-console compat       games with a known controller fix, and whether it is in
   cachy-console decky        Decky Loader in console mode: whether it is in, and how
+  cachy-console screen on|off|status  wake the TV the way console mode does, or put it back
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    enable services, pick a display, queue couch tiles
   cachy-console restart-steam  bring the desktop Steam client back
@@ -93,7 +94,10 @@ CFG = {
 
 # Read by the services, not by us: known, so they are not warned about.
 SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
-                          "AUDIO_NEVER_MUTE", "AUDIO_PIN_VOICE", "MOUSE_LAYOUT_APPS"))
+                          "AUDIO_NEVER_MUTE", "AUDIO_PIN_VOICE", "MOUSE_LAYOUT_APPS",
+                          # Waking the TV: read by cachy-console-display.
+                          "SCREEN_WAKE", "SCREEN_PJLINK", "SCREEN_PJLINK_PASSWORD",
+                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT"))
 
 DRY_RUN = False
 DISPLAY_OVERRIDE = ""
@@ -1258,6 +1262,17 @@ def decky_summary():
     return "on, started with console mode and stopped when it ends"
 
 
+def screen_command(args):
+    action = next((a for a in args if not a.startswith("-")), "status")
+    if action == "on":
+        return run([HELPER_DISPLAY, "screen-wake", wanted_display()]).returncode
+    if action == "off":
+        return run([HELPER_DISPLAY, "screen-sleep"]).returncode
+    if action == "status":
+        return run([HELPER_DISPLAY, "screen-status", wanted_display()]).returncode
+    die(f"screen takes on, off or status, not {action}")
+
+
 def decky_command():
     say("== Decky Loader ==")
     say(f"  {decky_summary()}")
@@ -1608,6 +1623,8 @@ class Session:
         unshare_desk()
         restore_hdr()
         run([HELPER_DISPLAY, "audio-restore"])
+        # The TV, if console mode switched or powered it on.
+        run([HELPER_DISPLAY, "screen-sleep"], stdout=DEVNULL)
         restart_desktop_steam()
 
 
@@ -1663,6 +1680,15 @@ def start_console():
         if not saved or saved == "(none)":
             die("no display saved. Open Console Mode Settings and pick one.\n"
                 "It will not choose a screen for you.")
+
+    # A TV that is off, or switched off in Display Settings, is woken first:
+    # its output switched on, or powered on over PJLink or HDMI-CEC. The
+    # Steam button's watcher has usually done this already; from the menu or a
+    # terminal it has not. Undone on the way out, in back_to_desktop.
+    if not DRY_RUN:
+        rc, woke = display_helper("screen-wake", wanted_display(), merge=True)
+        if rc == 0 and woke and "already on" not in woke:
+            say(woke.splitlines()[-1])
 
     if not resolve_screen():
         die(RESOLVE_ERROR)
@@ -1909,6 +1935,20 @@ UPSCALE_FILTER={UPSCALE_FILTER}
 # couch; with the service running it is already everywhere. Off never starts it.
 # See: cachy-console decky
 DECKY={DECKY}
+
+# Waking the TV. Console mode switches the screen's output on if Display
+# Settings has it off, and a TV or projector with a wake-on-signal setting
+# (Optoma Signal Power On, Epson/BenQ Auto Power On) then powers up by itself;
+# that needs its standby set to Active or Network, not Eco. SCREEN_PJLINK names
+# a projector on the network (address, or address:port) to power on with
+# PJLink; SCREEN_CEC=auto uses a USB-CEC adapter if one is plugged in.
+# SCREEN_OFF_AFTER puts back only what console mode turned on.
+# See: cachy-console screen status
+SCREEN_WAKE=auto
+SCREEN_PJLINK=
+SCREEN_PJLINK_PASSWORD=
+SCREEN_CEC=auto
+SCREEN_OFF_AFTER=on
 
 # Extra arguments passed straight to gamescope, for anything not covered above.
 # For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled
@@ -2329,6 +2369,10 @@ def status():
             say("  nothing pending")
 
     say()
+    say("== waking the TV ==")
+    run([HELPER_DISPLAY, "screen-status"])
+
+    say()
     say("== Decky Loader ==")
     say(f"  {decky_summary()}")
 
@@ -2442,7 +2486,7 @@ def hide_controllers():
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky"))
+                      "decky", "screen"))
 
 
 def exec_helper(name, args=()):
@@ -2454,14 +2498,17 @@ def exec_helper(name, args=()):
 def main(argv):
     global DRY_RUN, DISPLAY_OVERRIDE, HELPER_DISPLAY, BACKEND
     command, args = "start", []
+    chosen = False
     i = 0
     while i < len(argv):
         a = argv[i]
-        if a in ("-h", "--help", "help"):
+        if a in ("-h", "--help", "help") and not chosen:
             print(USAGE)
             return 0
-        if a in COMMANDS:
-            command = a
+        # The first command word is the command; any later one is its argument
+        # (`screen status` is the screen command, not the status report).
+        if a in COMMANDS and not chosen:
+            command, chosen = a, True
         elif a == "--display":
             DISPLAY_OVERRIDE = argv[i + 1] if i + 1 < len(argv) else ""
             i += 1
@@ -2504,6 +2551,8 @@ def main(argv):
         return first_run()
     if command == "decky":
         return decky_command()
+    if command == "screen":
+        return screen_command(args)
     # How cachy-console-watch puts the client back when it, and not this script,
     # is the one left alive after a session.
     if command == "restart-steam":

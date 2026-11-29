@@ -511,6 +511,11 @@ running, in which case that waits until you leave it.
 | `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
 | `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
 | `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |
+| `SCREEN_WAKE` | `auto` | Wake the saved screen when console mode starts: switch its output on, then PJLink or HDMI-CEC if set up. `off` never touches it. See *Turning the TV on* below |
+| `SCREEN_PJLINK` | empty | A networked projector's address (`192.168.1.50`, or with `:port`), powered on and off with PJLink. `SCREEN_PJLINK_PASSWORD` if it has one |
+| `SCREEN_CEC` | `auto` | Use a USB-CEC adapter when one is plugged in (HDMI Link, Anynet+, SimpLink…). `off` never does |
+| `SCREEN_OFF_AFTER` | `on` | Afterwards, put back what console mode turned on. `off` switches the output off but leaves the screen's power alone |
+| `SCREEN_WAKE_WAIT` | `60` | Seconds to wait for a screen powered on over PJLink or CEC to appear |
 | `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
 | `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |
 
@@ -561,6 +566,34 @@ refresh-rate slider is left out, because that needs gamescope to own the screen.
 The overlay is mangoapp, started by gamescope with `--mangoapp`; Steam writes
 the chosen level to `MANGOHUD_CONFIGFILE`, which console mode creates first
 saying `no_display`, so the overlay opens hidden rather than at full detail.
+
+**Turning the TV on.** Console mode can only use a screen the desktop can see,
+so when the Steam button is pressed and the saved screen is not there, it wakes
+it, using whichever of these the screen supports:
+
+1. **The output is switched off in Display Settings** (connected, but not
+   used by the desktop): console mode switches it on, through KWin. A TV or
+   projector with a wake-on-signal setting — Optoma's *Signal Power On*,
+   Epson's and BenQ's *Auto Power On* — then powers up by itself. This needs
+   its standby set to **Active** or **Network**, not **Eco**: in Eco standby the
+   HDMI port is powered down, the PC sees nothing connected, and there is no
+   output to switch on.
+2. **A projector on the network:** set `SCREEN_PJLINK` to its address and
+   console mode sends it PJLink's power-on, then waits for it to warm up.
+   PJLink is the network standard Epson, Optoma, BenQ, Sony, NEC, Panasonic
+   and most other projectors speak. `SCREEN_PJLINK_PASSWORD` if it has one.
+3. **HDMI-CEC** — Optoma's *HDMI Link*, Samsung's *Anynet+*, LG's *SimpLink*,
+   Sony's *Bravia Sync*. PC graphics cards do not carry CEC on their HDMI
+   ports, so this needs a USB-CEC adapter (Pulse-Eight's, driven by
+   `cec-client` from `libcec`, or a kernel `/dev/cec*` device with `cec-ctl`
+   from `v4l-utils`). Used automatically when one is plugged in.
+
+Leaving console mode puts back exactly what it did, and nothing else: the
+output is switched back off, and with `SCREEN_OFF_AFTER=on` a screen it
+powered on over PJLink or CEC goes back to standby. A TV someone else had on is
+never switched off. `cachy-console screen status` shows which of these your
+screen can use; `cachy-console screen on` and `screen off` try them by hand. All
+of it is under *Turning the TV on* in Cachy Console's All settings.
 
 **Decky Loader.** Decky adds plugins to Quick Access, as on a Steam Deck. It
 is a separate program, PluginLoader, that attaches to Steam's interface over

@@ -699,6 +699,11 @@ class Session:
         """
         if not self.display or self.display.lower() == "auto" or self.display.isdigit():
             return False
+        if self._has():
+            return True
+        return self.wake()
+
+    def _has(self):
         try:
             res = subprocess.run(
                 [self.helper, "has", self.display],
@@ -706,6 +711,37 @@ class Session:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return res.returncode == 0
+
+    # Between two tries at waking the screen. The engage loop asks again every
+    # few seconds while Big Picture is up, and a projector should not be sent a
+    # power-on every few seconds while it is warming up from the last one.
+    WAKE_RETRY = 60.0
+
+    def wake(self):
+        """Switch the saved screen on, or power it on, and say so (SCREEN_WAKE).
+
+        The helper does the work and decides what applies: the output switched
+        on in KWin, PJLink for a projector on the network, HDMI-CEC through an
+        adapter. Leaving console mode undoes what it did.
+        """
+        last = getattr(self, "_woke_at", None)
+        if last is not None and time.monotonic() - last < self.WAKE_RETRY:
+            return False
+        self._woke_at = time.monotonic()
+        if self.dry_run:
+            log(f"would wake {self.display}")
+            return False
+        notify("Turning on the TV", f"Console mode is switching {self.display} on.")
+        try:
+            res = subprocess.run([self.helper, "screen-wake", self.display],
+                                 capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            log(f"waking {self.display} took too long")
+            return False
+        detail = (res.stdout + res.stderr).strip()
+        if detail:
+            log(detail)
+        return res.returncode == 0 and self._has()
 
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a

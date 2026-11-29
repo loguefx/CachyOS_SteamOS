@@ -44,9 +44,12 @@ Subcommands:
 import argparse
 import ctypes
 import glob
+import hashlib
 import json
 import os
 import re
+import shutil
+import socket
 import subprocess
 import sys
 import time
@@ -490,6 +493,349 @@ def cmd_kwin_resolve(args):
                           "connector": screen["connector"], "hdr": screen["hdr"]}))
     else:
         print(f"{width} {height} {refresh} {screen['connector']} {screen['hdr']}")
+    return 0
+
+
+# ---- waking the TV ----------------------------------------------------------
+#
+# Console mode can only use a screen the desktop can see. Three ways to get it
+# there, tried in order and each only where it applies:
+#
+#   1. The output is connected but switched off in Display Settings: switch it
+#      on (KWin, through kscreen-doctor). A TV or projector with a wake-on-signal
+#      setting -- Optoma's Signal Power On, Epson's and BenQ's Auto Power On --
+#      then powers up by itself. This needs the screen to keep its HDMI port
+#      alive in standby ("Active" or "Network" standby rather than "Eco"):
+#      powered down, it is not connected at all, and there is nothing to switch.
+#   2. SCREEN_PJLINK names a projector on the network: send it PJLink's power-on.
+#      PJLink is the standard nearly every projector maker speaks.
+#   3. A CEC adapter is present: send the TV CEC's power-on (Optoma calls CEC
+#      HDMI Link; Samsung Anynet+, LG SimpLink, Sony Bravia Sync). Graphics cards do not
+#      carry CEC on their HDMI ports, so this is a USB adapter (Pulse-Eight), or
+#      a kernel CEC device, driven with cec-ctl or libcec's cec-client.
+#
+# After 2 or 3 the screen takes a while to warm up and appear, so it is waited
+# for, and then switched on as in 1 if the desktop has it off. What was done is
+# written down, and leaving console mode undoes exactly that and nothing more:
+# a TV someone else had on is never switched off.
+
+SCREEN_STATE = os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp",
+                            "cachy-console", "screen-wake.json")
+PJLINK_PORT = 4352
+OFF_WORDS = ("off", "no", "0", "false")
+
+
+def _setting(config, key, default):
+    value = (config.get(key) or "").strip()
+    return value or default
+
+
+def screen_wake_enabled(config):
+    return _setting(config, "SCREEN_WAKE", "auto").lower() not in OFF_WORDS
+
+
+def on_kde():
+    return "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+
+
+def kwin_all_outputs():
+    """Every output KWin knows, connected or not, with whether it is on."""
+    try:
+        res = subprocess.run([KSCREEN_DOCTOR, "-j"], capture_output=True,
+                             text=True, timeout=10)
+        outputs = json.loads(res.stdout).get("outputs") or [] if res.returncode == 0 else []
+    except (OSError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
+    return [{"connector": o.get("name") or "", "connected": bool(o.get("connected")),
+             "enabled": bool(o.get("enabled"))} for o in outputs]
+
+
+def screen_state(connector):
+    """'on', 'off' (connected, switched off), 'gone' (not connected), or None
+    when the desktop cannot say -- not KDE, so only SDL's view is available."""
+    if on_kde() and shutil.which(KSCREEN_DOCTOR):
+        outputs = kwin_all_outputs()
+        if outputs is not None:
+            hit = next((o for o in outputs if connectors_match(o["connector"], connector)), None)
+            if hit is None or not hit["connected"]:
+                return "gone"
+            return "on" if hit["enabled"] else "off"
+    try:
+        pick(connector)
+        return "on"
+    except DisplayError:
+        return None
+
+
+def kwin_output_name(connector):
+    outputs = kwin_all_outputs() or []
+    hit = next((o for o in outputs if connectors_match(o["connector"], connector)), None)
+    return hit["connector"] if hit else connector
+
+
+def switch_output(connector, enable):
+    name = kwin_output_name(connector)
+    try:
+        return subprocess.run([KSCREEN_DOCTOR, f"output.{name}.{'enable' if enable else 'disable'}"],
+                              capture_output=True, timeout=15).returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+# -- PJLink -------------------------------------------------------------------
+
+class PJLinkError(Exception):
+    pass
+
+
+PJLINK_ERRORS = {"ERR1": "it does not know that command", "ERR2": "it refused the value",
+                 "ERR3": "it is busy (warming up or cooling down)",
+                 "ERR4": "it reports a fault", "ERRA": "the PJLink password is wrong"}
+
+
+def pjlink_target(config):
+    raw = _setting(config, "SCREEN_PJLINK", "")
+    if not raw:
+        return None
+    host, _, port = raw.rpartition(":") if raw.count(":") == 1 else (raw, "", "")
+    host = host or raw
+    try:
+        port = int(port) if port else PJLINK_PORT
+    except ValueError:
+        port = PJLINK_PORT
+    return host, port
+
+
+def _pjlink_line(sock):
+    # PJLink ends every line with a carriage return alone, never a newline, so a
+    # readline() would wait for the timeout on every single answer.
+    data = b""
+    while not data.endswith(b"\r"):
+        chunk = sock.recv(1)
+        if not chunk:
+            break
+        data += chunk
+        if len(data) > 512:
+            break
+    return data.decode("ascii", "replace").strip()
+
+
+def pjlink(host, port, password, command, timeout=5.0):
+    """Send one PJLink class 1 command ('POWR 1') and return its answer ('OK')."""
+    try:
+        with socket.create_connection((host, port), timeout=timeout) as sock:
+            sock.settimeout(timeout)
+            greeting = _pjlink_line(sock)
+            if not greeting.startswith("PJLINK"):
+                raise PJLinkError(f"{host} did not answer as a PJLink projector")
+            parts = greeting.split()
+            prefix = ""
+            if len(parts) >= 3 and parts[1] == "1":
+                if not password:
+                    raise PJLinkError(f"{host} wants a PJLink password (SCREEN_PJLINK_PASSWORD)")
+                prefix = hashlib.md5((parts[2] + password).encode()).hexdigest()
+            sock.sendall(f"{prefix}%1{command}\r".encode("ascii"))
+            reply = _pjlink_line(sock)
+    except OSError as exc:
+        raise PJLinkError(f"cannot reach {host}:{port} ({exc.strerror or exc})")
+    if "PJLINK ERRA" in reply:
+        raise PJLinkError(PJLINK_ERRORS["ERRA"])
+    name = command.split()[0]
+    if not reply.startswith(f"%1{name}="):
+        raise PJLinkError(f"unexpected answer from {host}: {reply!r}")
+    answer = reply.split("=", 1)[1]
+    if answer in PJLINK_ERRORS:
+        raise PJLinkError(f"{host}: {PJLINK_ERRORS[answer]}")
+    return answer
+
+
+def pjlink_power(config, on):
+    target = pjlink_target(config)
+    if not target:
+        return False
+    pjlink(*target, _setting(config, "SCREEN_PJLINK_PASSWORD", ""),
+           f"POWR {1 if on else 0}")
+    return True
+
+
+# -- HDMI-CEC -----------------------------------------------------------------
+
+def cec_devices():
+    return sorted(glob.glob("/dev/cec[0-9]*"))
+
+
+def cec_method(config):
+    """'cec-ctl', 'cec-client', or None when there is no adapter to talk through."""
+    if _setting(config, "SCREEN_CEC", "auto").lower() in OFF_WORDS:
+        return None
+    if cec_devices() and shutil.which("cec-ctl"):
+        return "cec-ctl"
+    if shutil.which("cec-client"):
+        try:
+            res = subprocess.run(["cec-client", "-l"], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        match = re.search(r"Found devices:\s*(\d+)", res.stdout)
+        if match and int(match.group(1)) > 0:
+            return "cec-client"
+    return None
+
+
+def cec_power(config, on):
+    method = cec_method(config)
+    if method == "cec-ctl":
+        device = cec_devices()[0]
+        # As a playback device, which is what a games machine is to a TV.
+        argv = ["cec-ctl", "-d", device, "--playback", "--to", "0",
+                "--image-view-on" if on else "--standby"]
+        try:
+            return subprocess.run(argv, capture_output=True, timeout=15).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    if method == "cec-client":
+        try:
+            return subprocess.run(["cec-client", "-s", "-d", "1"],
+                                  input=f"{'on' if on else 'standby'} 0\n",
+                                  capture_output=True, text=True, timeout=30).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+    return False
+
+
+# -- putting it together -------------------------------------------------------
+
+def read_screen_state():
+    try:
+        with open(SCREEN_STATE) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return {}
+
+
+def write_screen_state(state):
+    os.makedirs(os.path.dirname(SCREEN_STATE), exist_ok=True)
+    with open(SCREEN_STATE, "w") as fh:
+        json.dump(state, fh)
+
+
+def wait_for_screen(connector, seconds, want=("on", "off")):
+    deadline = time.monotonic() + seconds
+    while True:
+        state = screen_state(connector)
+        if state in want:
+            return state
+        if time.monotonic() >= deadline:
+            return state
+        time.sleep(1)
+
+
+def cmd_screen_wake(args):
+    """Get the saved screen on and visible, by whichever means it has."""
+    config = read_config()
+    connector = (args.name or saved_connector() or "").strip()
+    if not connector:
+        raise DisplayError("no display saved — open Console Mode Settings and pick one")
+    state = screen_state(connector)
+    if state == "on":
+        print(f"{connector} is already on")
+        return 0
+    if not screen_wake_enabled(config):
+        raise DisplayError(f"{connector} is off, and SCREEN_WAKE is off")
+
+    done = read_screen_state() if read_screen_state().get("connector") == connector else {}
+    done["connector"] = connector
+    if state in ("gone", None):
+        powered = []
+        try:
+            if pjlink_power(config, True):
+                done["pjlink"] = True
+                powered.append("PJLink")
+        except PJLinkError as exc:
+            print(f"cachy-console-display: PJLink: {exc}", file=sys.stderr)
+        if cec_power(config, True):
+            done["cec"] = True
+            powered.append("HDMI-CEC")
+        write_screen_state(done)
+        if not powered:
+            raise DisplayError(
+                f"{connector} is not connected, so there is no output to switch on. "
+                "If it is a TV or projector in standby, set its standby to Active or "
+                "Network (not Eco) so the PC can still see it, or set SCREEN_PJLINK "
+                "for a projector on the network, or plug in a USB-CEC adapter.")
+        print(f"asked {connector} to power on ({', '.join(powered)}); waiting for it…")
+        state = wait_for_screen(connector, float(_setting(config, "SCREEN_WAKE_WAIT", "60")))
+        if state not in ("on", "off"):
+            raise DisplayError(f"{connector} was asked to power on but has not appeared")
+    if state == "off":
+        if not switch_output(connector, True):
+            write_screen_state(done)
+            raise DisplayError(f"KWin would not switch {connector} on")
+        done["output"] = True
+        write_screen_state(done)
+        state = wait_for_screen(connector, 10, want=("on",))
+    write_screen_state(done)
+    if state != "on":
+        raise DisplayError(f"{connector} did not come on")
+    print(f"{connector} is on")
+    return 0
+
+
+def cmd_screen_sleep(args):
+    """Undo what screen-wake did, and only that."""
+    config = read_config()
+    done = read_screen_state()
+    if not done:
+        print("nothing to put back")
+        return 0
+    connector = done.get("connector", "")
+    switch_off = _setting(config, "SCREEN_OFF_AFTER", "on").lower() not in OFF_WORDS
+    if done.get("output"):
+        switch_output(connector, False)
+        print(f"switched {connector} back off")
+    if switch_off and done.get("pjlink"):
+        try:
+            pjlink_power(config, False)
+            print(f"put {connector} in standby (PJLink)")
+        except PJLinkError as exc:
+            print(f"cachy-console-display: PJLink: {exc}", file=sys.stderr)
+    if switch_off and done.get("cec"):
+        if cec_power(config, False):
+            print(f"put {connector} in standby (HDMI-CEC)")
+    try:
+        os.remove(SCREEN_STATE)
+    except OSError:
+        pass
+    return 0
+
+
+def cmd_screen_status(args):
+    """What console mode can do to bring the saved screen up."""
+    config = read_config()
+    connector = (args.name or saved_connector() or "").strip()
+    state = screen_state(connector) if connector else None
+    words = {"on": "on", "off": "connected, switched off in Display Settings",
+             "gone": "not connected (off, or in Eco standby)", None: "not visible"}
+    print(f"  screen: {connector or '(none saved)'} — {words[state]}")
+    if not screen_wake_enabled(config):
+        print("  waking it: off (SCREEN_WAKE=off)")
+        return 0
+    kde = on_kde() and shutil.which(KSCREEN_DOCTOR)
+    print(f"  switch the output on: {'yes (KWin)' if kde else 'no (needs KDE Plasma)'}")
+    target = pjlink_target(config)
+    if target:
+        try:
+            power = pjlink(*target, _setting(config, "SCREEN_PJLINK_PASSWORD", ""), "POWR ?")
+            names = {"0": "standby", "1": "on", "2": "cooling down", "3": "warming up"}
+            print(f"  PJLink: {target[0]} answers, power {names.get(power, power)}")
+        except PJLinkError as exc:
+            print(f"  PJLink: {target[0]} — {exc}")
+    else:
+        print("  PJLink: not set (SCREEN_PJLINK=projector address)")
+    method = cec_method(config)
+    print(f"  HDMI-CEC: {method or 'no adapter found'}")
+    off_after = _setting(config, "SCREEN_OFF_AFTER", "on").lower() not in OFF_WORDS
+    print(f"  afterwards: {'switched back off' if off_after else 'output switched off, power left on'}"
+          " (only what console mode turned on)")
     return 0
 
 
@@ -1869,6 +2215,18 @@ def main():
     p.add_argument("name", nargs="?")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_kwin_resolve)
+
+    p = sub.add_parser("screen-wake",
+                       help="switch on / power on the saved screen (output, PJLink, CEC)")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(func=cmd_screen_wake)
+
+    sub.add_parser("screen-sleep", help="undo what screen-wake did, and only that") \
+        .set_defaults(func=cmd_screen_sleep)
+
+    p = sub.add_parser("screen-status", help="how the saved screen can be woken")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(func=cmd_screen_status)
 
     p = sub.add_parser("has", help="exit 0 if the display is connected")
     p.add_argument("name", nargs="?")

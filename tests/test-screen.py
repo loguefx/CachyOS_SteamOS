@@ -1,0 +1,370 @@
+#!/usr/bin/env python3
+"""Waking the TV: the output switched on, PJLink, HDMI-CEC -- and putting it back.
+
+Everything a real screen does is faked: KWin's outputs come from a fake
+kscreen-doctor whose state is a file, a projector is a small PJLink server on
+localhost speaking the real protocol (with and without a password), and a TV
+answers a fake cec-client or cec-ctl. Told to power on, each of them makes the
+screen "appear" -- connected, switched off -- the way a real one does once it
+has warmed up. The rules being pinned: only what applies is used, a screen that
+was already on is left alone, and leaving puts back exactly what was done.
+"""
+
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import socket
+import sys
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = os.path.join(HERE, "..", "bin")
+
+FAILURES = []
+
+
+def check(label, got, want):
+    ok = got == want
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
+    if not ok:
+        print(f"        got  = {got!r}")
+        print(f"        want = {want!r}")
+        FAILURES.append(label)
+
+
+ROOT = tempfile.mkdtemp(prefix="cachy-screen-")
+STATE = os.path.join(ROOT, "tv")          # the TV: "gone", "off" or "on"
+LOG = os.path.join(ROOT, "log")
+FAKES = os.path.join(ROOT, "bin")
+os.makedirs(FAKES)
+os.makedirs(os.path.join(ROOT, "config", "cachy-console"))
+os.makedirs(os.path.join(ROOT, "run"))
+os.environ.update(XDG_CONFIG_HOME=os.path.join(ROOT, "config"),
+                  XDG_RUNTIME_DIR=os.path.join(ROOT, "run"),
+                  XDG_CURRENT_DESKTOP="KDE",
+                  CACHY_TEST_TV=STATE, CACHY_TEST_LOG=LOG,
+                  PATH=FAKES + os.pathsep + os.environ.get("PATH", ""))
+
+KSCREEN = r"""#!/bin/bash
+tv="$(cat "$CACHY_TEST_TV")"
+if [[ "$1" == -j ]]; then
+    case "$tv" in
+        gone) echo '{"outputs": [{"name": "DP-1", "connected": true, "enabled": true}]}' ;;
+        off)  echo '{"outputs": [{"name": "DP-1", "connected": true, "enabled": true},
+                                {"name": "HDMI-A-1", "connected": true, "enabled": false}]}' ;;
+        on)   echo '{"outputs": [{"name": "DP-1", "connected": true, "enabled": true},
+                                {"name": "HDMI-A-1", "connected": true, "enabled": true}]}' ;;
+    esac
+    exit 0
+fi
+echo "kscreen-doctor $*" >> "$CACHY_TEST_LOG"
+case "$1" in
+    output.HDMI-A-1.enable)  [[ "$tv" != gone ]] && echo on > "$CACHY_TEST_TV" ;;
+    output.HDMI-A-1.disable) [[ "$tv" != gone ]] && echo off > "$CACHY_TEST_TV" ;;
+esac
+"""
+
+# libcec's client: lists one adapter, and powers the TV on or off from stdin.
+CEC_CLIENT = r"""#!/bin/bash
+if [[ "$1" == -l ]]; then echo "Found devices: 1"; exit 0; fi
+read -r line
+echo "cec-client $* <<< $line" >> "$CACHY_TEST_LOG"
+[[ "$line" == "on 0" && "$(cat "$CACHY_TEST_TV")" == gone ]] && echo off > "$CACHY_TEST_TV"
+exit 0
+"""
+
+CEC_CTL = r"""#!/bin/bash
+echo "cec-ctl $*" >> "$CACHY_TEST_LOG"
+[[ "$*" == *--image-view-on* && "$(cat "$CACHY_TEST_TV")" == gone ]] && echo off > "$CACHY_TEST_TV"
+exit 0
+"""
+
+
+def install_fake(name, body):
+    path = os.path.join(FAKES, name)
+    with open(path, "w") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+
+
+def remove_fake(name):
+    try:
+        os.remove(os.path.join(FAKES, name))
+    except OSError:
+        pass
+
+
+install_fake("kscreen-doctor", KSCREEN)
+
+
+class Projector:
+    """A PJLink class 1 projector on localhost."""
+
+    def __init__(self, password=None):
+        self.password = password
+        self.commands = []
+        self.sock = socket.socket()
+        self.sock.bind(("127.0.0.1", 0))
+        self.sock.listen(5)
+        self.port = self.sock.getsockname()[1]
+        threading.Thread(target=self.serve, daemon=True).start()
+
+    def serve(self):
+        while True:
+            try:
+                conn, _ = self.sock.accept()
+            except OSError:
+                return
+            with conn:
+                conn.settimeout(5)
+                seed = "498e4a67"
+                conn.sendall(f"PJLINK {'1 ' + seed if self.password else '0'}\r".encode())
+                # Lines end in a carriage return alone, as the standard says.
+                data = b""
+                try:
+                    while not data.endswith(b"\r"):
+                        chunk = conn.recv(1)
+                        if not chunk:
+                            break
+                        data += chunk
+                except OSError:
+                    continue
+                line = data.decode().strip()
+                if self.password:
+                    want = hashlib.md5((seed + self.password).encode()).hexdigest()
+                    if not line.startswith(want):
+                        conn.sendall(b"PJLINK ERRA\r")
+                        continue
+                    line = line[len(want):]
+                self.commands.append(line)
+                if line == "%1POWR 1":
+                    if tv() == "gone":
+                        set_tv("off")
+                    conn.sendall(b"%1POWR=OK\r")
+                elif line == "%1POWR 0":
+                    conn.sendall(b"%1POWR=OK\r")
+                elif line == "%1POWR ?":
+                    conn.sendall(b"%1POWR=0\r")
+                else:
+                    conn.sendall((line.split() or ["%1"])[0].encode() + b"=ERR1\r")
+
+    def close(self):
+        self.sock.close()
+
+
+def tv():
+    with open(STATE) as fh:
+        return fh.read().strip()
+
+
+def set_tv(value):
+    with open(STATE, "w") as fh:
+        fh.write(value + "\n")
+
+
+def log():
+    try:
+        with open(LOG) as fh:
+            return [l.rstrip("\n") for l in fh]
+    except OSError:
+        return []
+
+
+def configure(text):
+    with open(os.path.join(ROOT, "config", "cachy-console", "config"), "w") as fh:
+        fh.write("DISPLAY=HDMI-A-1\nSCREEN_WAKE_WAIT=5\n" + text)
+    try:
+        os.remove(LOG)
+    except OSError:
+        pass
+
+
+loader = importlib.machinery.SourceFileLoader("ccd", os.path.join(BIN, "cachy-console-display"))
+spec = importlib.util.spec_from_loader("ccd", loader)
+ccd = importlib.util.module_from_spec(spec)
+loader.exec_module(ccd)
+ccd.cec_devices = lambda: []          # no kernel CEC device unless a case says so
+
+
+class Args:
+    name = None
+
+
+def wake():
+    try:
+        return ccd.cmd_screen_wake(Args()), ""
+    except ccd.DisplayError as exc:
+        return 2, str(exc)
+
+
+def sleep():
+    return ccd.cmd_screen_sleep(Args())
+
+
+def record():
+    return ccd.read_screen_state()
+
+
+print("a TV that is connected but switched off in Display Settings")
+configure("")
+set_tv("off")
+rc, _ = wake()
+check("its output is switched on", (rc, tv()), (0, "on"))
+check("and that is written down", record(), {"connector": "HDMI-A-1", "output": True})
+sleep()
+check("leaving switches it back off", tv(), "off")
+check("and forgets what it did", record(), {})
+
+print()
+print("a TV that was already on")
+configure("")
+set_tv("on")
+rc, _ = wake()
+check("is left alone", (rc, log(), record()), (0, [], {}))
+sleep()
+check("and is still on afterwards, nothing put back that console mode did not do",
+      (tv(), log()), ("on", []))
+
+print()
+print("a TV the PC cannot see at all, with nothing configured")
+configure("")
+set_tv("gone")
+rc, why = wake()
+check("is refused, not guessed at", (rc, log()), (2, []))
+check("and the message says what would make it work",
+      all(w in why for w in ("Active or", "SCREEN_PJLINK", "USB-CEC")), True)
+
+configure("SCREEN_WAKE=off\n")
+set_tv("off")
+rc, why = wake()
+check("SCREEN_WAKE=off never switches anything", (rc, tv(), "SCREEN_WAKE is off" in why),
+      (2, "off", True))
+
+print()
+print("a projector on the network (PJLink)")
+projector = Projector()
+configure(f"SCREEN_PJLINK=127.0.0.1:{projector.port}\n")
+set_tv("gone")
+rc, _ = wake()
+check("is sent PJLink's power-on", projector.commands[:1], ["%1POWR 1"])
+check("waited for, and switched on once it appears", (rc, tv()), (0, "on"))
+check("both are written down", record(),
+      {"connector": "HDMI-A-1", "pjlink": True, "output": True})
+sleep()
+check("leaving switches the output off and puts it in standby",
+      (tv(), projector.commands[-1]), ("off", "%1POWR 0"))
+
+configure(f"SCREEN_PJLINK=127.0.0.1:{projector.port}\nSCREEN_OFF_AFTER=off\n")
+set_tv("gone")
+projector.commands.clear()
+wake()
+sleep()
+check("SCREEN_OFF_AFTER=off leaves its power alone", projector.commands, ["%1POWR 1"])
+projector.close()
+
+locked = Projector(password="secret")
+configure(f"SCREEN_PJLINK=127.0.0.1:{locked.port}\nSCREEN_PJLINK_PASSWORD=secret\n")
+set_tv("gone")
+rc, _ = wake()
+check("a projector with a PJLink password is answered with the right digest",
+      (rc, locked.commands[:1]), (0, ["%1POWR 1"]))
+configure(f"SCREEN_PJLINK=127.0.0.1:{locked.port}\nSCREEN_PJLINK_PASSWORD=wrong\n")
+set_tv("gone")
+try:
+    ccd.pjlink_power(ccd.read_config(), True)
+    said = ""
+except ccd.PJLinkError as exc:
+    said = str(exc)
+check("and a wrong password is said as such", "password is wrong" in said, True)
+locked.close()
+
+configure("SCREEN_PJLINK=127.0.0.1:1\n")
+set_tv("gone")
+rc, why = wake()
+check("a projector that does not answer is a clear failure, not a hang",
+      (rc, "not connected" in why), (2, True))
+
+print()
+print("a TV through HDMI-CEC")
+install_fake("cec-client", CEC_CLIENT)
+configure("")
+set_tv("gone")
+rc, _ = wake()
+check("libcec's client powers it on", [l for l in log() if l.startswith("cec-client")],
+      ["cec-client -s -d 1 <<< on 0"])
+check("and once it appears its output is switched on", (rc, tv()), (0, "on"))
+sleep()
+check("leaving puts it in standby the same way",
+      [l for l in log() if l.startswith("cec-client")][-1], "cec-client -s -d 1 <<< standby 0")
+
+configure("SCREEN_CEC=off\n")
+set_tv("gone")
+rc, _ = wake()
+check("SCREEN_CEC=off never uses the adapter", (rc, log()), (2, []))
+remove_fake("cec-client")
+
+install_fake("cec-ctl", CEC_CTL)
+ccd.cec_devices = lambda: ["/dev/cec0"]
+configure("")
+set_tv("gone")
+rc, _ = wake()
+check("a kernel CEC device is driven with cec-ctl, as a playback device",
+      [l for l in log() if l.startswith("cec-ctl")],
+      ["cec-ctl -d /dev/cec0 --playback --to 0 --image-view-on"])
+sleep()
+check("and put in standby with it",
+      [l for l in log() if l.startswith("cec-ctl")][-1],
+      "cec-ctl -d /dev/cec0 --playback --to 0 --standby")
+ccd.cec_devices = lambda: []
+remove_fake("cec-ctl")
+
+print()
+print("the Steam button's watcher")
+wloader = importlib.machinery.SourceFileLoader("ccw", os.path.join(BIN, "cachy-console-watch"))
+wspec = importlib.util.spec_from_loader("ccw", wloader)
+ccw = importlib.util.module_from_spec(wspec)
+wloader.exec_module(ccw)
+notes = []
+ccw.notify = lambda summary, body: notes.append(summary)
+ccw.log = lambda *a, **k: None
+
+# A helper whose `has` is the TV being on, and whose screen-wake switches it on.
+helper = os.path.join(FAKES, "fake-display-helper")
+install_fake("fake-display-helper", r"""#!/bin/bash
+case "$1" in
+    has)         [[ "$(cat "$CACHY_TEST_TV")" == on ]] ;;
+    screen-wake) echo "screen-wake $2" >> "$CACHY_TEST_LOG"
+                 [[ "$(cat "$CACHY_TEST_TV")" == off ]] && echo on > "$CACHY_TEST_TV"
+                 [[ "$(cat "$CACHY_TEST_TV")" == on ]] ;;
+esac
+""")
+configure("")
+set_tv("off")
+session = ccw.Session("cachy-console", helper, "HDMI-A-1")
+check("a TV switched off is woken when the Steam button is pressed",
+      (session.connected(), log()), (True, ["screen-wake HDMI-A-1"]))
+check("with a notification, since a TV takes a while to come up",
+      notes, ["Turning on the TV"])
+
+set_tv("gone")
+session = ccw.Session("cachy-console", helper, "HDMI-A-1")
+first = session.connected()
+second = session.connected()
+check("one that cannot be woken is tried once, not on every poll",
+      (first, second, log().count("screen-wake HDMI-A-1")), (False, False, 2))
+
+set_tv("on")
+session = ccw.Session("cachy-console", helper, "HDMI-A-1")
+os.remove(LOG)
+check("and a TV already on is never asked", (session.connected(), log()), (True, []))
+
+shutil.rmtree(ROOT, ignore_errors=True)
+print()
+if FAILURES:
+    print(f"{len(FAILURES)} failure(s)")
+    sys.exit(1)
+print("all screen wake tests passed")

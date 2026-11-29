@@ -159,6 +159,27 @@ ALL_SETTINGS = (
         Setting("REFRESH", "text", "Refresh rate", "auto",
                 hint="auto follows the TV's current mode, or e.g. 120."),
     )),
+    ("Turning the TV on", (
+        Setting("SCREEN_WAKE", "bool", "Switch the TV on when console mode starts", "auto",
+                on="auto", off="off",
+                hint="Switches its output on if Display Settings has it off. A TV or "
+                     "projector with Signal Power On / Auto Power On then wakes by "
+                     "itself; set its standby to Active or Network, not Eco."),
+        Setting("SCREEN_OFF_AFTER", "bool", "Turn it back off afterwards", "on",
+                hint="Only what console mode turned on: a TV someone else switched on "
+                     "is left on."),
+        Setting("SCREEN_CEC", "bool", "Use an HDMI-CEC adapter if one is plugged in", "auto",
+                on="auto", off="off",
+                hint="Powers most TVs and projectors on and off: HDMI-CEC is Optoma's "
+                     "HDMI Link, Samsung's Anynet+, LG's SimpLink, Sony's Bravia Sync. "
+                     "Needs a USB-CEC adapter: PC graphics cards do not carry CEC."),
+        Setting("SCREEN_PJLINK", "text", "Projector's network address (PJLink)", "",
+                hint="e.g. 192.168.1.50, or 192.168.1.50:4352. Powers a networked "
+                     "projector on and off."),
+        Setting("SCREEN_PJLINK_PASSWORD", "text", "PJLink password", "",
+                hint="Only if the projector has one set."),
+        Setting("SCREEN_WAKE_WAIT", "text", "Seconds to wait for it to warm up", "60"),
+    )),
     ("Steam and the Steam button", (
         Setting("STEAM_BUTTON", "bool", "Pressing the Steam button twice opens console mode",
                 "on", service=WATCH),

@@ -86,6 +86,8 @@ case "$1" in
             echo "pad-layouts" >> "$state/sequence"
         fi
     fi ;;
+  screen-wake|screen-sleep)
+    [[ -n "$state" ]] && echo "$1" >> "$state/sequence" ;;
   audio-input-resolve) echo "alsa_input.fake" ;;
   audio-resolve) echo "alsa_output.fake" ;;
   has)           exit 0 ;;
@@ -887,6 +889,20 @@ argv = w.argv()
 check("values gamescope would not understand are left out rather than passed on",
       ("--framerate-limit" in argv, "-F" in argv), (False, False))
 check("nor warned about as unknown settings", "unknown setting" in w.output, False)
+w.clean()
+
+print()
+print("waking the TV")
+w = World("DISPLAY=HDMI-A-1\n")
+w.argv()
+check("a dry run never switches the TV on", "screen-wake" in w.read("sequence"), False)
+w.started()
+seq = w.read("sequence")
+check("a real start wakes it before gamescope opens on it",
+      ("screen-wake" in seq and "gamescope" in seq
+       and seq.index("screen-wake") < seq.index("gamescope")), True)
+check("and puts it back once the session is over",
+      ("screen-sleep" in seq and seq.index("screen-sleep") > seq.index("gamescope")), True)
 w.clean()
 
 print()
