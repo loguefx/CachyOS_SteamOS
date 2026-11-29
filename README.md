@@ -180,6 +180,7 @@ cachy-console            # start console mode
 cachy-console exit       # back to the desktop
 cachy-console status     # check everything, and show what would run
 cachy-console displays   # list displays, their modes, and gamescope's indices
+cachy-console decky      # Decky Loader in console mode: whether it is in, and how
 cachy-console settings   # pick the display (saved until you change it)
 cachy-console setup      # same, from a terminal
 ```
@@ -495,6 +496,7 @@ VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 | `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
 | `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
 | `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |
+| `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
 | `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |
 
 ## How it works
@@ -544,6 +546,23 @@ refresh-rate slider is left out, because that needs gamescope to own the screen.
 The overlay is mangoapp, started by gamescope with `--mangoapp`; Steam writes
 the chosen level to `MANGOHUD_CONFIGFILE`, which console mode creates first
 saying `no_display`, so the overlay opens hidden rather than at full detail.
+
+**Decky Loader.** Decky adds plugins to Quick Access, as on a Steam Deck. It
+is a separate program, PluginLoader, that attaches to Steam's interface over
+the same DevTools port player-one ordering uses. Its official installer
+(from [decky.xyz](https://decky.xyz); it needs root, so console mode never
+runs it) puts it in `~/homebrew` with a system service that runs all the time
+and attaches to whichever Steam is up, desktop included. To have it only on the
+couch, stop that service:
+
+```bash
+sudo systemctl disable --now plugin_loader
+```
+
+Console mode then starts `~/homebrew/services/PluginLoader` as you, beside the
+session's Steam, and stops it when the session ends. Either way the DevTools
+port is turned on before the session's Steam starts, so Decky can attach.
+`cachy-console decky` says which of these you have.
 
 **Picking the display (SDL backend).** gamescope's `--display-index` is an SDL index, so SDL
 is asked directly rather than any compositor — that is why the same build works

@@ -41,6 +41,7 @@ back out of, not a different way to boot the machine.
   cachy-console controllers  list gamepads and the ones console mode hides
   cachy-console hide-controllers  hide those from games too (asks for your password)
   cachy-console compat       games with a known controller fix, and whether it is in
+  cachy-console decky        Decky Loader in console mode: whether it is in, and how
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    enable services, pick a display, queue couch tiles
   cachy-console restart-steam  bring the desktop Steam client back
@@ -84,6 +85,7 @@ CFG = {
     "SHARE_DESK": "on",
     "GAME_FIXES": "on",
     "PERF_OVERLAY": "auto",
+    "DECKY": "auto",
     "FPS_LIMIT": "off",
     "UPSCALE_FILTER": "auto",
     "EXTRA_GAMESCOPE_ARGS": "",
@@ -1099,6 +1101,7 @@ def steam_in_session():
     if select_dir:
         os.environ["PATH"] = f"{select_dir}:{os.environ.get('PATH', '')}"
     pads = start_player_one()
+    decky = start_decky()
     start_game_fixes()
 
     env = dict(os.environ)
@@ -1106,11 +1109,12 @@ def steam_in_session():
     if preload:
         env["LD_PRELOAD"] = preload + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
     status = exit_status(run(["steam", "-steamos3", "-gamepadui"], env=env).returncode)
-    if pads is not None:
-        try:
-            pads.terminate()
-        except OSError:
-            pass
+    for helper in (pads, decky):
+        if helper is not None:
+            try:
+                helper.terminate()
+            except OSError:
+                pass
     close_leftovers(status)
 
 
@@ -1168,6 +1172,106 @@ def restore_player_one():
     if helper:
         spawn([helper, "restore"], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
               start_new_session=True)
+
+
+# ---- Decky Loader ---------------------------------------------------------
+#
+# Decky adds plugins to Quick Access, the way it does on a Steam Deck. It is a
+# separate program, PluginLoader, that attaches to Steam's interface over the
+# same DevTools port player-one ordering uses, so all console mode has to do is
+# make sure that port is on and, if Decky is not already running, run it.
+#
+# Its official installer puts it in ~/homebrew and adds a *system* service,
+# plugin_loader, that runs all the time and attaches to whichever Steam is up,
+# desktop included. Someone who only wants it on the couch stops that service
+# (sudo systemctl disable --now plugin_loader); console mode then runs the same
+# PluginLoader as the user for the length of the session. Nothing here ever
+# downloads or installs Decky: its installer needs root and comes from Decky.
+
+DECKY_SERVICE = "plugin_loader.service"
+DECKY_INSTALL_URL = "https://decky.xyz"
+
+
+def decky_home():
+    return os.environ.get("CACHY_CONSOLE_DECKY_HOME") or os.path.expanduser("~/homebrew")
+
+
+def decky_loader():
+    path = os.path.join(decky_home(), "services", "PluginLoader")
+    return path if os.access(path, os.X_OK) and os.path.isfile(path) else None
+
+
+def decky_service_active():
+    _, state = output(["systemctl", "is-active", DECKY_SERVICE])
+    return state == "active"
+
+
+def decky_already_running():
+    return decky_service_active() or ok(["pgrep", "-f", "homebrew/services/PluginLoader"])
+
+
+def decky_wanted():
+    return CFG["DECKY"].strip().lower() not in ("off", "no", "0", "false")
+
+
+def devtools_on():
+    """Steam's DevTools port, read when Steam starts. False if it cannot be."""
+    if os.path.exists(STEAM_DEVTOOLS_FLAG):
+        return True
+    try:
+        open(STEAM_DEVTOOLS_FLAG, "a").close()
+        return True
+    except OSError:
+        return False
+
+
+# Run beside the session's Steam, from steam-in-session, in the gap before the
+# client starts so the DevTools flag is read. Returns the loader it started, or
+# None when there is nothing to start or Decky is already looking after itself.
+def start_decky():
+    if not decky_wanted() or not decky_loader():
+        return None
+    if not devtools_on():
+        warn("could not turn on Steam's DevTools port, so Decky cannot attach")
+        return None
+    if decky_already_running():
+        return None
+    home = decky_home()
+    env = dict(os.environ)
+    # What Decky's own service sets: where its plugins and settings live. As the
+    # user, so the same path serves for both.
+    env.update(UNPRIVILEGED_PATH=home, PRIVILEGED_PATH=home, LOG_LEVEL="INFO")
+    say("Starting Decky Loader for the session…")
+    return spawn([decky_loader()], cwd=os.path.join(home, "services"), env=env,
+                 stdin=DEVNULL, stdout=sys.stderr)
+
+
+def decky_summary():
+    if not decky_loader():
+        return "not installed"
+    if not decky_wanted():
+        if decky_service_active():
+            return "DECKY=off, but its system service is running and attaches anyway"
+        return "installed, off (DECKY=off)"
+    if decky_service_active():
+        return "on (its system service attaches to every Steam, desktop included)"
+    return "on, started with console mode and stopped when it ends"
+
+
+def decky_command():
+    say("== Decky Loader ==")
+    say(f"  {decky_summary()}")
+    if not decky_loader():
+        say(f"  Decky adds plugins to Quick Access. Install it with its official installer,")
+        say(f"  from {DECKY_INSTALL_URL} — it needs your password, so {NAME} never runs it.")
+        say("  Then, to have it only in console mode rather than on the desktop as well:")
+        say(f"    sudo systemctl disable --now {DECKY_SERVICE}")
+        return 0
+    if decky_service_active():
+        say("  To have it only in console mode, stop the service; console mode then runs it:")
+        say(f"    sudo systemctl disable --now {DECKY_SERVICE}")
+    say(f"  Steam's DevTools port: {'on' if os.path.exists(STEAM_DEVTOOLS_FLAG) else 'turned on when console mode next starts'}")
+    return 0
 
 
 def children_of(pid, exclude):
@@ -1443,6 +1547,7 @@ def dry_run_report(argv):
     say(f"  Steam's pad as an Xbox 360 pad in games: {CFG['STEAM_PAD_AS_XBOX'] or 'off'}")
     say(f"  desk keeps its mouse and keyboard: {CFG['SHARE_DESK'] or 'off'}")
     say(f"  known game fixes applied at start: {CFG['GAME_FIXES'] or 'off'}")
+    say(f"  Decky Loader: {decky_summary()}")
 
 
 def session_environment():
@@ -1798,6 +1903,12 @@ PERF_OVERLAY={PERF_OVERLAY}
 # when a game renders below the screen's resolution. Also in Cachy Console.
 FPS_LIMIT={FPS_LIMIT}
 UPSCALE_FILTER={UPSCALE_FILTER}
+
+# Decky Loader's Quick Access plugins. "auto" runs it with console mode when it
+# is installed and its own system service is stopped, so it is only on the
+# couch; with the service running it is already everywhere. Off never starts it.
+# See: cachy-console decky
+DECKY={DECKY}
 
 # Extra arguments passed straight to gamescope, for anything not covered above.
 # For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled
@@ -2218,6 +2329,10 @@ def status():
             say("  nothing pending")
 
     say()
+    say("== Decky Loader ==")
+    say(f"  {decky_summary()}")
+
+    say()
     say("== two people at once ==")
     warnings += status_sharing()
 
@@ -2326,7 +2441,8 @@ def hide_controllers():
 
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
-                      "shortcut", "first-run", "restart-steam", "steam-in-session"))
+                      "shortcut", "first-run", "restart-steam", "steam-in-session",
+                      "decky"))
 
 
 def exec_helper(name, args=()):
@@ -2386,6 +2502,8 @@ def main(argv):
         exec_helper(f"{NAME}-shortcut", args)
     if command == "first-run":
         return first_run()
+    if command == "decky":
+        return decky_command()
     # How cachy-console-watch puts the client back when it, and not this script,
     # is the one left alive after a session.
     if command == "restart-steam":

@@ -186,6 +186,23 @@ fi
 exit 0
 """
 
+# Decky's loader, as its installer leaves it in ~/homebrew/services. It writes
+# down how it was started and stays up, like the real one, until it is stopped.
+DECKY = r"""#!/bin/bash
+echo "decky started $UNPRIVILEGED_PATH $(pwd)" >> "$CACHY_TEST_STATE/sequence"
+trap 'echo "decky stopped" >> "$CACHY_TEST_STATE/sequence"; exit 0' TERM
+sleep 30 & wait
+"""
+
+# Only Decky's system service is asked about; it is running when the test says so.
+SYSTEMCTL = r"""#!/bin/bash
+if [[ "$1" == is-active && "$2" == plugin_loader.service ]]; then
+    [[ -f "$CACHY_TEST_STATE/decky-service" ]] && { echo active; exit 0; }
+    echo inactive; exit 3
+fi
+exit 0
+"""
+
 PGREP = """#!/bin/bash
 [[ "$1" == -P ]] && exec /usr/bin/pgrep "$@"
 [[ "$*" == "-x steam" && -f "$CACHY_TEST_STATE/desktop-steam" ]] && exit 0
@@ -198,7 +215,8 @@ class World:
 
     def __init__(self, config="", strict_fails=0, answer2=None, flip_after=None,
                  desktop_steam=False, extest_guard=True, pads=False,
-                 wayland=False, hdr="off", kwin_refuses=False, mangoapp=False):
+                 wayland=False, hdr="off", kwin_refuses=False, mangoapp=False,
+                 decky=None):
         # The SDL backend unless a case is about the Wayland one: these tests
         # run on desks with a real KWin, and nothing here should reach it.
         if not wayland and "BACKEND=" not in config:
@@ -250,6 +268,22 @@ class World:
             with open(path, "w") as fh:
                 fh.write(PADS)
             os.chmod(path, 0o755)
+        # Decky: None (not installed), "stopped" (installed, its service off) or
+        # "service" (its system service running, as the installer leaves it).
+        self.decky_home = os.path.join(self.dir, "homebrew")
+        if decky:
+            services = os.path.join(self.decky_home, "services")
+            os.makedirs(services)
+            path = os.path.join(services, "PluginLoader")
+            with open(path, "w") as fh:
+                fh.write(DECKY)
+            os.chmod(path, 0o755)
+            path = os.path.join(self.bin, "systemctl")
+            with open(path, "w") as fh:
+                fh.write(SYSTEMCTL)
+            os.chmod(path, 0o755)
+            if decky == "service":
+                self.write(os.path.join(self.state, "decky-service"), "")
         if mangoapp:
             path = os.path.join(self.bin, "mangoapp")
             with open(path, "w") as fh:
@@ -289,6 +323,7 @@ class World:
         env["CACHY_CONSOLE_LIB"] = self.lib
         env["XDG_CURRENT_DESKTOP"] = "KDE"
         env["CACHY_REAL_DISPLAY"] = REAL_DISPLAY
+        env["CACHY_CONSOLE_DECKY_HOME"] = self.decky_home
         return env
 
     def read(self, name):
@@ -852,6 +887,46 @@ argv = w.argv()
 check("values gamescope would not understand are left out rather than passed on",
       ("--framerate-limit" in argv, "-F" in argv), (False, False))
 check("nor warned about as unknown settings", "unknown setting" in w.output, False)
+w.clean()
+
+print()
+print("Decky Loader")
+devtools = lambda w: os.path.exists(os.path.join(w.steam_root, ".cef-enable-remote-debugging"))
+
+w = World("DISPLAY=HDMI-A-1\nPRIMARY_CONTROLLER=off\n", decky="stopped")
+w.started()
+time.sleep(0.5)
+seq = w.read("sequence")
+check("installed with its service stopped, Decky is started with the session",
+      [e for e in seq if e.startswith("decky started")],
+      [f"decky started {w.decky_home} {os.path.join(w.decky_home, 'services')}"])
+check("and stopped with it", "decky stopped" in seq, True)
+check("Steam's DevTools port is on for it even with player-one ordering off",
+      devtools(w), True)
+w.argv()
+check("and the dry run says what it will do",
+      "Decky Loader: on, started with console mode" in w.output, True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nPRIMARY_CONTROLLER=off\n", decky="service")
+w.started()
+time.sleep(0.5)
+check("with Decky's own service running, a second loader is never started",
+      [e for e in w.read("sequence") if e.startswith("decky")], [])
+check("though the DevTools port it needs is still turned on", devtools(w), True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nPRIMARY_CONTROLLER=off\nDECKY=off\n", decky="stopped")
+w.started()
+time.sleep(0.5)
+check("DECKY=off never starts it, nor turns the DevTools port on for it",
+      ([e for e in w.read("sequence") if e.startswith("decky")], devtools(w)), ([], False))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nPRIMARY_CONTROLLER=off\n")
+w.started()
+check("without Decky installed nothing is started and no port is opened",
+      ([e for e in w.read("sequence") if e.startswith("decky")], devtools(w)), ([], False))
 w.clean()
 
 print()
