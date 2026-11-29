@@ -24,6 +24,7 @@ import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WRAPPER = os.path.join(HERE, "..", "bin", "cachy-console")
+REAL_DISPLAY = os.path.abspath(os.path.join(HERE, "..", "bin", "cachy-console-display"))
 SESSION_SELECT = os.path.join(HERE, "..", "bin", "steamos-session-select")
 
 FAILURES = []
@@ -75,6 +76,7 @@ case "$1" in
         fi
     fi
     answer ;;
+  kwin-resolve)  exec python3 "$CACHY_REAL_DISPLAY" "$@" ;;
   audio-route)   echo "SINK alsa_output.fake" ;;
   pad-layouts)
     if [[ -n "$state" ]]; then
@@ -104,7 +106,15 @@ echo "  --force-grab-cursor  always use relative mouse mode"
 def gamescope_recorder(state):
     return GAMESCOPE + f"""printf "%s\\n" "$@" > {state}/gamescope-argv
 printf "%s\\n" "${{SDL_APP_ID:-}}" "${{SDL_VIDEO_X11_WMCLASS:-}}" > {state}/gamescope-class
+echo $$ > {state}/gamescope-pid
+echo "$*" >> {state}/gamescope-runs
 echo gamescope >> {state}/sequence
+# What the desk's KWin holds while the session runs, read from inside it.
+if command -v kreadconfig6 >/dev/null; then
+    kreadconfig6 --file "$XDG_CONFIG_HOME/kwinrulesrc" --group cachy-console-gamescope-wayland \\
+        --key acceptfocus > {state}/wayland-rule-during
+fi
+cat {state}/kscreen-hdr > {state}/hdr-during 2>/dev/null
 while (( $# )) && [[ "$1" != "--" ]]; do shift; done
 shift
 "$@"
@@ -133,6 +143,46 @@ trap 'echo "pads stopped" >> "$CACHY_TEST_STATE/sequence"; exit 0' TERM
 sleep 30 & wait
 """
 
+# KWin's own view of the screens: the desk's monitor and the television, whose HDR
+# is whatever $CACHY_TEST_STATE/kscreen-hdr says (on, off, or none for a screen
+# that cannot). Turning it on or off is written down and remembered.
+KSCREEN = r"""#!/bin/bash
+state="$CACHY_TEST_STATE"
+if [[ "$1" == -j ]]; then
+    hdr="$(cat "$state/kscreen-hdr" 2>/dev/null || echo off)"
+    case "$hdr" in none) key="" ;; on) key='"hdr": true,' ;; *) key='"hdr": false,' ;; esac
+    cat <<EOF
+{"outputs": [
+ {"name": "DP-1", "connected": true, "enabled": true, "currentModeId": "1",
+  "modes": [{"id": "1", "refreshRate": 239.99, "size": {"width": 5120, "height": 1440}}],
+  "pos": {"x": 1920, "y": 0}, "rotation": 1},
+ {"name": "HDMI-A-1", "connected": true, "enabled": true, $key "currentModeId": "7",
+  "modes": [{"id": "7", "refreshRate": 119.88, "size": {"width": 3840, "height": 2160}}],
+  "pos": {"x": 7040, "y": 0}, "rotation": 1}
+]}
+EOF
+    exit 0
+fi
+echo "kscreen-doctor $*" >> "$state/sequence"
+case "$1" in
+    *.hdr.enable)  echo on > "$state/kscreen-hdr" ;;
+    *.hdr.disable) echo off > "$state/kscreen-hdr" ;;
+esac
+"""
+
+# KWin's scripting interface: a script it is asked to load is kept for the test
+# to read, and answered with an id -- or refused, the way a KWin with scripting
+# switched off answers.
+QDBUS_KWIN = r"""#!/bin/bash
+echo "qdbus6 $*" >> "$CACHY_TEST_STATE/kwin"
+if [[ "$3" == org.kde.kwin.Scripting.loadScript ]]; then
+    [[ -f "$CACHY_TEST_STATE/kwin-refuses" ]] && { echo -1; exit 0; }
+    cp "$4" "$CACHY_TEST_STATE/place.js"
+    echo 5
+fi
+exit 0
+"""
+
 PGREP = """#!/bin/bash
 [[ "$1" == -P ]] && exec /usr/bin/pgrep "$@"
 [[ "$*" == "-x steam" && -f "$CACHY_TEST_STATE/desktop-steam" ]] && exit 0
@@ -144,7 +194,12 @@ class World:
     """A cachy-console with fake helpers beside it and a config of our own."""
 
     def __init__(self, config="", strict_fails=0, answer2=None, flip_after=None,
-                 desktop_steam=False, extest_guard=True, pads=False):
+                 desktop_steam=False, extest_guard=True, pads=False,
+                 wayland=False, hdr="off", kwin_refuses=False):
+        # The SDL backend unless a case is about the Wayland one: these tests
+        # run on desks with a real KWin, and nothing here should reach it.
+        if not wayland and "BACKEND=" not in config:
+            config = "BACKEND=sdl\n" + config
         self.dir = tempfile.mkdtemp(prefix="cachy-args-")
         self.bin = os.path.join(self.dir, "bin")
         os.makedirs(self.bin)
@@ -178,6 +233,15 @@ class World:
             with open(path, "w") as fh:
                 fh.write(body)
             os.chmod(path, 0o755)
+        if wayland:
+            for name, body in (("kscreen-doctor", KSCREEN), ("qdbus6", QDBUS_KWIN)):
+                path = os.path.join(self.bin, name)
+                with open(path, "w") as fh:
+                    fh.write(body)
+                os.chmod(path, 0o755)
+            self.write(os.path.join(self.state, "kscreen-hdr"), hdr)
+            if kwin_refuses:
+                self.write(os.path.join(self.state, "kwin-refuses"), "")
         if pads:
             path = os.path.join(self.bin, "cachy-console-pads")
             with open(path, "w") as fh:
@@ -216,6 +280,7 @@ class World:
         env["CACHY_CONSOLE_STEAM_ROOT"] = self.steam_root
         env["CACHY_CONSOLE_LIB"] = self.lib
         env["XDG_CURRENT_DESKTOP"] = "KDE"
+        env["CACHY_REAL_DISPLAY"] = REAL_DISPLAY
         return env
 
     def read(self, name):
@@ -233,7 +298,7 @@ class World:
                              env=self.env())
         self.output = res.stdout + res.stderr
         for line in res.stdout.splitlines():
-            if "gamescope" in line and "--backend" in line:
+            if line.lstrip().startswith("gamescope ") and "--backend" in line:
                 return line.strip().split()
         return []
 
@@ -614,6 +679,121 @@ if shutil.which("kreadconfig6") and shutil.which("kwriteconfig6"):
     w.clean()
 else:
     print("  SKIP  KWin rule (kreadconfig6/kwriteconfig6 not installed)")
+
+print()
+print("the Wayland backend: KWin puts the session on the television")
+w = World("DISPLAY=HDMI-A-1\n", wayland=True)
+argv = w.argv()
+check("on KDE the default is gamescope's Wayland backend",
+      argv[argv.index("--backend") + 1] if "--backend" in argv else None, "wayland")
+check("with no SDL index, which is what used to go stale",
+      "--display-index" in argv, False)
+check("the mode is KWin's own for that screen, refresh rounded",
+      (argv[argv.index("-W") + 1], argv[argv.index("-H") + 1], argv[argv.index("-r") + 1]),
+      ("3840", "2160", "120"))
+check("and gamescope does not ask for fullscreen itself, which would be granted "
+      "on the desk's monitor before the window is moved",
+      "--fullscreen" in argv, False)
+check("the dry run says which backend, and where KWin puts it",
+      "backend: wayland (KWin puts the window on HDMI-A-1)" in w.output, True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nBACKEND=sdl\n", wayland=True)
+argv = w.argv()
+check("BACKEND=sdl keeps the old backend even on KDE",
+      (argv[argv.index("--backend") + 1], "--display-index" in argv), ("sdl", True))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nBACKEND=wayland\n", wayland=True)
+env = w.env()
+env["XDG_CURRENT_DESKTOP"] = "GNOME"
+res = subprocess.run([os.path.join(w.bin, "cachy-console"), "start", "--dry-run"],
+                     capture_output=True, text=True, timeout=60, env=env)
+check("outside KDE there is no KWin to place the window, so it is SDL, and says why",
+      ("--backend sdl" in res.stdout, "needs KDE Plasma" in res.stderr), (True, True))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\n", wayland=True)
+w.started()
+pid = (w.read("gamescope-pid") or [""])[0]
+script = open(os.path.join(w.state, "place.js")).read() if os.path.exists(
+    os.path.join(w.state, "place.js")) else ""
+check("a started session loads a placement script for this gamescope's pid",
+      f"const PID = {pid};" in script and bool(pid), True)
+check("aimed at the saved screen by name", 'const OUTPUT = "HDMI-A-1";' in script, True)
+calls = w.read("kwin")
+loads = [i for i, c in enumerate(calls) if "Scripting.loadScript" in c]
+unloads = [i for i, c in enumerate(calls) if "Scripting.unloadScript cachy-console-place" in c]
+check("the script runs once loaded", any("/Scripting/Script5 org.kde.kwin.Script.run" in c
+                                         for c in calls), True)
+check("and is unloaded when the session ends",
+      bool(loads) and bool(unloads) and unloads[-1] > loads[-1], True)
+if shutil.which("kreadconfig6") and shutil.which("kwriteconfig6"):
+    check("while the session runs, the Wayland window never takes the desk's focus",
+          w.read("wayland-rule-during"), ["false"])
+    check("and that rule, which matches every gamescope, is gone once it ends",
+          (w.rule("cachy-console-gamescope-wayland", "wmclass"),
+           "cachy-console-gamescope-wayland" in w.rule("General", "Order")),
+          ("", False))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\n", wayland=True, kwin_refuses=True)
+argv = w.started()
+check("a KWin that will not load the script gets the SDL backend instead",
+      (argv[argv.index("--backend") + 1] if "--backend" in argv else None,
+       "--display-index" in argv), ("sdl", True))
+check("and says so", "using the SDL backend instead" in w.output, True)
+w.clean()
+
+print()
+print("HDR follows the television")
+w = World("DISPLAY=HDMI-A-1\n", wayland=True, hdr="on")
+argv = w.argv()
+check("HDR on for that screen in Display Settings makes the session HDR by default",
+      "--hdr-enabled" in argv, True)
+check("and DXVK games are told to present it, and Steam to offer it",
+      ("DXVK_HDR=1" in argv, "STEAM_GAMESCOPE_HDR_SUPPORTED=1" in argv), (True, True))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\n", wayland=True, hdr="off")
+argv = w.argv()
+check("HDR off for the screen leaves the session SDR", "--hdr-enabled" in argv, False)
+check("and the dry run says where to turn it on",
+      "HDR is off for HDMI-A-1 in Display Settings" in w.output, True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="off")
+argv = w.started()
+seq = w.read("sequence")
+check("HDR=on switches the screen's HDR on before gamescope starts",
+      ("kscreen-doctor output.HDMI-A-1.hdr.enable" in seq and "gamescope" in seq
+       and seq.index("kscreen-doctor output.HDMI-A-1.hdr.enable") < seq.index("gamescope")),
+      True)
+check("so gamescope comes up in HDR", ("--hdr-enabled" in argv, w.read("hdr-during")),
+      (True, ["on"]))
+check("and it is switched back off when the session ends",
+      ("kscreen-doctor output.HDMI-A-1.hdr.disable" in seq, w.read("kscreen-hdr")),
+      (True, ["off"]))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="on")
+w.started()
+check("a screen already in HDR is left in HDR afterwards",
+      ("kscreen-doctor output.HDMI-A-1.hdr.disable" in w.read("sequence"),
+       w.read("kscreen-hdr")), (False, ["on"]))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="none")
+argv = w.started()
+check("a screen that cannot do HDR is never asked to, and the session is SDR",
+      ([c for c in w.read("sequence") if "hdr." in c], "--hdr-enabled" in argv), ([], False))
+check("with a warning that says why", "does not report HDR support" in w.output, True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=off\n", wayland=True, hdr="on")
+check("HDR=off keeps the session SDR whatever the screen is set to",
+      "--hdr-enabled" in w.argv(), False)
+w.clean()
 
 print()
 if FAILURES:

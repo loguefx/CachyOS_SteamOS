@@ -66,6 +66,11 @@ on-screen keyboard chord above.
 ## What you get
 
 - **Big Picture in gamescope**, so menus and the in-game overlay stay responsive
+- **A native Wayland window on Plasma**, which KWin can put straight on the TV
+  without compositing it along with your desktop, with VRR and HDR
+- **HDR when your TV has it on** — turn HDR on for that screen in Display
+  Settings and console mode is HDR too; `HDR=on` switches it on just for the
+  session
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
@@ -467,8 +472,9 @@ VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 | `DISPLAY` | *(required)* | Connector to use, e.g. `HDMI-1`. Never `auto` and never an index: if this display is off, console mode waits instead of using another screen |
 | `RESOLUTION` | `auto` | Follow the display's current setting, or force e.g. `1920x1080` |
 | `REFRESH` | `auto` | Follow the display's current setting, or force e.g. `120` |
+| `BACKEND` | `auto` | `auto` is gamescope's Wayland backend on KDE Plasma, placed on `DISPLAY` by a KWin script, and the SDL backend anywhere else. `sdl` forces the older nested X11 window. `wayland` asks for Wayland and says why when it cannot have it |
 | `VRR` | `on` | FreeSync / G-Sync inside console mode |
-| `HDR` | `off` | Only worth enabling if display and games support it |
+| `HDR` | `auto` | `auto` follows the TV: HDR when it is on for that screen in Display Settings. `on` also switches it on for the screen while console mode runs, and back off after. `off` is always SDR. Needs the Wayland backend. Configs written before this have `HDR=off`; change it to `auto` |
 | `TRACKPAD_FIX` | `off` | Preload libextest so the trackpad is also a mouse on the desk. Off (the default) keeps the session cursor and the desktop cursor as two pointers. On only for a gamescope built without libeis |
 | `MOUSE_LAYOUT_APPS` | `Discord, Spotify` | Non-Steam shortcuts, by name or appid, that get a trackpad mouse layout on the Steam Controller unless you picked one. Empty turns it off |
 | `GRAB_CURSOR` | `on` | Hold gamescope in relative mouse mode, which is what makes a nested gamescope draw its own cursor and keeps the pointer in the session. Off hands the cursor back to the desktop, which draws one only while the desktop's pointer is over the session's window |
@@ -490,7 +496,42 @@ VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 
 ## How it works
 
-**Picking the display.** gamescope's `--display-index` is an SDL index, so SDL
+**Two backends, and why Plasma gets the Wayland one.** Nested on SDL, the
+session is an X11 window: every frame goes through XWayland and is composited
+by KWin along with the rest of the desktop, and an X11 window has no way to say
+it is HDR. gamescope's **Wayland backend** hands KWin a native surface instead.
+KWin can scan that out directly when it covers the screen, drive VRR for it as
+a fullscreen game, and take HDR from it through color management. That is the
+default on Plasma (`BACKEND=auto`).
+
+The catch is that the Wayland backend cannot choose a screen: its window opens
+where KWin opens new windows, which is the monitor being played on. So console
+mode loads a small KWin script for the length of the session. It finds
+gamescope's window by **process id** — so no other gamescope can be caught —
+and puts it on the saved screen by **connector name**, fullscreen, as it is
+added, and again whenever the screens change (a TV that slept and woke comes
+back as a new output). There is no SDL index on this path, so none of the
+index trouble below applies; the screen's mode comes from KWin itself
+(`cachy-console-display kwin-resolve`). The script is unloaded when the session
+ends.
+
+Its window's app id is always plain `gamescope`, and there is nothing gamescope
+can be told that changes it. The KWin rule that keeps it from taking the desk's
+focus (`SHARE_DESK`) would therefore catch a gamescope someone at the desk
+starts for their own game, so on this backend that rule only exists while
+console mode runs, and is removed on the way out. If KWin will not load the
+script, console mode says so and starts on the SDL backend instead. On GNOME
+there is no KWin to place the window, so it is always SDL.
+
+**HDR.** With `HDR=auto`, console mode is HDR when KWin has HDR on for that
+screen, and SDR otherwise, so nothing changes until you turn it on in Display
+Settings. With `HDR=on` it switches HDR on for that screen with
+`kscreen-doctor` before gamescope starts, and back off when you leave — the
+TV is console mode's screen for that time anyway. A screen that does not report
+HDR is never asked to. When the session is HDR, games are started with
+`DXVK_HDR=1` and Steam is told it can offer its HDR settings.
+
+**Picking the display (SDL backend).** gamescope's `--display-index` is an SDL index, so SDL
 is asked directly rather than any compositor — that is why the same build works
 on GNOME and Plasma. SDL is asked twice, because neither backend tells the
 whole truth: its **x11** backend names displays by connector and numbers them

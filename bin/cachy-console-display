@@ -389,6 +389,110 @@ def cmd_list(args):
     return 0
 
 
+def with_overrides(config, width, height, refresh):
+    """The mode to run at: the screen's own, unless the config says otherwise.
+
+    An explicit override wins, for the rare panel whose advertised mode is not
+    the one the user wants to game at.
+    """
+    override = config.get("RESOLUTION", "auto")
+    if override and override.lower() != "auto" and "x" in override:
+        try:
+            width, height = (int(v) for v in override.lower().split("x", 1))
+        except ValueError:
+            pass
+    override = config.get("REFRESH", "auto")
+    if override and override.lower() != "auto":
+        try:
+            refresh = int(float(override))
+        except ValueError:
+            pass
+    if not refresh:
+        refresh = 60          # gamescope needs a number; 60 is the safe floor
+    return width, height, refresh
+
+
+# ---- KWin's view of the screens -------------------------------------------
+#
+# gamescope's Wayland backend cannot be pointed at a screen at all: its window
+# opens wherever KWin puts new windows, which is the monitor being played on.
+# A KWin script moves it, by connector name, so there is no SDL index to go
+# stale and no second view of the screens to reconcile -- KWin is asked about
+# its own outputs, under the names it gives them, with their real modes.
+
+KSCREEN_DOCTOR = "kscreen-doctor"
+
+# kscreen's rotation flags. A screen turned on its side swaps width and height.
+ROTATED = (2, 8)
+
+
+def kwin_outputs():
+    """The screens KWin is driving right now, as kscreen-doctor reports them."""
+    try:
+        res = subprocess.run([KSCREEN_DOCTOR, "-j"], capture_output=True,
+                             text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired):
+        raise DisplayError("cannot ask KWin about the screens (is kscreen-doctor installed?)")
+    if res.returncode != 0:
+        raise DisplayError("kscreen-doctor could not list the screens")
+    try:
+        outputs = json.loads(res.stdout).get("outputs") or []
+    except (ValueError, AttributeError):
+        raise DisplayError("kscreen-doctor's answer could not be read")
+
+    found = []
+    for out in outputs:
+        if not out.get("connected") or not out.get("enabled"):
+            continue
+        current = str(out.get("currentModeId"))
+        mode = next((m for m in out.get("modes") or []
+                     if str(m.get("id")) == current), None)
+        size = (mode or {}).get("size") or {}
+        if not size.get("width") or not size.get("height"):
+            continue
+        width, height = int(size["width"]), int(size["height"])
+        if out.get("rotation") in ROTATED:
+            width, height = height, width
+        # kscreen only lists "hdr" for a screen that can do it, and its value is
+        # whether it is on. A screen without the key cannot, whatever it is set to.
+        hdr = "none" if "hdr" not in out or out["hdr"] is None else (
+            "on" if out["hdr"] else "off")
+        pos = out.get("pos") or {}
+        found.append({"connector": out.get("name") or "",
+                      "w": width, "h": height,
+                      "refresh": int(round(float(mode.get("refreshRate") or 0))),
+                      "hdr": hdr,
+                      "x": pos.get("x", 0), "y": pos.get("y", 0)})
+    return found
+
+
+def cmd_kwin_resolve(args):
+    """The saved screen as KWin sees it: WIDTH HEIGHT REFRESH CONNECTOR HDR.
+
+    Never another screen. The same rule as `resolve`: a saved display that is off
+    is waited for, not substituted.
+    """
+    wanted = (args.name or saved_connector() or "").strip()
+    if not wanted or wanted.lower() == "auto" or wanted.isdigit():
+        raise DisplayError(
+            "no display saved — open Console Mode Settings and pick one")
+    found = kwin_outputs()
+    screen = next((o for o in found if connectors_match(o["connector"], wanted)), None)
+    if screen is None:
+        known = ", ".join(o["connector"] for o in found) or "none"
+        raise DisplayError(
+            f"saved display {wanted} is off or unplugged; not using another screen "
+            f"(connected: {known})")
+    width, height, refresh = with_overrides(read_config(), screen["w"], screen["h"],
+                                            screen["refresh"])
+    if args.json:
+        print(json.dumps({"width": width, "height": height, "refresh": refresh,
+                          "connector": screen["connector"], "hdr": screen["hdr"]}))
+    else:
+        print(f"{width} {height} {refresh} {screen['connector']} {screen['hdr']}")
+    return 0
+
+
 def cmd_resolve(args):
     display = pick(args.name, allow_index=bool(args.name and str(args.name).isdigit()))
     config = read_config()
@@ -408,27 +512,8 @@ def cmd_resolve(args):
                 "the two views of the screens do not line up, so the mode of "
                 "each one is still unknown")
 
-    width = display["w"]
-    height = display["h"]
-    refresh = display["refresh"]
-
-    # An explicit override in the config wins, for the rare panel whose
-    # advertised mode is not the one the user wants to game at.
-    override = config.get("RESOLUTION", "auto")
-    if override and override.lower() != "auto" and "x" in override:
-        try:
-            width, height = (int(v) for v in override.lower().split("x", 1))
-        except ValueError:
-            pass
-    override = config.get("REFRESH", "auto")
-    if override and override.lower() != "auto":
-        try:
-            refresh = int(float(override))
-        except ValueError:
-            pass
-
-    if not refresh:
-        refresh = 60          # gamescope needs a number; 60 is the safe floor
+    width, height, refresh = with_overrides(config, display["w"], display["h"],
+                                            display["refresh"])
 
     if args.json:
         print(json.dumps({"index": display["index"], "width": width,
@@ -1778,6 +1863,12 @@ def main():
     p.add_argument("--strict", action="store_true",
                    help="fail while the arrangement of screens is still changing")
     p.set_defaults(func=cmd_resolve)
+
+    p = sub.add_parser("kwin-resolve",
+                       help="the saved display as KWin sees it, for the Wayland backend")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_kwin_resolve)
 
     p = sub.add_parser("has", help="exit 0 if the display is connected")
     p.add_argument("name", nargs="?")

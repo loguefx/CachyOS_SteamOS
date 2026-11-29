@@ -69,7 +69,8 @@ CFG = {
     "DISPLAY_MODEL": "",
     "RESOLUTION": "auto",
     "REFRESH": "auto",
-    "HDR": "off",
+    "BACKEND": "auto",
+    "HDR": "auto",
     "VRR": "on",
     "TRACKPAD_FIX": "off",
     "GRAB_CURSOR": "on",
@@ -268,9 +269,20 @@ def display_helper(*args, merge=False, quiet=True):
 
 class Display:
     index = width = height = refresh = connector = ""
+    # What KWin says about HDR on this screen: on, off, or none (cannot).
+    # Only known on the Wayland backend; the SDL view of a screen has no idea.
+    hdr = "none"
 
     def line(self):
+        if BACKEND == "wayland":
+            return f"{self.width} {self.height} {self.refresh} {self.connector} {self.hdr}"
         return f"{self.index} {self.width} {self.height} {self.refresh} {self.connector}"
+
+    def describe(self):
+        """Where the session goes, the way the start line and status say it."""
+        if BACKEND == "wayland":
+            return f"{self.connector} at {self.width}x{self.height}@{self.refresh}Hz"
+        return f"{self.connector} (display {self.index}) at {self.width}x{self.height}@{self.refresh}Hz"
 
 
 SCREEN = Display()
@@ -279,6 +291,78 @@ RESOLVE_ERROR = ""
 
 def wanted_display():
     return DISPLAY_OVERRIDE or CFG["DISPLAY"]
+
+
+# ---- which backend ------------------------------------------------------
+#
+# Nested on SDL, every frame of the session is handed to KWin as an X11 window
+# and composited along with the rest of the desktop, and an X11 window has no
+# way to say it is HDR. gamescope's Wayland backend gives KWin a native surface
+# instead: KWin can put it straight on the screen without compositing it
+# (direct scanout), drive VRR for it as a fullscreen game, and take HDR from it
+# through color management.
+#
+# What the Wayland backend cannot do is choose a screen -- its window opens
+# where KWin opens new windows, which is the monitor being played on. A KWin
+# script moves it to the saved screen by connector name (see kwin_place), so it
+# is KDE only, and anywhere the script cannot be loaded the SDL backend is used
+# exactly as before.
+
+BACKEND = "sdl"
+
+
+def kwin_scripting_available():
+    return (on_kde() and have("qdbus6") and have("kscreen-doctor")
+            and ok(["qdbus6", "org.kde.KWin", "/Scripting"]))
+
+
+def choose_backend():
+    want = CFG["BACKEND"].strip().lower() or "auto"
+    if want == "sdl":
+        return "sdl"
+    if want not in ("auto", "wayland"):
+        warn(f"BACKEND={CFG['BACKEND']} is not auto, wayland or sdl; using auto")
+    if kwin_scripting_available():
+        return "wayland"
+    if want == "wayland":
+        warn("BACKEND=wayland needs KDE Plasma (KWin scripting and kscreen-doctor); "
+             "using the SDL backend")
+    return "sdl"
+
+
+def resolve_screen():
+    return resolve_display_kwin() if BACKEND == "wayland" else resolve_display()
+
+
+# KWin names its own screens, so none of the SDL index's trouble applies: no
+# second view to line up, nothing to go stale. A screen that has just woken can
+# still be mid-modeset, though, so two readings that agree are what is trusted,
+# the same as on the SDL path.
+def resolve_display_kwin():
+    global RESOLVE_ERROR
+    wanted = wanted_display()
+    previous, said = None, False
+    line = ""
+    for attempt in range(12):
+        rc, line = display_helper("kwin-resolve", wanted, merge=True)
+        if rc != 0:
+            RESOLVE_ERROR = strip_helper_prefix(line)
+            return False
+        if line == previous:
+            break
+        if previous is not None and not said:
+            say("Waiting for the displays to settle…")
+            said = True
+        previous = line
+        if attempt < 11:
+            time.sleep(0.4)
+    fields = line.split()
+    if len(fields) < 5:
+        RESOLVE_ERROR = "could not work out which display to use"
+        return False
+    SCREEN.width, SCREEN.height, SCREEN.refresh, SCREEN.connector, SCREEN.hdr = fields[:5]
+    SCREEN.index = ""
+    return True
 
 
 def strip_helper_prefix(text):
@@ -685,21 +769,85 @@ def extra_gamescope_args():
         return text.split()
 
 
+# ---- HDR ----------------------------------------------------------------
+#
+# HDR=auto (the default) follows the television: if HDR is on for that screen in
+# the desktop's display settings, console mode is HDR too, and if it is off the
+# session is SDR, so nothing changes until someone turns it on. HDR=on goes
+# further and turns it on for the screen while console mode runs, then puts it
+# back. Either way it needs the Wayland backend: an SDL window is an X11 window,
+# which KWin has no way to receive HDR from.
+
+HDR_TURNED_ON = False
+
+
+def hdr_active():
+    mode = CFG["HDR"].strip().lower()
+    if BACKEND != "wayland":
+        # As it always was: the flag is passed, for what it is worth nested.
+        return is_on(mode)
+    if mode == "auto":
+        return SCREEN.hdr == "on"
+    return is_on(mode) and SCREEN.hdr in ("on", "off")
+
+
+def kscreen_hdr(connector, enable):
+    return ok(["kscreen-doctor", f"output.{connector}.hdr.{'enable' if enable else 'disable'}"])
+
+
+# HDR=on with the screen's HDR off: switch it on for the session. Checked again
+# afterwards, because a TV that only claims HDR can refuse the mode.
+def prepare_hdr():
+    global HDR_TURNED_ON
+    if BACKEND != "wayland" or not is_on(CFG["HDR"]):
+        return
+    if SCREEN.hdr == "none":
+        warn(f"HDR is on, but {SCREEN.connector} does not report HDR support; "
+             "console mode runs in SDR.")
+        return
+    if SCREEN.hdr == "on":
+        return
+    say(f"Turning HDR on for {SCREEN.connector} while console mode runs…")
+    if not kscreen_hdr(SCREEN.connector, True):
+        warn(f"KWin would not turn HDR on for {SCREEN.connector}; console mode runs in SDR.")
+        return
+    HDR_TURNED_ON = True
+    rc, line = display_helper("kwin-resolve", SCREEN.connector)
+    fields = line.split()
+    SCREEN.hdr = fields[4] if rc == 0 and len(fields) >= 5 else "off"
+    if SCREEN.hdr != "on":
+        warn(f"{SCREEN.connector} did not switch to HDR; console mode runs in SDR.")
+
+
+def restore_hdr():
+    global HDR_TURNED_ON
+    if HDR_TURNED_ON:
+        kscreen_hdr(SCREEN.connector, False)
+        HDR_TURNED_ON = False
+
+
 def gamescope_argv():
     s = SCREEN
+    wayland = BACKEND == "wayland"
     argv = ["gamescope",
             "-w", s.width, "-h", s.height,
             "-W", s.width, "-H", s.height,
-            "-r", s.refresh,
-            "--fullscreen",
-            "--force-windows-fullscreen",
-            "--steam",
-            "--xwayland-count", "2",
-            "--expose-wayland"]
+            "-r", s.refresh]
+    # On SDL, gamescope makes its own window fullscreen on the screen it was
+    # pointed at. On Wayland that request would be granted on whichever screen
+    # KWin opened the window on -- the desk's -- before the placement script
+    # moved it, so the script makes it fullscreen once it is on the television.
+    if not wayland:
+        argv.append("--fullscreen")
+    argv += ["--force-windows-fullscreen",
+             "--steam",
+             "--xwayland-count", "2",
+             "--expose-wayland"]
 
     if is_on(CFG["VRR"]):
         argv.append("--adaptive-sync")
-    if is_on(CFG["HDR"]):
+    hdr = hdr_active()
+    if hdr:
         argv.append("--hdr-enabled")
 
     # Realtime scheduling silently does nothing without CAP_SYS_NICE, so only
@@ -707,11 +855,14 @@ def gamescope_argv():
     if gamescope_has_rt():
         argv.append("--rt")
 
-    # Only the SDL backend can target a specific output, and only through
-    # XWayland: SDL's Wayland driver cannot position windows, so the compositor
-    # would choose the screen instead of us.
-    argv += ["--backend", "sdl", "--display-index", s.index,
-             "--prefer-output", s.connector]
+    if wayland:
+        argv += ["--backend", "wayland"]
+    else:
+        # The SDL backend can only target a specific output through XWayland:
+        # SDL's Wayland driver cannot position windows, so the compositor would
+        # choose the screen instead of us.
+        argv += ["--backend", "sdl", "--display-index", s.index,
+                 "--prefer-output", s.connector]
 
     # On, because it is what draws a cursor at all in a session nested on a
     # desktop. gamescope decides in ShouldDrawCursor(), and the deciding line for
@@ -746,6 +897,11 @@ def gamescope_argv():
     # gamepad") reject. As an Xbox 360 pad every game takes it.
     if is_on(CFG["STEAM_PAD_AS_XBOX"]):
         argv.append("PROTON_SPOOF_STEAMINPUT_VIDPID=1")
+
+    # DXVK only presents HDR when asked to, and Steam only offers its HDR
+    # settings in a gamescope that says it can.
+    if hdr:
+        argv += ["DXVK_HDR=1", "STEAM_GAMESCOPE_HDR_SUPPORTED=1"]
 
     # The preload is never exported, because gamescope carries CAP_SYS_NICE for
     # realtime scheduling and file capabilities put a process into glibc's
@@ -991,15 +1147,25 @@ def kwrite(group, key, value=None):
     run(argv)
 
 
+# On the Wayland backend gamescope's window is a native Wayland one, and its
+# app_id is always plain "gamescope": nothing gamescope can be told changes it.
+# A rule for that class would also catch a gamescope someone at the desk starts
+# for a game of their own, so this one only exists while console mode runs.
+KWIN_WAYLAND_RULE_ID = "cachy-console-gamescope-wayland"
+WAYLAND_APP_ID = "gamescope"
+FOCUS_RULE_TEXT = "Cachy Console: never take focus from the desk"
+WAYLAND_RULE_TEXT = "Cachy Console: never take focus from the desk (only while console mode runs)"
+
+
 # Puts the rule in (on) or takes it out (off). Returns True only when the file
 # changed, so KWin is asked to reload just once rather than on every start.
-def kwin_focus_rule(want, rule_id=KWIN_RULE_ID, wmclass=GS_WMCLASS):
+def kwin_focus_rule(want, rule_id=KWIN_RULE_ID, wmclass=GS_WMCLASS, text=FOCUS_RULE_TEXT):
     if not (have("kreadconfig6") and have("kwriteconfig6")):
         return False
-    rules = [r for r in kread("General", "rules").split(",") if r]
+    rules = rule_list()
     present = rule_id in rules
     keep = [r for r in rules if r != rule_id]
-    keys = [("Description", "Cachy Console: never take focus from the desk"),
+    keys = [("Description", text),
             ("wmclass", wmclass),
             ("wmclassmatch", "1"),
             ("acceptfocus", "false"),
@@ -1016,9 +1182,24 @@ def kwin_focus_rule(want, rule_id=KWIN_RULE_ID, wmclass=GS_WMCLASS):
             return False
         for k, _ in keys:
             kwrite(rule_id, k)
+    joined = ",".join(keep)
     kwrite("General", "count", str(len(keep)))
-    kwrite("General", "rules", ",".join(keep))
+    kwrite("General", "rules", joined)
+    # Where Plasma 6 keeps the list now. KWin rewrites rules/count into this the
+    # first time it reloads, and from then on reads only this -- so a rule
+    # written to rules alone would be in place but could never be taken out.
+    kwrite("General", "Order", joined)
     return True
+
+
+def rule_list():
+    """The rules KWin knows about, under either name it has kept them by."""
+    seen = []
+    for key in ("Order", "rules"):
+        for r in kread("General", key).split(","):
+            if r and r not in seen:
+                seen.append(r)
+    return seen
 
 
 def kwin_reload():
@@ -1032,22 +1213,133 @@ def on_kde():
     return "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "")
 
 
+def wayland_focus_rule(want):
+    return kwin_focus_rule(want, KWIN_WAYLAND_RULE_ID, WAYLAND_APP_ID, WAYLAND_RULE_TEXT)
+
+
 # KWin only: elsewhere there is no rule to write, and the window behaves as it
-# always has.
+# always has. The Wayland rule is taken out on every SDL start too, in case a
+# session that ended badly left it behind.
 def share_desk():
     if not on_kde():
         return
-    if kwin_focus_rule(is_on(CFG["SHARE_DESK"])):
-        if not kwin_reload():
-            warn("could not ask KWin to reload its window rules")
+    changed = kwin_focus_rule(is_on(CFG["SHARE_DESK"]))
+    if wayland_focus_rule(BACKEND == "wayland" and is_on(CFG["SHARE_DESK"])):
+        changed = True
+    if changed and not kwin_reload():
+        warn("could not ask KWin to reload its window rules")
+
+
+def unshare_desk():
+    if on_kde() and wayland_focus_rule(False):
+        kwin_reload()
+
+
+# ---- putting the window on the television ---------------------------------
+#
+# The Wayland backend's window opens wherever KWin opens new windows. This
+# script, loaded for one session and unloaded when it ends, finds gamescope's
+# window by process id -- so no other gamescope can be caught -- and puts it on
+# the saved screen by connector name, fullscreen. It does it as the window is
+# added, before KWin draws a frame of it anywhere else, and again whenever the
+# screens change: a television that slept and woke comes back as a new output.
+
+KWIN_SCRIPT_NAME = "cachy-console-place"
+
+PLACE_SCRIPT = """\
+// Written by cachy-console for one console session, and unloaded when it ends.
+const PID = %(pid)d;
+const OUTPUT = %(output)s;
+let busy = false;
+function target() {
+    const screens = workspace.screens;
+    for (let i = 0; i < screens.length; i++)
+        if (screens[i].name === OUTPUT) return screens[i];
+    return null;
+}
+function place(w) {
+    if (busy || !w || w.pid !== PID) return;
+    const o = target();
+    if (!o || (w.output === o && w.fullScreen)) return;
+    busy = true;
+    try {
+        if (w.fullScreen) w.fullScreen = false;
+        workspace.sendClientToScreen(w, o);
+        w.fullScreen = true;
+    } finally {
+        busy = false;
+    }
+}
+function watch(w) {
+    if (!w || w.pid !== PID) return;
+    place(w);
+    w.outputChanged.connect(function () { place(w); });
+    w.fullScreenChanged.connect(function () { place(w); });
+}
+workspace.windowAdded.connect(watch);
+workspace.screensChanged.connect(function () { workspace.windowList().forEach(place); });
+workspace.windowList().forEach(watch);
+"""
+
+
+def runtime_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", NAME)
+
+
+def kwin_unplace():
+    ok(["qdbus6", "org.kde.KWin", "/Scripting",
+        "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_NAME])
+
+
+def kwin_place(pid, connector):
+    """Load the placement script for this gamescope. False if KWin refused it."""
+    path = os.path.join(runtime_dir(), "place.js")
+    try:
+        os.makedirs(runtime_dir(), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(PLACE_SCRIPT % {"pid": pid, "output": json.dumps(connector)})
+    except OSError:
+        return False
+    # One at a time: a script left by a session that was killed is replaced.
+    kwin_unplace()
+    rc, script_id = output(["qdbus6", "org.kde.KWin", "/Scripting",
+                            "org.kde.kwin.Scripting.loadScript", path, KWIN_SCRIPT_NAME])
+    script_id = script_id.strip()
+    if rc != 0 or not script_id.isdigit():
+        return False
+    return ok(["qdbus6", "org.kde.KWin", f"/Scripting/Script{script_id}",
+               "org.kde.kwin.Script.run"])
 
 
 # ---- starting a session -------------------------------------------------
+
+def backend_summary():
+    if BACKEND == "wayland":
+        return f"wayland (KWin puts the window on {SCREEN.connector or 'the saved display'})"
+    return "sdl"
+
+
+def hdr_summary():
+    if BACKEND != "wayland":
+        return "on" if hdr_active() else "off (needs the Wayland backend)"
+    mode = CFG["HDR"].strip().lower()
+    if SCREEN.hdr == "none":
+        return f"off ({SCREEN.connector} does not support HDR)"
+    if hdr_active() and SCREEN.hdr == "on":
+        return "on"
+    if is_on(mode):
+        return f"on (switched on for {SCREEN.connector} while console mode runs)"
+    if mode == "auto":
+        return f"off (HDR=auto, and HDR is off for {SCREEN.connector} in Display Settings)"
+    return "off"
+
 
 def dry_run_report(argv):
     warn_extest()
     say("Would run:")
     say("  " + " ".join(argv))
+    say(f"  backend: {backend_summary()}")
+    say(f"  HDR: {hdr_summary()}")
     say("  HDMI audio:")
     _, route = display_helper("audio-route", "--dry-run")
     indent(route, "    ")
@@ -1093,6 +1385,7 @@ class Session:
     def __init__(self):
         self.gamescope = None
         self.armed = False
+        self.placed = False
 
     # Whatever happens next -- a session that ran for hours, a gamescope that
     # never came up, or the desktop client refusing to quit -- the two things
@@ -1113,8 +1406,48 @@ class Session:
                 gs.wait()
             except OSError:
                 pass
+        if self.placed:
+            kwin_unplace()
+        unshare_desk()
+        restore_hdr()
         run([HELPER_DISPLAY, "audio-restore"])
         restart_desktop_steam()
+
+
+# KWin would not take the placement script, so the Wayland window would stay on
+# whatever screen it opened on. The SDL backend can still name the screen, by
+# index, so the session is started again on that -- the way it always was.
+def fall_back_to_sdl(gamescope):
+    global BACKEND
+    warn("KWin would not load the placement script; using the SDL backend instead.")
+    # Nothing has started inside it yet, and gamescope sits on SIGTERM, so the
+    # whole tree goes at once -- including steam-in-session, which would
+    # otherwise start a Big Picture with no compositor to draw on.
+    kill_tree(gamescope.pid)
+    try:
+        gamescope.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    restore_hdr()
+    BACKEND = "sdl"
+    share_desk()
+    if not resolve_display():
+        die(RESOLVE_ERROR)
+    replacement = spawn(gamescope_argv(), stdin=DEVNULL)
+    if replacement is None:
+        die("could not start gamescope")
+    return replacement
+
+
+def kill_tree(pid):
+    """SIGKILL a process and everything below it, children first."""
+    _, text = output(["pgrep", "-P", str(pid)])
+    for child in text.split():
+        kill_tree(int(child))
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
 
 
 def on_signal(signum, _frame):
@@ -1134,7 +1467,7 @@ def start_console():
             die("no display saved. Open Console Mode Settings and pick one.\n"
                 "It will not choose a screen for you.")
 
-    if not resolve_display():
+    if not resolve_screen():
         die(RESOLVE_ERROR)
     argv = gamescope_argv()
 
@@ -1142,12 +1475,13 @@ def start_console():
         dry_run_report(argv)
         return 0
 
-    # The index is in here because it is the only part gamescope acts on, and the
-    # only part that can be wrong without anything looking wrong: a session that
-    # came up on the gaming monitor with this line naming the projector is the
-    # whole bug, and the number is what tells the two apart afterwards.
+    # On SDL the index is in here because it is the only part gamescope acts on,
+    # and the only part that can be wrong without anything looking wrong: a
+    # session that came up on the gaming monitor with this line naming the
+    # projector is the whole bug, and the number is what tells the two apart.
     s = SCREEN
-    say(f"Console mode on {s.connector} (display {s.index}) at {s.width}x{s.height}@{s.refresh}Hz.")
+    extra = " (Wayland backend)" if BACKEND == "wayland" else ""
+    say(f"Console mode on {s.describe()}{extra}.")
     warn_extest()
     # Checked here, before gamescope takes over a screen: stop_steam refuses too,
     # but by then the session would already be on the television.
@@ -1169,12 +1503,15 @@ def start_console():
     # into display ID 0 -- the primary screen, which is the monitor being played
     # on. One strict reading that matches is enough to go on; only a change is
     # worth the full wait for the layout to settle.
-    rc, fresh = display_helper("resolve", "--strict", wanted_display())
+    if BACKEND == "wayland":
+        rc, fresh = display_helper("kwin-resolve", wanted_display())
+    else:
+        rc, fresh = display_helper("resolve", "--strict", wanted_display())
     if rc != 0 or fresh != s.line():
         before = s.index
-        if not resolve_display():
+        if not resolve_screen():
             die(RESOLVE_ERROR)
-        if s.index != before:
+        if BACKEND == "sdl" and s.index != before:
             say(f"The screens were renumbered: {s.connector} is display {s.index} now.")
         argv = gamescope_argv()
 
@@ -1184,6 +1521,10 @@ def start_console():
         signal.signal(sig, on_signal)
     session.armed = True
     try:
+        # Inside the try: switching the TV to HDR is something to undo.
+        if BACKEND == "wayland" and is_on(CFG["HDR"]):
+            prepare_hdr()
+            argv = gamescope_argv()
         # gamescope first and the desktop client second, so the screen changes as
         # soon as the button is pressed instead of after Steam has finished
         # quitting -- measured here, that wait was 3.3s of the 10 it took Big
@@ -1192,6 +1533,10 @@ def start_console():
         session.gamescope = spawn(argv, stdin=DEVNULL)
         if session.gamescope is None:
             die("could not start gamescope")
+        if BACKEND == "wayland":
+            session.placed = kwin_place(session.gamescope.pid, s.connector)
+            if not session.placed:
+                session.gamescope = fall_back_to_sdl(session.gamescope)
         stop_steam()
 
         # gamescope often forks to gamescope-wl and the parent exits immediately.
@@ -1234,10 +1579,18 @@ DISPLAY={DISPLAY}
 RESOLUTION={RESOLUTION}
 REFRESH={REFRESH}
 
+# How gamescope reaches the screen. "auto" is the Wayland backend on KDE
+# Plasma: a native window KWin can scan out directly, with VRR and HDR, put on
+# the screen above by a KWin script. "sdl" is the older nested X11 window, which
+# also works on GNOME. "auto" falls back to sdl wherever Wayland cannot be used.
+BACKEND={BACKEND}
+
 # Variable refresh rate (FreeSync/G-Sync) inside console mode.
 VRR={VRR}
 
-# HDR. Only worth turning on if the display and your games support it.
+# HDR. "auto" follows the television: on when HDR is on for that screen in
+# Display Settings. "on" also switches it on for the screen while console mode
+# runs, and back off afterwards. Needs the Wayland backend.
 HDR={HDR}
 
 # Preload extest so Steam's trackpad becomes a real mouse on the desk. Off,
@@ -1401,8 +1754,10 @@ def setup():
     reply = ask("Enable variable refresh rate (FreeSync/G-Sync)? [Y/n] ")
     CFG["VRR"] = "off" if reply.lower().startswith("n") else "on"
 
-    reply = ask("Enable HDR? Only if your display and games support it. [y/N] ")
-    CFG["HDR"] = "on" if reply.lower().startswith("y") else "off"
+    reply = ask("HDR: follow the TV's own setting, always on, or off? [AUTO/on/off] ")
+    reply = reply.strip().lower()
+    CFG["HDR"] = "on" if reply in ("on", "y", "yes") else (
+        "off" if reply in ("off", "n", "no") else "auto")
 
     write_config()
     say()
@@ -1476,8 +1831,7 @@ def status_sharing():
         say("  focus: not KDE, so console mode's window may take the desk's")
         say("  mouse and keyboard when it opens (SHARE_DESK needs KWin).")
     elif is_on(CFG["SHARE_DESK"]):
-        rules = kread("General", "rules")
-        if KWIN_RULE_ID in rules.split(",") and kread(KWIN_RULE_ID, "acceptfocus") == "false":
+        if KWIN_RULE_ID in rule_list() and kread(KWIN_RULE_ID, "acceptfocus") == "false":
             say("  focus: the KWin rule is in place; console mode never takes the")
             say("  desk's mouse or keyboard (SHARE_DESK=on).")
         else:
@@ -1774,10 +2128,15 @@ def status():
     say("== what would run ==")
     if not have("gamescope"):
         say("  gamescope is missing, so nothing can run yet.")
-    elif resolve_display():
+    elif resolve_screen():
         argv = gamescope_argv()
         s = SCREEN
-        say(f"  display: {s.connector} (gamescope index {s.index}) at {s.width}x{s.height}@{s.refresh}Hz")
+        if BACKEND == "wayland":
+            say(f"  display: {s.connector} at {s.width}x{s.height}@{s.refresh}Hz")
+        else:
+            say(f"  display: {s.connector} (gamescope index {s.index}) at {s.width}x{s.height}@{s.refresh}Hz")
+        say(f"  backend: {backend_summary()}")
+        say(f"  HDR: {hdr_summary()}")
         say("  " + " ".join(argv))
     else:
         warn(RESOLVE_ERROR or "cannot resolve the configured display")
@@ -1871,7 +2230,7 @@ def exec_helper(name, args=()):
 
 
 def main(argv):
-    global DRY_RUN, DISPLAY_OVERRIDE, HELPER_DISPLAY
+    global DRY_RUN, DISPLAY_OVERRIDE, HELPER_DISPLAY, BACKEND
     command, args = "start", []
     i = 0
     while i < len(argv):
@@ -1896,6 +2255,8 @@ def main(argv):
 
     load_config()
     HELPER_DISPLAY = find_helper(f"{NAME}-display")
+    if command in ("start", "status", "check"):
+        BACKEND = choose_backend()
 
     if command == "start":
         return start_console()
