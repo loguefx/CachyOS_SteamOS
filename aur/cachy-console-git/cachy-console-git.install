@@ -32,6 +32,10 @@ post_upgrade() {
     echo "    systemctl --user daemon-reload"
     echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service"
     echo
+    echo "  On Plasma, console mode now runs gamescope's Wayland backend (BACKEND=auto)"
+    echo "  and can follow the TV's HDR setting. A config written before has HDR=off;"
+    echo "  change it to HDR=auto in ~/.config/cachy-console/config to use it."
+    echo
 }
 
 post_remove() {

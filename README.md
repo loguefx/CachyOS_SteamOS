@@ -132,6 +132,15 @@ paru -S cachy-console-git
 cachy-console first-run
 ```
 
+`packaging/cachyos/PKGBUILD` is the release package, `cachy-console`, built
+from a tagged version rather than the main branch. It is the form a
+distribution repository takes, CachyOS's own included, and builds the same
+files into `/usr`. To build it from a release tag yourself:
+
+```bash
+cd packaging/cachyos && makepkg -si
+```
+
 `first-run` enables the Steam-button and audio services, picks a display, and
 queues Discord / Spotify library tiles. Steam rewrites its shortcut file
 from memory when it quits, so those tiles are written the next time Steam is

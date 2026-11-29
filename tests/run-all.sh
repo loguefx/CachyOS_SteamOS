@@ -3,7 +3,7 @@
 # the tests drive the logic with fakes, so they are safe mid-game.
 set -uo pipefail
 
-cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
+cd -- "$(dirname -- "${BASH_SOURCE[0]}")" || exit 1
 
 failed=0
 for suite in test-display.py test-watch.py test-prompt.py test-steam-restart.py test-exit.py test-session-select.py test-audio.py test-hdmi-audio.py test-shortcut.py test-app.py test-controllers.py test-pad-layouts.py test-pads.py test-display-choice.py test-gamescope-args.py test-compat.py; do

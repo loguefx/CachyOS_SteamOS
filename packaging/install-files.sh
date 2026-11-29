@@ -56,7 +56,9 @@ install -Dm644 "$SRC/share/root/50-cachy-console-usb-system.rules" \
 
 install -Dm644 "$SRC/share/extest-init/cachy-extest-init.c" \
     "$ROOT/share/cachy-console/cachy-extest-init.c"
-install -Dm644 "$SRC/LICENSE" "$DESTDIR/usr/share/licenses/cachy-console-git/LICENSE"
+# Under the package's own name: cachy-console-git from the AUR, cachy-console
+# from a release build.
+install -Dm644 "$SRC/LICENSE" "$DESTDIR/usr/share/licenses/${PKGNAME:-cachy-console-git}/LICENSE"
 
 # Same $LIB layout install.sh uses, so Steam's 32-bit client and 64-bit
 # children each pick the matching guard.

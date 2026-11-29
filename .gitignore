@@ -7,3 +7,10 @@ aur/**/src/
 aur/**/pkg/
 aur/**/*.pkg.tar*
 aur/**/*.log
+
+# makepkg leftovers next to the release PKGBUILD
+packaging/**/src/
+packaging/**/pkg/
+packaging/**/*.pkg.tar*
+packaging/**/*.tar.gz
+packaging/**/*.log
