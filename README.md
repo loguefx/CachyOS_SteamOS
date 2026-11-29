@@ -477,9 +477,11 @@ where picking the television as the source captures console mode along with it.
 edit by hand. `cachy-console setup` and `./install.sh` only update the display,
 VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 
-Every setting below is also in the **Cachy Console** window: the display,
-audio, player one and performance choices up top, and the rest under **All
-settings**. Saving writes only what you changed, and restarts the Steam-button
+Every setting below is also in the **Cachy Console** window, in tabs:
+**Video** (the display, backend, HDR, VRR), **Audio** (output, microphone, which
+games are heard), **Controllers** (player one and the rest of input),
+**Performance**, **TV power**, and **Steam** (the Steam button, Decky, library
+tiles, extra gamescope arguments). Saving writes only what you changed, and restarts the Steam-button
 or audio service when you change a setting it reads, unless console mode is
 running, in which case that waits until you leave it.
 
@@ -593,7 +595,7 @@ output is switched back off, and with `SCREEN_OFF_AFTER=on` a screen it
 powered on over PJLink or CEC goes back to standby. A TV someone else had on is
 never switched off. `cachy-console screen status` shows which of these your
 screen can use; `cachy-console screen on` and `screen off` try them by hand. All
-of it is under *Turning the TV on* in Cachy Console's All settings.
+of it is on Cachy Console's **TV power** tab.
 
 **Decky Loader.** Decky adds plugins to Quick Access, as on a Steam Deck. It
 is a separate program, PluginLoader, that attaches to Steam's interface over
