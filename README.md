@@ -477,6 +477,12 @@ where picking the television as the source captures console mode along with it.
 edit by hand. `cachy-console setup` and `./install.sh` only update the display,
 VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 
+Every setting below is also in the **Cachy Console** window: the display,
+audio, player one and performance choices up top, and the rest under **All
+settings**. Saving writes only what you changed, and restarts the Steam-button
+or audio service when you change a setting it reads, unless console mode is
+running, in which case that waits until you leave it.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `DISPLAY` | *(required)* | Connector to use, e.g. `HDMI-1`. Never `auto` and never an index: if this display is off, console mode waits instead of using another screen |
