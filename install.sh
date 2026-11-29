@@ -127,14 +127,21 @@ mkdir -p "$APP_DIR"
 install -m644 "$SRC/share/applications/cachy-console.desktop" "$APP_DIR/"
 install -m644 "$SRC/share/applications/cachy-console-settings.desktop" "$APP_DIR/"
 # Plasma's app menu uses a PATH without ~/.local/bin, so TryExec would hide
-# the picker unless these point at the files we just installed.
-sed -i "s|^Exec=cachy-console$|Exec=$BIN_DIR/cachy-console|" \
-    "$APP_DIR/cachy-console.desktop"
-sed -i "s|^Exec=cachy-console settings$|Exec=$BIN_DIR/cachy-console settings|" \
-    "$APP_DIR/cachy-console-settings.desktop"
-sed -i "s|^TryExec=cachy-console-settings$|TryExec=$BIN_DIR/cachy-console-settings|" \
-    "$APP_DIR/cachy-console-settings.desktop"
+# the picker unless these point at the files we just installed. Every Exec,
+# the right-click actions' included.
+sed -i -E "s#^(Try)?Exec=cachy-console#\1Exec=$BIN_DIR/cachy-console#" \
+    "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop"
+# The old Exit Console Mode entry, from before Power → Switch to Desktop worked.
+rm -f "$APP_DIR/cachy-console-exit.desktop"
 printf '  %s -> %s\n' "desktop entries" "$APP_DIR"
+
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+install -Dm644 "$SRC/share/icons/cachy-console.svg" "$ICON_DIR/cachy-console.svg"
+printf '  %s -> %s\n' "icon" "$ICON_DIR"
+# Menus notice new entries by themselves; these only make it immediate.
+have update-desktop-database && update-desktop-database -q "$APP_DIR" 2>/dev/null || true
+have gtk-update-icon-cache && [[ -f "${ICON_DIR%/scalable/apps}/index.theme" ]] \
+    && gtk-update-icon-cache -q "${ICON_DIR%/scalable/apps}" 2>/dev/null || true
 
 # Plasma often does not copy DISPLAY/XAUTHORITY into systemd --user. This
 # autostart does it on both GNOME and KDE after the session is up.

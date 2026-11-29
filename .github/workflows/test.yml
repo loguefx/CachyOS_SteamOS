@@ -16,7 +16,7 @@ jobs:
         run: |
           pacman -Syu --noconfirm --needed \
             git python gcc procps-ng util-linux systemd kconfig libpulse \
-            shellcheck ruff
+            shellcheck ruff desktop-file-utils sdl2-compat
 
       - uses: actions/checkout@v4
 
