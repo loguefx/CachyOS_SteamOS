@@ -236,7 +236,7 @@ set_tv("gone")
 rc, why = wake()
 check("is refused, not guessed at", (rc, log()), (2, []))
 check("and the message says what would make it work",
-      all(w in why for w in ("Active or", "SCREEN_PJLINK", "USB-CEC")), True)
+      all(w in why for w in ("Active or", "PJLink", "USB-CEC", "TV power tab")), True)
 
 configure("SCREEN_WAKE=off\n")
 set_tv("off")
@@ -286,7 +286,7 @@ configure("SCREEN_PJLINK=127.0.0.1:1\n")
 set_tv("gone")
 rc, why = wake()
 check("a projector that does not answer is a clear failure, not a hang",
-      (rc, "not connected" in why), (2, True))
+      (rc, "cannot see" in why), (2, True))
 
 print()
 print("a TV through HDMI-CEC")
@@ -339,7 +339,11 @@ case "$1" in
     has)         [[ "$(cat "$CACHY_TEST_TV")" == on ]] ;;
     screen-wake) echo "screen-wake $2" >> "$CACHY_TEST_LOG"
                  [[ "$(cat "$CACHY_TEST_TV")" == off ]] && echo on > "$CACHY_TEST_TV"
-                 [[ "$(cat "$CACHY_TEST_TV")" == on ]] ;;
+                 if [[ "$(cat "$CACHY_TEST_TV")" == gone ]]; then
+                     echo "cachy-console-display: PJLink: cannot reach 10.0.0.9:4352" >&2
+                     echo "cachy-console-display: The PC cannot see $2 while it is in standby." >&2
+                     exit 2
+                 fi ;;
 esac
 """)
 configure("")
@@ -353,6 +357,8 @@ check("with a notification, since a TV takes a while to come up",
 set_tv("gone")
 session = ccw.Session("cachy-console", helper, "HDMI-A-1")
 first = session.connected()
+check("one that cannot be woken keeps the reason, for the notification",
+      session.wake_error, "The PC cannot see HDMI-A-1 while it is in standby.")
 second = session.connected()
 check("one that cannot be woken is tried once, not on every poll",
       (first, second, log().count("screen-wake HDMI-A-1")), (False, False, 2))

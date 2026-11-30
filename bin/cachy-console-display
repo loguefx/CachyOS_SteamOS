@@ -758,10 +758,11 @@ def cmd_screen_wake(args):
         write_screen_state(done)
         if not powered:
             raise DisplayError(
-                f"{connector} is not connected, so there is no output to switch on. "
-                "If it is a TV or projector in standby, set its standby to Active or "
-                "Network (not Eco) so the PC can still see it, or set SCREEN_PJLINK "
-                "for a projector on the network, or plug in a USB-CEC adapter.")
+                f"The PC cannot see {connector} while it is in standby, so there is "
+                "nothing to switch on. Set the TV or projector's standby to Active or "
+                "Network instead of Eco, so its HDMI port stays awake. Or, on Cachy "
+                "Console's TV power tab, give a networked projector's address "
+                "(PJLink), or plug in a USB-CEC adapter (HDMI Link, Anynet+).")
         print(f"asked {connector} to power on ({', '.join(powered)}); waiting for it…")
         state = wait_for_screen(connector, float(_setting(config, "SCREEN_WAKE_WAIT", "60")))
         if state not in ("on", "off"):

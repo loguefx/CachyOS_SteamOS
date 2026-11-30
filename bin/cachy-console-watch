@@ -728,6 +728,8 @@ class Session:
         if last is not None and time.monotonic() - last < self.WAKE_RETRY:
             return False
         self._woke_at = time.monotonic()
+        # Why it could not be woken, in the helper's words, for the notification.
+        self.wake_error = ""
         if self.dry_run:
             log(f"would wake {self.display}")
             return False
@@ -741,7 +743,13 @@ class Session:
         detail = (res.stdout + res.stderr).strip()
         if detail:
             log(detail)
-        return res.returncode == 0 and self._has()
+        if res.returncode == 0 and self._has():
+            return True
+        for line in reversed(res.stderr.strip().splitlines()):
+            if line.startswith("cachy-console-display: ") and "PJLink:" not in line:
+                self.wake_error = line[len("cachy-console-display: "):]
+                break
+        return False
 
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a
@@ -1559,13 +1567,22 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                     # press -- which is worth saying, because the alternative
                     # reading of the same screen is that it went to the wrong one.
                     if not session.connected():
-                        stand_down(
-                            "disconnected",
-                            f"{session.display} is off or unplugged, so Big "
-                            f"Picture is staying on the desktop rather than "
-                            f"opening on another screen. Turn it on and console "
-                            f"mode moves there on its own.",
-                            headline=f"Console mode is waiting for {session.display}")
+                        # A wake that was tried and failed says why, and what to
+                        # change; that is the useful thing to see from the couch.
+                        why = getattr(session, "wake_error", "")
+                        if why:
+                            stand_down(
+                                "wake-failed",
+                                f"{why} Big Picture is staying on the desktop.",
+                                headline=f"Could not turn on {session.display}")
+                        else:
+                            stand_down(
+                                "disconnected",
+                                f"{session.display} is off or unplugged, so Big "
+                                f"Picture is staying on the desktop rather than "
+                                f"opening on another screen. Turn it on and console "
+                                f"mode moves there on its own.",
+                                headline=f"Console mode is waiting for {session.display}")
                         sleep(args.interval * 5)
                         continue
 
