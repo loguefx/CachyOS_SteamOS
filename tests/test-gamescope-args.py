@@ -118,6 +118,7 @@ if command -v kreadconfig6 >/dev/null; then
         --key acceptfocus > {state}/wayland-rule-during
 fi
 cat {state}/kscreen-hdr > {state}/hdr-during 2>/dev/null
+cat "$XDG_STATE_HOME/cachy-console/hdr-switched-on" > {state}/hdr-note-during 2>/dev/null
 if [[ -n "${{MANGOHUD_CONFIGFILE:-}}" ]]; then
     cat "$MANGOHUD_CONFIGFILE" > {state}/mangohud-during
 fi
@@ -315,6 +316,8 @@ class World:
         env = dict(os.environ)
         env["XDG_CONFIG_HOME"] = self.config_home
         env["XDG_RUNTIME_DIR"] = self.run
+        # The HDR note lives here; never in the real ~/.local/state.
+        env["XDG_STATE_HOME"] = os.path.join(self.dir, "xdgstate")
         env["CACHY_TEST_STATE"] = self.state
         env["PATH"] = self.bin + os.pathsep + env.get("PATH", "")
         # Nothing on this desk's real screen is to be taken for Big Picture.
@@ -804,8 +807,9 @@ w.clean()
 w = World("DISPLAY=HDMI-A-1\n", wayland=True, hdr="off")
 argv = w.argv()
 check("HDR off for the screen leaves the session SDR", "--hdr-enabled" in argv, False)
-check("and the dry run says where to turn it on",
-      "HDR is off for HDMI-A-1 in Display Settings" in w.output, True)
+check("and the dry run says Plasma has it off, and what turns it on",
+      ("Plasma, which has HDR off for HDMI-A-1" in w.output,
+       "HDR=on turns it on for console mode only" in w.output), (True, True))
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="off")
@@ -820,6 +824,39 @@ check("so gamescope comes up in HDR", ("--hdr-enabled" in argv, w.read("hdr-duri
 check("and it is switched back off when the session ends",
       ("kscreen-doctor output.HDMI-A-1.hdr.disable" in seq, w.read("kscreen-hdr")),
       (True, ["off"]))
+note = os.path.join(w.dir, "xdgstate", "cachy-console", "hdr-switched-on")
+check("a note names the screen while the session runs, and is gone after",
+      (w.read("hdr-note-during"), os.path.exists(note)), (["HDMI-A-1"], False))
+w.clean()
+
+print()
+print("HDR never outlives console mode")
+# A session that died with HDR on (killed, crashed, power cut) left its note.
+# KWin saves the switch, so without this the desktop would stay HDR for good.
+w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="on")
+note = os.path.join(w.dir, "xdgstate", "cachy-console", "hdr-switched-on")
+os.makedirs(os.path.dirname(note))
+w.write(note, "HDMI-A-1")
+res = subprocess.run([os.path.join(w.bin, "cachy-console"), "restore-hdr"],
+                     capture_output=True, text=True, timeout=60, env=w.env())
+check("restore-hdr switches a dead session's HDR off and drops the note",
+      (w.read("kscreen-hdr"), os.path.exists(note)), (["off"], False))
+check("and says what it did", "the last console mode session did not get to do it"
+      in res.stdout, True)
+res = subprocess.run([os.path.join(w.bin, "cachy-console"), "restore-hdr"],
+                     capture_output=True, text=True, timeout=60, env=w.env())
+check("with no note it touches nothing",
+      [c for c in w.read("sequence") if "hdr." in c],
+      ["kscreen-doctor output.HDMI-A-1.hdr.disable"])
+w.clean()
+
+# HDR the user turned on in Plasma is theirs: no note, so nothing is undone.
+w = World("DISPLAY=HDMI-A-1\n", wayland=True, hdr="on")
+subprocess.run([os.path.join(w.bin, "cachy-console"), "restore-hdr"],
+               capture_output=True, text=True, timeout=60, env=w.env())
+check("HDR switched on in Plasma by hand is left alone",
+      (w.read("kscreen-hdr"), [c for c in w.read("sequence") if "hdr." in c]),
+      (["on"], []))
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="on")

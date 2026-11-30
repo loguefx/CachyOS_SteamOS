@@ -149,10 +149,13 @@ ALL_SETTINGS = (
                      "VRR and HDR. SDL is the older way; pick it if the Wayland one "
                      "misbehaves."),
         Setting("HDR", "choice", "HDR", "auto",
-                (("auto", "Follow the TV's Display Settings"),
-                 ("on", "On (switch the TV to HDR for the session)"),
+                (("on", "On in console mode only (desktop stays SDR)"),
+                 ("auto", "Follow Plasma's HDR setting for this screen"),
                  ("off", "Off")),
-                hint="Needs the Wayland backend and a screen that supports HDR."),
+                hint="The PC decides whether the picture is HDR; the TV or projector's "
+                     "own HDR menu cannot turn it on. \"On in console mode only\" "
+                     "switches HDR on for this screen when console mode starts and back "
+                     "off when you leave. Needs the Wayland backend."),
         Setting("VRR", "bool", "Variable refresh rate (FreeSync / G-Sync)", "on"),
         Setting("RESOLUTION", "text", "Resolution", "auto",
                 hint="auto follows the TV's current mode, or e.g. 1920x1080."),
@@ -521,6 +524,47 @@ def run_update():
     return False, " ".join(lines[-2:]) or "The update did not finish."
 
 
+HDR_NOTE = os.path.join(os.environ.get("XDG_STATE_HOME")
+                        or os.path.expanduser("~/.local/state"),
+                        "cachy-console", "hdr-switched-on")
+
+
+def hdr_explanation(mode):
+    """One sentence on what HDR will actually be in console mode, and why."""
+    connector = (ccd.read_config().get("DISPLAY") or "").strip()
+    if not connector:
+        return ""
+    try:
+        outputs = ccd.kwin_outputs()
+    except Exception:  # not KDE, or KWin not answering: nothing useful to say
+        return ""
+    # Plasma's HDMI-A-1 and GNOME's HDMI-1 are the same port.
+    screen = next((o for o in outputs
+                   if ccd.connectors_match(o["connector"], connector)), None)
+    if screen is None:
+        return f"{connector} is off right now, so its HDR support cannot be checked."
+    hdr = screen.get("hdr", "none")
+    mode = (mode or "auto").strip().lower()
+    if hdr == "none":
+        return f"{connector} does not report HDR support, so console mode is SDR."
+    if mode == "off":
+        return "Console mode is SDR."
+    if os.path.exists(HDR_NOTE):
+        return (f"HDR is on for {connector} while console mode runs, and goes back "
+                "off when you leave it.")
+    if mode in ("on", "yes", "1", "true"):
+        if hdr == "on":
+            return (f"Plasma already has HDR on for {connector}, so console mode is "
+                    "HDR and that setting is left as it is.")
+        return (f"Console mode switches {connector} to HDR when it starts and back to "
+                "SDR when you leave, so the desktop stays SDR.")
+    if hdr == "on":
+        return (f"Plasma has HDR on for {connector}, so console mode is HDR, and so "
+                "is the desktop on that screen.")
+    return (f"Plasma has HDR off for {connector}, so console mode is SDR. Choose "
+            "\"On in console mode only\" for HDR in console mode alone.")
+
+
 REPORT_HINT = ("Saves your setup, versions and recent console-mode logs to a "
                "text file in your home folder, to attach to a bug report.")
 
@@ -561,6 +605,14 @@ def run_gtk():
             self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             page.pack_start(self.list_box, False, False, 0)
             self._settings(page, "video")
+            self.hdr_label = Gtk.Label()
+            self.hdr_label.set_line_wrap(True)
+            self.hdr_label.set_xalign(0)
+            self.hdr_label.set_max_width_chars(70)
+            self.hdr_label.get_style_context().add_class("dim-label")
+            page.pack_start(self.hdr_label, False, False, 0)
+            self.setting_widgets["HDR"][1].connect(
+                "changed", lambda *_: self.update_hdr_label())
 
             # Audio: where sound goes, the microphone, and who is heard.
             page = pages["audio"]
@@ -652,7 +704,12 @@ def run_gtk():
             buttons.pack_end(refresh, False, False, 0)
             outer.pack_end(buttons, False, False, 0)
             self.reload()
+            self.update_hdr_label()
             self.check_for_update()
+
+        def update_hdr_label(self):
+            combo = self.setting_widgets["HDR"][1]
+            self.hdr_label.set_text(hdr_explanation(combo.get_active_id()))
 
         def check_for_update(self):
             import threading
@@ -1039,6 +1096,15 @@ def run_tk():
     radios = ttk.Frame(page)
     radios.pack(fill="x")
     settings(page, "video")
+    hdr_text = tk.StringVar()
+    ttk.Label(page, textvariable=hdr_text, wraplength=520, justify="left",
+              foreground="gray").pack(anchor="w", pady=(4, 0))
+    hdr_setting, hdr_var = variables["HDR"]
+
+    def update_hdr_text(*_):
+        hdr_text.set(hdr_explanation(value_of(hdr_var.get(), hdr_setting.choices)
+                                     or hdr_setting.default))
+    hdr_var.trace_add("write", update_hdr_text)
 
     page = pages["audio"]
     heading(page, "Audio output")

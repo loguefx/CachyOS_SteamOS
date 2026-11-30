@@ -1407,6 +1407,17 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGHUP, on_signal)
 
+    # A session that died with HDR=on can have left the desktop in HDR, and
+    # KWin keeps that across a reboot. Login is the first chance to undo it.
+    console = find_console()
+    if console and not args.dry_run:
+        try:
+            subprocess.Popen([console, "restore-hdr"], stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                             start_new_session=True)
+        except OSError as exc:
+            log(f"could not run {console}: {exc}")
+
     if display:
         log(f"watching for Big Picture; will open console mode on {display}"
             + (" (dry run)" if args.dry_run else ""))

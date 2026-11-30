@@ -612,6 +612,7 @@ _RELAUNCH_LOCK = None
 def restart_desktop_steam():
     global _RELAUNCH_LOCK
     restore_player_one()
+    restore_leftover_hdr()
     if not is_on(CFG["RESTART_STEAM"]) or not have("steam"):
         return
 
@@ -797,6 +798,36 @@ def extra_gamescope_args():
 # which KWin has no way to receive HDR from.
 
 HDR_TURNED_ON = False
+HDR_FAILED = False
+
+# HDR=on must never outlive console mode: the desktop is SDR. kscreen-doctor's
+# change is saved by KWin, so a session that died without cleaning up -- killed,
+# crashed, the power cut -- would leave the desktop in HDR even after a reboot.
+# This note is written before HDR goes on and removed once it is off again;
+# while it exists outside a session, the next chance to clean up does.
+HDR_NOTE = os.path.join(os.environ.get("XDG_STATE_HOME")
+                        or os.path.expanduser("~/.local/state"),
+                        NAME, "hdr-switched-on")
+
+
+def hdr_note(connector=None):
+    """Write the note (connector given), remove it (""), or read it (None)."""
+    if connector is None:
+        try:
+            with open(HDR_NOTE) as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+    try:
+        if connector:
+            os.makedirs(os.path.dirname(HDR_NOTE), exist_ok=True)
+            with open(HDR_NOTE, "w") as fh:
+                fh.write(connector + "\n")
+        else:
+            os.remove(HDR_NOTE)
+    except OSError:
+        pass
+    return connector
 
 
 def hdr_active():
@@ -806,7 +837,8 @@ def hdr_active():
         return is_on(mode)
     if mode == "auto":
         return SCREEN.hdr == "on"
-    return is_on(mode) and SCREEN.hdr in ("on", "off")
+    # A screen that would not switch is SDR, and so is gamescope on it.
+    return is_on(mode) and SCREEN.hdr in ("on", "off") and not HDR_FAILED
 
 
 def kscreen_hdr(connector, enable):
@@ -816,7 +848,7 @@ def kscreen_hdr(connector, enable):
 # HDR=on with the screen's HDR off: switch it on for the session. Checked again
 # afterwards, because a TV that only claims HDR can refuse the mode.
 def prepare_hdr():
-    global HDR_TURNED_ON
+    global HDR_TURNED_ON, HDR_FAILED
     if BACKEND != "wayland" or not is_on(CFG["HDR"]):
         return
     if SCREEN.hdr == "none":
@@ -826,22 +858,45 @@ def prepare_hdr():
     if SCREEN.hdr == "on":
         return
     say(f"Turning HDR on for {SCREEN.connector} while console mode runs…")
+    # The note first: if this process dies right after the switch, the next
+    # cleanup still knows to switch it back.
+    hdr_note(SCREEN.connector)
+    HDR_TURNED_ON = True
     if not kscreen_hdr(SCREEN.connector, True):
         warn(f"KWin would not turn HDR on for {SCREEN.connector}; console mode runs in SDR.")
+        HDR_FAILED = True
+        restore_hdr()
         return
-    HDR_TURNED_ON = True
     rc, line = display_helper("kwin-resolve", SCREEN.connector)
     fields = line.split()
     SCREEN.hdr = fields[4] if rc == 0 and len(fields) >= 5 else "off"
     if SCREEN.hdr != "on":
         warn(f"{SCREEN.connector} did not switch to HDR; console mode runs in SDR.")
+        HDR_FAILED = True
+        restore_hdr()
 
 
 def restore_hdr():
     global HDR_TURNED_ON
     if HDR_TURNED_ON:
-        kscreen_hdr(SCREEN.connector, False)
+        if kscreen_hdr(SCREEN.connector, False):
+            say(f"HDR back off for {SCREEN.connector}.")
+            hdr_note("")
+        else:
+            warn(f"could not switch HDR back off for {SCREEN.connector}; "
+                 f"the next `{NAME} restore-hdr` will try again.")
         HDR_TURNED_ON = False
+
+
+def restore_leftover_hdr():
+    """Switch off HDR a session that is no longer running left on."""
+    connector = hdr_note()
+    if not connector or session_running():
+        return
+    if have("kscreen-doctor") and kscreen_hdr(connector, False):
+        say(f"HDR back off for {connector}: the last console mode session did "
+            "not get to do it.")
+        hdr_note("")
 
 
 # ---- Quick Access → Performance -----------------------------------------
@@ -1670,9 +1725,11 @@ def hdr_summary():
     if hdr_active() and SCREEN.hdr == "on":
         return "on"
     if is_on(mode):
-        return f"on (switched on for {SCREEN.connector} while console mode runs)"
+        return (f"on in console mode only (switched on for {SCREEN.connector} "
+                "when it starts, back off when you leave)")
     if mode == "auto":
-        return f"off (HDR=auto, and HDR is off for {SCREEN.connector} in Display Settings)"
+        return (f"off (HDR=auto follows Plasma, which has HDR off for "
+                f"{SCREEN.connector}; HDR=on turns it on for console mode only)")
     return "off"
 
 
@@ -1993,9 +2050,10 @@ BACKEND={BACKEND}
 # Variable refresh rate (FreeSync/G-Sync) inside console mode.
 VRR={VRR}
 
-# HDR. "auto" follows the television: on when HDR is on for that screen in
-# Display Settings. "on" also switches it on for the screen while console mode
-# runs, and back off afterwards. Needs the Wayland backend.
+# HDR. "on" switches HDR on for the console screen when console mode starts
+# and back off when you leave, so the desktop stays SDR. "auto" follows
+# Plasma's own HDR setting for that screen (System Settings → Display), which
+# the projector or TV's menu does not change. Needs the Wayland backend.
 HDR={HDR}
 
 # Preload extest so Steam's trackpad becomes a real mouse on the desk. Off,
@@ -2954,7 +3012,7 @@ COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
                       "decky", "screen", "version", "report",
-                      "update"))
+                      "update", "restore-hdr"))
 
 
 def exec_helper(name, args=()):
@@ -3039,6 +3097,10 @@ def main(argv):
         return report(args)
     if command == "update":
         return update_command(args)
+    # The watcher runs this at login, for a session that died with HDR on.
+    if command == "restore-hdr":
+        restore_leftover_hdr()
+        return 0
     # gamescope's child during a start; not something to run by hand.
     if command == "steam-in-session":
         steam_in_session()

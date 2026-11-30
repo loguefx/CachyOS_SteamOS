@@ -68,9 +68,9 @@ on-screen keyboard chord above.
 - **Big Picture in gamescope**, so menus and the in-game overlay stay responsive
 - **A native Wayland window on Plasma**, which KWin can put straight on the TV
   without compositing it along with your desktop, with VRR and HDR
-- **HDR when your TV has it on** — turn HDR on for that screen in Display
-  Settings and console mode is HDR too; `HDR=on` switches it on just for the
-  session
+- **HDR in console mode only** — pick *On in console mode only* and the TV
+  switches to HDR when console mode starts and back to SDR when you leave;
+  your desktop never stays in HDR
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
