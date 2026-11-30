@@ -1,0 +1,41 @@
+# Maintainer: loguefx <https://github.com/loguefx>
+#
+# The release package, built from a tagged version: what a distribution
+# repository (CachyOS's own, for one) takes, where the AUR's cachy-console-git
+# follows the main branch. To cut a release:
+#
+#   git tag -a v$pkgver -m "cachy-console $pkgver" && git push origin v$pkgver
+#   cd packaging/cachyos && updpkgsums && makepkg --printsrcinfo > .SRCINFO
+pkgname=cachy-console
+pkgver=0.1.0
+pkgrel=1
+pkgdesc="Steam Big Picture in gamescope on one display, from the Steam button"
+arch=('x86_64')
+url="https://github.com/loguefx/CachyOS_SteamOS"
+license=('MIT')
+depends=('steam' 'gamescope' 'sdl2' 'libpulse' 'xorg-xprop' 'tk' 'python' 'polkit')
+optdepends=(
+    'python-pillow: artwork for Discord, Spotify and Exit library tiles'
+    'python-gobject: Steam-button prompt to close running games (with gtk3)'
+    'gtk3: Steam-button prompt to close running games'
+    'libextest-git: trackpad mouse on a gamescope built without libeis'
+    'discord: couch voice-chat tile'
+    'spotify-launcher: couch music tile'
+    'kernel-modules-hook: controllers plugged in after a kernel update work before you restart'
+    'mangohud: performance overlay in Quick Access'
+    'libkscreen: Wayland backend and HDR on Plasma (kscreen-doctor)'
+    'qt6-tools: Wayland backend on Plasma (qdbus6, to place the window)'
+    'libcec: turning a TV on and off through a USB-CEC adapter (HDMI Link, Anynet+)'
+    'v4l-utils: turning a TV on and off through a kernel CEC device (cec-ctl)'
+)
+makedepends=('gcc' 'lib32-glibc')
+provides=('cachy-console')
+conflicts=('cachy-console-git')
+install=cachy-console.install
+source=("$pkgname-$pkgver.tar.gz::$url/archive/refs/tags/v$pkgver.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+    cd "CachyOS_SteamOS-$pkgver"
+    DESTDIR="$pkgdir" PREFIX=/usr PKGNAME="$pkgname" bash ./packaging/install-files.sh
+}

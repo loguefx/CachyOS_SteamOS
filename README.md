@@ -66,6 +66,11 @@ on-screen keyboard chord above.
 ## What you get
 
 - **Big Picture in gamescope**, so menus and the in-game overlay stay responsive
+- **A native Wayland window on Plasma**, which KWin can put straight on the TV
+  without compositing it along with your desktop, with VRR and HDR
+- **HDR when your TV has it on** — turn HDR on for that screen in Display
+  Settings and console mode is HDR too; `HDR=on` switches it on just for the
+  session
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
@@ -127,6 +132,15 @@ paru -S cachy-console-git
 cachy-console first-run
 ```
 
+`packaging/cachyos/PKGBUILD` is the release package, `cachy-console`, built
+from a tagged version rather than the main branch. It is the form a
+distribution repository takes, CachyOS's own included, and builds the same
+files into `/usr`. To build it from a release tag yourself:
+
+```bash
+cd packaging/cachyos && makepkg -si
+```
+
 `first-run` enables the Steam-button and audio services, picks a display, and
 queues Discord / Spotify library tiles. Steam rewrites its shortcut file
 from memory when it quits, so those tiles are written the next time Steam is
@@ -175,6 +189,7 @@ cachy-console            # start console mode
 cachy-console exit       # back to the desktop
 cachy-console status     # check everything, and show what would run
 cachy-console displays   # list displays, their modes, and gamescope's indices
+cachy-console decky      # Decky Loader in console mode: whether it is in, and how
 cachy-console settings   # pick the display (saved until you change it)
 cachy-console setup      # same, from a terminal
 ```
@@ -462,13 +477,22 @@ where picking the television as the source captures console mode along with it.
 edit by hand. `cachy-console setup` and `./install.sh` only update the display,
 VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 
+Every setting below is also in the **Cachy Console** window, in tabs:
+**Video** (the display, backend, HDR, VRR), **Audio** (output, microphone, which
+games are heard), **Controllers** (player one and the rest of input),
+**Performance**, **TV power**, and **Steam** (the Steam button, Decky, library
+tiles, extra gamescope arguments). Saving writes only what you changed, and restarts the Steam-button
+or audio service when you change a setting it reads, unless console mode is
+running, in which case that waits until you leave it.
+
 | Setting | Default | Meaning |
 | --- | --- | --- |
 | `DISPLAY` | *(required)* | Connector to use, e.g. `HDMI-1`. Never `auto` and never an index: if this display is off, console mode waits instead of using another screen |
 | `RESOLUTION` | `auto` | Follow the display's current setting, or force e.g. `1920x1080` |
 | `REFRESH` | `auto` | Follow the display's current setting, or force e.g. `120` |
+| `BACKEND` | `auto` | `auto` is gamescope's Wayland backend on KDE Plasma, placed on `DISPLAY` by a KWin script, and the SDL backend anywhere else. `sdl` forces the older nested X11 window. `wayland` asks for Wayland and says why when it cannot have it |
 | `VRR` | `on` | FreeSync / G-Sync inside console mode |
-| `HDR` | `off` | Only worth enabling if display and games support it |
+| `HDR` | `auto` | `auto` follows the TV: HDR when it is on for that screen in Display Settings. `on` also switches it on for the screen while console mode runs, and back off after. `off` is always SDR. Needs the Wayland backend. Configs written before this have `HDR=off`; change it to `auto` |
 | `TRACKPAD_FIX` | `off` | Preload libextest so the trackpad is also a mouse on the desk. Off (the default) keeps the session cursor and the desktop cursor as two pointers. On only for a gamescope built without libeis |
 | `MOUSE_LAYOUT_APPS` | `Discord, Spotify` | Non-Steam shortcuts, by name or appid, that get a trackpad mouse layout on the Steam Controller unless you picked one. Empty turns it off |
 | `GRAB_CURSOR` | `on` | Hold gamescope in relative mouse mode, which is what makes a nested gamescope draw its own cursor and keeps the pointer in the session. Off hands the cursor back to the desktop, which draws one only while the desktop's pointer is over the session's window |
@@ -486,11 +510,130 @@ VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
 | `PRIMARY_ONLY` | `on` | Hide every other controller while that one is connected, so Big Picture and games only see player one. Off for local multiplayer. Needs the USB helper `./install.sh` can grant |
 | `STEAM_PAD_AS_XBOX` | `on` | Show games Steam's controller as an Xbox 360 pad (`045e:028e`) instead of Steam's own virtual pad (`28de:11ff`), which older games that only accept pads they know refuse — Dead Rising 2 among them. Off only for a game that needs to see the real Steam pad |
 | `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch). See them with `cachy-console compat` |
-| `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, e.g. `--mangoapp` |
+| `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
+| `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
+| `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |
+| `SCREEN_WAKE` | `auto` | Wake the saved screen when console mode starts: switch its output on, then PJLink or HDMI-CEC if set up. `off` never touches it. See *Turning the TV on* below |
+| `SCREEN_PJLINK` | empty | A networked projector's address (`192.168.1.50`, or with `:port`), powered on and off with PJLink. `SCREEN_PJLINK_PASSWORD` if it has one |
+| `SCREEN_CEC` | `auto` | Use a USB-CEC adapter when one is plugged in (HDMI Link, Anynet+, SimpLink…). `off` never does |
+| `SCREEN_OFF_AFTER` | `on` | Afterwards, put back what console mode turned on. `off` switches the output off but leaves the screen's power alone |
+| `SCREEN_WAKE_WAIT` | `60` | Seconds to wait for a screen powered on over PJLink or CEC to appear |
+| `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
+| `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |
 
 ## How it works
 
-**Picking the display.** gamescope's `--display-index` is an SDL index, so SDL
+**Two backends, and why Plasma gets the Wayland one.** Nested on SDL, the
+session is an X11 window: every frame goes through XWayland and is composited
+by KWin along with the rest of the desktop, and an X11 window has no way to say
+it is HDR. gamescope's **Wayland backend** hands KWin a native surface instead.
+KWin can scan that out directly when it covers the screen, drive VRR for it as
+a fullscreen game, and take HDR from it through color management. That is the
+default on Plasma (`BACKEND=auto`).
+
+The catch is that the Wayland backend cannot choose a screen: its window opens
+where KWin opens new windows, which is the monitor being played on. So console
+mode loads a small KWin script for the length of the session. It finds
+gamescope's window by **process id** — so no other gamescope can be caught —
+and puts it on the saved screen by **connector name**, fullscreen, as it is
+added, and again whenever the screens change (a TV that slept and woke comes
+back as a new output). There is no SDL index on this path, so none of the
+index trouble below applies; the screen's mode comes from KWin itself
+(`cachy-console-display kwin-resolve`). The script is unloaded when the session
+ends.
+
+Its window's app id is always plain `gamescope`, and there is nothing gamescope
+can be told that changes it. The KWin rule that keeps it from taking the desk's
+focus (`SHARE_DESK`) would therefore catch a gamescope someone at the desk
+starts for their own game, so on this backend that rule only exists while
+console mode runs, and is removed on the way out. If KWin will not load the
+script, console mode says so and starts on the SDL backend instead. On GNOME
+there is no KWin to place the window, so it is always SDL.
+
+**HDR.** With `HDR=auto`, console mode is HDR when KWin has HDR on for that
+screen, and SDR otherwise, so nothing changes until you turn it on in Display
+Settings. With `HDR=on` it switches HDR on for that screen with
+`kscreen-doctor` before gamescope starts, and back off when you leave — the
+TV is console mode's screen for that time anyway. A screen that does not report
+HDR is never asked to. When the session is HDR, games are started with
+`DXVK_HDR=1` and Steam is told it can offer its HDR settings.
+
+**Quick Access → Performance.** On a Steam Deck that tab drives gamescope: the
+frame limit, the scaling filter, VRR and the overlay level are all gamescope's,
+set by Steam through X atoms, and a nested gamescope honours them just the same.
+Steam only shows the controls a session says it has, so console mode tells it
+the ones that work here (`STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT`,
+`…_NIS_SUPPORTED`, `…_VRR_SUPPORTED` with VRR on, the mangoapp presets). The
+refresh-rate slider is left out, because that needs gamescope to own the screen.
+The overlay is mangoapp, started by gamescope with `--mangoapp`; Steam writes
+the chosen level to `MANGOHUD_CONFIGFILE`, which console mode creates first
+saying `no_display`, so the overlay opens hidden rather than at full detail.
+
+**Starting Steam.** From the Steam button to Big Picture takes about eight
+seconds, measured: half a second for the watcher to act, about one for console
+mode to find the TV and start gamescope, three or four for the desktop Steam
+client to quit (it has to, before another can start), and three for the new one
+to draw Big Picture. gamescope's own window only appears once that has happened,
+so the TV used to go on showing the desktop's wallpaper for all of it, which
+looked like nothing had happened. Now a *Starting Steam* screen covers the TV
+within about half a second of console mode starting: a window of the desktop's
+(`cachy-console-splash`), made fullscreen on the TV by a KWin script, kept
+above, and refused focus by a KWin rule for its own class so the desk keeps its
+keyboard. Inside the session, a watcher closes it as soon as Big Picture's
+window exists. On the SDL backend, or outside KDE, there is no KWin to put it
+there, so it is not shown.
+
+**Turning the TV on.** Console mode can only use a screen the desktop can see,
+so when the Steam button is pressed and the saved screen is not there, it wakes
+it, using whichever of these the screen supports:
+
+1. **The output is switched off in Display Settings** (connected, but not
+   used by the desktop): console mode switches it on, through KWin. A TV or
+   projector with a wake-on-signal setting — Optoma's *Signal Power On*,
+   Epson's and BenQ's *Auto Power On* — then powers up by itself. This needs
+   its standby set to **Active** or **Network**, not **Eco**: in Eco standby the
+   HDMI port is powered down, the PC sees nothing connected, and there is no
+   output to switch on.
+2. **A projector on the network:** set `SCREEN_PJLINK` to its address and
+   console mode sends it PJLink's power-on, then waits for it to warm up.
+   PJLink is the network standard Epson, Optoma, BenQ, Sony, NEC, Panasonic
+   and most other projectors speak. `SCREEN_PJLINK_PASSWORD` if it has one.
+3. **HDMI-CEC** — Optoma's *HDMI Link*, Samsung's *Anynet+*, LG's *SimpLink*,
+   Sony's *Bravia Sync*. PC graphics cards do not carry CEC on their HDMI
+   ports, so this needs a USB-CEC adapter (Pulse-Eight's, driven by
+   `cec-client` from `libcec`, or a kernel `/dev/cec*` device with `cec-ctl`
+   from `v4l-utils`). Used automatically when one is plugged in. A Pulse-Eight
+   is a USB serial port that Arch gives only to root and the `uucp` group, so
+   the package (or `./install.sh`, once, with sudo) adds a udev rule giving it
+   to whoever is at the computer and keeping ModemManager off it.
+   `cachy-console screen status` says if the adapter is there but `libcec` is
+   missing or the rule is not in yet.
+
+Leaving console mode puts back exactly what it did, and nothing else: the
+output is switched back off, and with `SCREEN_OFF_AFTER=on` a screen it
+powered on over PJLink or CEC goes back to standby. A TV someone else had on is
+never switched off. `cachy-console screen status` shows which of these your
+screen can use; `cachy-console screen on` and `screen off` try them by hand. All
+of it is on Cachy Console's **TV power** tab.
+
+**Decky Loader.** Decky adds plugins to Quick Access, as on a Steam Deck. It
+is a separate program, PluginLoader, that attaches to Steam's interface over
+the same DevTools port player-one ordering uses. Its official installer
+(from [decky.xyz](https://decky.xyz); it needs root, so console mode never
+runs it) puts it in `~/homebrew` with a system service that runs all the time
+and attaches to whichever Steam is up, desktop included. To have it only on the
+couch, stop that service:
+
+```bash
+sudo systemctl disable --now plugin_loader
+```
+
+Console mode then starts `~/homebrew/services/PluginLoader` as you, beside the
+session's Steam, and stops it when the session ends. Either way the DevTools
+port is turned on before the session's Steam starts, so Decky can attach.
+`cachy-console decky` says which of these you have.
+
+**Picking the display (SDL backend).** gamescope's `--display-index` is an SDL index, so SDL
 is asked directly rather than any compositor — that is why the same build works
 on GNOME and Plasma. SDL is asked twice, because neither backend tells the
 whole truth: its **x11** backend names displays by connector and numbers them

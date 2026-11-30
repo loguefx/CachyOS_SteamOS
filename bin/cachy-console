@@ -1,159 +1,400 @@
-#!/usr/bin/env bash
-# cachy-console — a console experience for CachyOS.
-#
-# Runs Steam Big Picture inside gamescope on the display you choose, at whatever
-# resolution and refresh rate that display is already set to. Your desktop keeps
-# running on the other monitors; console mode is a thing you switch into and
-# back out of, not a different way to boot the machine.
-#
-#   cachy-console              start console mode
-#   cachy-console settings     pick the display and audio console mode uses
-#   cachy-console setup        same, from a terminal
-#   cachy-console exit         leave console mode, back to the desktop
-#   cachy-console status       check the setup and show what would run
-#   cachy-console displays     list displays, their modes and gamescope indices
-#   cachy-console controllers  list gamepads and the ones console mode hides
-#   cachy-console hide-controllers  hide those from games too (asks for your password)
-#   cachy-console compat       games with a known controller fix, and whether it is in
-#   cachy-console shortcut     add Discord / Spotify (or another couch tile)
-#   cachy-console first-run    enable services, pick a display, queue couch tiles
-#   cachy-console restart-steam  bring the desktop Steam client back
-#   cachy-console help
-#
-# Options:
-#   --display NAME    override the configured display for this run
-#   --dry-run         print the command instead of running it
-#
-# Leaving console mode:
-#   Steam hides "Exit Steam" and "Exit Big Picture" while it detects gamescope.
-#   Started with -steamos3, Power → Switch to Desktop calls
-#   steamos-session-select, which is the same leave path as `cachy-console
-#   exit`. An older "Exit Console Mode" library tile is removed on the next
-#   shortcut flush.
-#
-# Config: ~/.config/cachy-console/config
+#!/usr/bin/env python3
+"""cachy-console — a console experience for CachyOS.
 
-set -euo pipefail
+Runs Steam Big Picture inside gamescope on the display you choose, at whatever
+resolution and refresh rate that display is already set to. Your desktop keeps
+running on the other monitors; console mode is a thing you switch into and
+back out of, not a different way to boot the machine.
 
-NAME=cachy-console
-CONFIG_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/$NAME"
-CONFIG_FILE="$CONFIG_DIR/config"
+This used to be a 1,700-line bash script. It is Python now for the same reason
+the helpers around it always were: the session's start and stop are the part
+most worth testing, and `set -e`, word splitting and an LD_PRELOAD glibc strips
+in silence were where its bugs kept coming from. The command line, the messages
+and the order things happen in are unchanged; tests/test-gamescope-args.py and
+tests/test-steam-restart.py drive it exactly as they drove the old one.
+"""
+
+import atexit
+import fcntl
+import json
+import os
+import shlex
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+USAGE = """\
+cachy-console — a console experience for CachyOS.
+
+Runs Steam Big Picture inside gamescope on the display you choose, at whatever
+resolution and refresh rate that display is already set to. Your desktop keeps
+running on the other monitors; console mode is a thing you switch into and
+back out of, not a different way to boot the machine.
+
+  cachy-console              start console mode
+  cachy-console settings     pick the display and audio console mode uses
+  cachy-console setup        same, from a terminal
+  cachy-console exit         leave console mode, back to the desktop
+  cachy-console status       check the setup and show what would run
+  cachy-console displays     list displays, their modes and gamescope indices
+  cachy-console controllers  list gamepads and the ones console mode hides
+  cachy-console hide-controllers  hide those from games too (asks for your password)
+  cachy-console compat       games with a known controller fix, and whether it is in
+  cachy-console decky        Decky Loader in console mode: whether it is in, and how
+  cachy-console screen on|off|status  wake the TV the way console mode does, or put it back
+  cachy-console shortcut     add Discord / Spotify (or another couch tile)
+  cachy-console first-run    enable services, pick a display, queue couch tiles
+  cachy-console restart-steam  bring the desktop Steam client back
+  cachy-console help
+
+Options:
+  --display NAME    override the configured display for this run
+  --dry-run         print the command instead of running it
+
+Leaving console mode:
+  Steam hides "Exit Steam" and "Exit Big Picture" while it detects gamescope.
+  Started with -steamos3, Power → Switch to Desktop calls
+  steamos-session-select, which is the same leave path as `cachy-console
+  exit`. An older "Exit Console Mode" library tile is removed on the next
+  shortcut flush.
+
+Config: ~/.config/cachy-console/config"""
+
+NAME = "cachy-console"
+CONFIG_DIR = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"), NAME)
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config")
 
 # Defaults, overridden by the config file and then by the command line.
-CFG_DISPLAY=auto
-CFG_RESOLUTION=auto
-CFG_REFRESH=auto
-CFG_HDR=off
-CFG_VRR=on
-CFG_TRACKPAD_FIX=off
-CFG_GRAB_CURSOR=on
-CFG_RESTART_STEAM=on
-CFG_AUDIO_DEVICE=""
-CFG_AUDIO_INPUT_DEVICE=""
-CFG_IGNORE_CONTROLLERS=""
-CFG_PRIMARY_CONTROLLER=steam
-CFG_PRIMARY_ONLY=on
-CFG_STEAM_PAD_AS_XBOX=on
-CFG_SHARE_DESK=on
-CFG_GAME_FIXES=on
-CFG_EXTRA_GAMESCOPE_ARGS=""
+CFG = {
+    "DISPLAY": "auto",
+    "DISPLAY_MODEL": "",
+    "RESOLUTION": "auto",
+    "REFRESH": "auto",
+    "BACKEND": "auto",
+    "HDR": "auto",
+    "VRR": "on",
+    "TRACKPAD_FIX": "off",
+    "GRAB_CURSOR": "on",
+    "RESTART_STEAM": "on",
+    "AUDIO_DEVICE": "",
+    "AUDIO_INPUT_DEVICE": "",
+    "IGNORE_CONTROLLERS": "",
+    "PRIMARY_CONTROLLER": "steam",
+    "PRIMARY_ONLY": "on",
+    "STEAM_PAD_AS_XBOX": "on",
+    "SHARE_DESK": "on",
+    "GAME_FIXES": "on",
+    "PERF_OVERLAY": "auto",
+    "DECKY": "auto",
+    "FPS_LIMIT": "off",
+    "UPSCALE_FILTER": "auto",
+    "EXTRA_GAMESCOPE_ARGS": "",
+}
 
-DRY_RUN=0
-DISPLAY_OVERRIDE=""
-# The session's gamescope while a start is under way, for the EXIT trap.
-GS_PID=""
+# Read by the services, not by us: known, so they are not warned about.
+SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
+                          "AUDIO_NEVER_MUTE", "AUDIO_PIN_VOICE", "MOUSE_LAYOUT_APPS",
+                          # Waking the TV: read by cachy-console-display.
+                          "SCREEN_WAKE", "SCREEN_PJLINK", "SCREEN_PJLINK_PASSWORD",
+                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT"))
+
+DRY_RUN = False
+DISPLAY_OVERRIDE = ""
 
 # A bare soname, so the dynamic linker picks /usr/lib32 for Steam's 32-bit
 # client and /usr/lib for its 64-bit children with no arch-mismatch noise.
-EXTEST_LIB="${CACHY_CONSOLE_EXTEST:-libextest.so}"
+EXTEST_LIB = os.environ.get("CACHY_CONSOLE_EXTEST") or "libextest.so"
 # lib/ and lib32/ builds of share/extest-init, made by install.sh or the package.
-EXTEST_INIT_DIR="${CACHY_CONSOLE_EXTEST_INIT:-}"
-if [[ -z "$EXTEST_INIT_DIR" ]]; then
-    if [[ -e "$HOME/.local/lib/cachy-console/lib32/libcachy-extest-init.so" ]]; then
-        EXTEST_INIT_DIR="$HOME/.local/lib/cachy-console"
-    else
-        EXTEST_INIT_DIR="/usr/lib/cachy-console"
-    fi
-fi
+EXTEST_INIT_DIR = os.environ.get("CACHY_CONSOLE_EXTEST_INIT") or (
+    os.path.expanduser("~/.local/lib/cachy-console")
+    if os.path.exists(os.path.expanduser("~/.local/lib/cachy-console/lib32/libcachy-extest-init.so"))
+    else "/usr/lib/cachy-console")
 
 # The class console mode's gamescope window carries on the desktop, and the id of
 # the KWin rule that matches it. Its own class, so the rule can never catch a
 # gamescope someone started for something else.
-GS_WMCLASS="cachy-console-gamescope"
-KWIN_RULE_ID="cachy-console-gamescope"
+GS_WMCLASS = "cachy-console-gamescope"
+KWIN_RULE_ID = "cachy-console-gamescope"
 
 # gamescope runs this script again as its child, to start Steam once the desktop
 # client is gone, so it needs a path that does not depend on the caller's cwd.
-SELF="$(readlink -f -- "${BASH_SOURCE[0]}")"
+SELF = os.path.realpath(sys.argv[0])
+# Where it was invoked from, unresolved: helpers sit beside that in a checkout.
+HERE = os.path.dirname(os.path.abspath(sys.argv[0]))
 
-have() { command -v "$1" >/dev/null 2>&1; }
-say() { printf '%s\n' "$*"; }
-warn() { printf '%s: %s\n' "$NAME" "$*" >&2; }
-die() { printf '%s: %s\n' "$NAME" "$*" >&2; exit 1; }
-is_on() { [[ "${1,,}" == on || "${1,,}" == yes || "${1,,}" == 1 || "${1,,}" == true ]]; }
+STEAM_ROOT = os.environ.get("CACHY_CONSOLE_STEAM_ROOT") or os.path.expanduser("~/.local/share/Steam")
+STEAM_DEVTOOLS_FLAG = os.path.join(STEAM_ROOT, ".cef-enable-remote-debugging")
 
-usage() {
-    awk 'NR == 1 { next }
-         /^# Config:/ { sub(/^# ?/, ""); print; exit }
-         /^#/ { sub(/^# ?/, ""); print; next }
-         { exit }' "$0"
-    exit 0
-}
+# The same title the watcher matches on, for the same window.
+BPM_PATTERN = os.environ.get("CACHY_CONSOLE_BPM_PATTERN") or "[Bb]ig ?[Pp]icture"
+
+HIDE_RULES = "/etc/udev/rules.d/70-cachy-console-hide-controllers.rules"
+
+DEVNULL = subprocess.DEVNULL
+
+
+class Die(SystemExit):
+    pass
+
+
+def have(cmd):
+    return shutil.which(cmd) is not None
+
+
+def say(*parts):
+    print(" ".join(str(p) for p in parts), flush=True)
+
+
+def warn(msg):
+    print(f"{NAME}: {msg}", file=sys.stderr, flush=True)
+
+
+def die(msg):
+    warn(msg)
+    raise Die(1)
+
+
+def is_on(value):
+    return str(value).strip().lower() in ("on", "yes", "1", "true")
+
+
+def run(argv, **kw):
+    """subprocess.run that never raises for a missing program."""
+    try:
+        return subprocess.run(argv, **kw)
+    except OSError:
+        return subprocess.CompletedProcess(argv, 127, "" if kw.get("text") else b"",
+                                           "" if kw.get("text") else b"")
+
+
+def ok(argv, **kw):
+    kw.setdefault("stdout", DEVNULL)
+    kw.setdefault("stderr", DEVNULL)
+    return run(argv, **kw).returncode == 0
+
+
+def output(argv, merge=False, **kw):
+    """(returncode, stdout) with the trailing newlines a $(...) would drop."""
+    stderr = kw.pop("stderr", DEVNULL)
+    res = run(argv, stdout=subprocess.PIPE,
+              stderr=subprocess.STDOUT if merge else stderr,
+              text=True, **kw)
+    return res.returncode, (res.stdout or "").rstrip("\n")
+
+
+def spawn(argv, **kw):
+    try:
+        return subprocess.Popen(argv, **kw)
+    except OSError:
+        return None
+
+
+def indent(text, prefix):
+    for line in text.splitlines():
+        print(prefix + line, flush=True)
+
 
 # The helpers sit next to this script in a checkout, or on PATH once installed.
-find_helper() {
-    local wanted="$1" here
-    here="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-    if [[ -x "$here/$wanted" ]]; then
-        printf '%s\n' "$here/$wanted"
-    elif have "$wanted"; then
-        command -v "$wanted"
-    else
-        die "cannot find $wanted (is $NAME installed? run ./install.sh)"
-    fi
-}
+def find_helper(wanted, required=True):
+    local = os.path.join(HERE, wanted)
+    if os.access(local, os.X_OK) and os.path.isfile(local):
+        return local
+    found = shutil.which(wanted)
+    if found:
+        return found
+    if required:
+        die(f"cannot find {wanted} (is {NAME} installed? run ./install.sh)")
+    return None
+
+
+# Only ever the helper installed beside this script: the one on PATH may belong
+# to another copy, and it changes settings in whichever Steam is running.
+def sibling(wanted):
+    path = os.path.join(os.path.dirname(SELF), wanted)
+    return path if os.access(path, os.X_OK) and os.path.isfile(path) else None
+
 
 # Parsed rather than sourced: a config file should not be able to run commands
 # just because someone pasted the wrong thing into it.
-load_config() {
-    [[ -r "$CONFIG_FILE" ]] || return 0
-    local line key value
-    while IFS= read -r line || [[ -n "$line" ]]; do
-        line="${line%%#*}"
-        [[ "$line" == *=* ]] || continue
-        key="${line%%=*}"
-        value="${line#*=}"
-        key="${key//[[:space:]]/}"
-        value="${value#"${value%%[![:space:]]*}"}"
-        value="${value%"${value##*[![:space:]]}"}"
-        value="${value%\"}"; value="${value#\"}"
-        value="${value%\'}"; value="${value#\'}"
-        case "$key" in
-            DISPLAY|DISPLAY_MODEL|RESOLUTION|REFRESH|HDR|VRR|TRACKPAD_FIX|GRAB_CURSOR|RESTART_STEAM|EXTRA_GAMESCOPE_ARGS|AUDIO_DEVICE|AUDIO_INPUT_DEVICE|IGNORE_CONTROLLERS|PRIMARY_CONTROLLER|PRIMARY_ONLY|STEAM_PAD_AS_XBOX|SHARE_DESK|GAME_FIXES)
-                printf -v "CFG_$key" '%s' "$value" ;;
-            STEAM_BUTTON|GUIDE_PRIMARY_ONLY|AUDIO_FOCUS|AUDIO_NEVER_MUTE|AUDIO_PIN_VOICE|MOUSE_LAYOUT_APPS) ;;   # read by the services, not by us
-            "") ;;
-            *) warn "ignoring unknown setting in $CONFIG_FILE: $key" ;;
-        esac
-    done < "$CONFIG_FILE"
-}
+def parse_config_value(raw):
+    value = raw.strip()
+    if value.endswith('"'):
+        value = value[:-1]
+    if value.startswith('"'):
+        value = value[1:]
+    if value.endswith("'"):
+        value = value[:-1]
+    if value.startswith("'"):
+        value = value[1:]
+    return value
+
+
+def config_lines():
+    try:
+        with open(CONFIG_FILE) as fh:
+            return fh.read().splitlines()
+    except OSError:
+        return []
+
+
+def load_config():
+    for line in config_lines():
+        line = line.split("#", 1)[0]
+        if "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        key = "".join(key.split())
+        value = parse_config_value(value)
+        if key in CFG:
+            CFG[key] = value
+        elif key in SERVICE_KEYS or key == "":
+            pass
+        else:
+            warn(f"ignoring unknown setting in {CONFIG_FILE}: {key}")
+
+
+def config_raw(key):
+    """The last value written for KEY, as the services read it."""
+    value = None
+    for line in config_lines():
+        stripped = line.lstrip()
+        if stripped.startswith(key):
+            rest = stripped[len(key):].lstrip()
+            if rest.startswith("="):
+                value = rest[1:].lstrip()
+    return value
+
+
+HELPER_DISPLAY = None
+
+
+def display_helper(*args, merge=False, quiet=True):
+    return output([HELPER_DISPLAY, *args], merge=merge,
+                  stderr=DEVNULL if quiet else None)
+
 
 # ---- display ------------------------------------------------------------
 
-# Fills DISPLAY_INDEX / WIDTH / HEIGHT / REFRESH / CONNECTOR from the helper,
-# which reads the mode the display is *currently* set to. That is the whole
-# point: whatever you picked in your desktop's display settings -- 1080p60,
-# 1440p165, 4K120 -- is what console mode runs at, with nothing to configure.
-# Returns non-zero rather than exiting, so `status` can report a display being
-# switched off as one finding among many instead of dying halfway through.
-resolve_display() {
-    local wanted="${DISPLAY_OVERRIDE:-$CFG_DISPLAY}" line
-    if ! line="$("$HELPER_DISPLAY" resolve "$wanted" 2>&1)"; then
+class Display:
+    index = width = height = refresh = connector = ""
+    # What KWin says about HDR on this screen: on, off, or none (cannot).
+    # Only known on the Wayland backend; the SDL view of a screen has no idea.
+    hdr = "none"
+
+    def line(self):
+        if BACKEND == "wayland":
+            return f"{self.width} {self.height} {self.refresh} {self.connector} {self.hdr}"
+        return f"{self.index} {self.width} {self.height} {self.refresh} {self.connector}"
+
+    def describe(self):
+        """Where the session goes, the way the start line and status say it."""
+        if BACKEND == "wayland":
+            return f"{self.connector} at {self.width}x{self.height}@{self.refresh}Hz"
+        return f"{self.connector} (display {self.index}) at {self.width}x{self.height}@{self.refresh}Hz"
+
+
+SCREEN = Display()
+RESOLVE_ERROR = ""
+
+
+def wanted_display():
+    return DISPLAY_OVERRIDE or CFG["DISPLAY"]
+
+
+# ---- which backend ------------------------------------------------------
+#
+# Nested on SDL, every frame of the session is handed to KWin as an X11 window
+# and composited along with the rest of the desktop, and an X11 window has no
+# way to say it is HDR. gamescope's Wayland backend gives KWin a native surface
+# instead: KWin can put it straight on the screen without compositing it
+# (direct scanout), drive VRR for it as a fullscreen game, and take HDR from it
+# through color management.
+#
+# What the Wayland backend cannot do is choose a screen -- its window opens
+# where KWin opens new windows, which is the monitor being played on. A KWin
+# script moves it to the saved screen by connector name (see kwin_place), so it
+# is KDE only, and anywhere the script cannot be loaded the SDL backend is used
+# exactly as before.
+
+BACKEND = "sdl"
+
+
+def kwin_scripting_available():
+    return (on_kde() and have("qdbus6") and have("kscreen-doctor")
+            and ok(["qdbus6", "org.kde.KWin", "/Scripting"]))
+
+
+def choose_backend():
+    want = CFG["BACKEND"].strip().lower() or "auto"
+    if want == "sdl":
+        return "sdl"
+    if want not in ("auto", "wayland"):
+        warn(f"BACKEND={CFG['BACKEND']} is not auto, wayland or sdl; using auto")
+    if kwin_scripting_available():
+        return "wayland"
+    if want == "wayland":
+        warn("BACKEND=wayland needs KDE Plasma (KWin scripting and kscreen-doctor); "
+             "using the SDL backend")
+    return "sdl"
+
+
+def resolve_screen():
+    return resolve_display_kwin() if BACKEND == "wayland" else resolve_display()
+
+
+# KWin names its own screens, so none of the SDL index's trouble applies: no
+# second view to line up, nothing to go stale. A screen that has just woken can
+# still be mid-modeset, though, so two readings that agree are what is trusted,
+# the same as on the SDL path.
+def resolve_display_kwin():
+    global RESOLVE_ERROR
+    wanted = wanted_display()
+    previous, said = None, False
+    line = ""
+    for attempt in range(12):
+        rc, line = display_helper("kwin-resolve", wanted, merge=True)
+        if rc != 0:
+            RESOLVE_ERROR = strip_helper_prefix(line)
+            return False
+        if line == previous:
+            break
+        if previous is not None and not said:
+            say("Waiting for the displays to settle…")
+            said = True
+        previous = line
+        if attempt < 11:
+            time.sleep(0.4)
+    fields = line.split()
+    if len(fields) < 5:
+        RESOLVE_ERROR = "could not work out which display to use"
+        return False
+    SCREEN.width, SCREEN.height, SCREEN.refresh, SCREEN.connector, SCREEN.hdr = fields[:5]
+    SCREEN.index = ""
+    return True
+
+
+def strip_helper_prefix(text):
+    prefix = f"{NAME}-display: "
+    return text[len(prefix):] if text.startswith(prefix) else text
+
+
+# Fills SCREEN from the helper, which reads the mode the display is *currently*
+# set to. That is the whole point: whatever you picked in your desktop's display
+# settings -- 1080p60, 1440p165, 4K120 -- is what console mode runs at, with
+# nothing to configure. Returns False rather than exiting, so `status` can report
+# a display being switched off as one finding among many instead of dying
+# halfway through.
+def resolve_display():
+    global RESOLVE_ERROR
+    wanted = wanted_display()
+    rc, line = display_helper("resolve", wanted, merge=True)
+    if rc != 0:
         # The helper prefixes its own name; keeping it would print two
         # program names in front of one message.
-        RESOLVE_ERROR="${line#"$NAME"-display: }"
-        return 1
-    fi
+        RESOLVE_ERROR = strip_helper_prefix(line)
+        return False
 
     # Wait for the answer to stop changing before trusting it. gamescope's SDL
     # backend can only be pointed at a screen by *index*, and an index is only
@@ -169,64 +410,79 @@ resolve_display() {
     # other perfectly while describing a layout that is about to change. --strict
     # refuses those, so waiting them out is the same loop as waiting for the answer
     # to stop moving.
-    local settle reading previous="$line" said=0 settled=0
-    for settle in 1 2 3 4 5 6 7 8 9 10 11 12; do
-        sleep 0.4
-        if ! reading="$("$HELPER_DISPLAY" resolve --strict "$wanted" 2>/dev/null)"; then
-            if (( ! said )); then say "Waiting for the displays to settle…"; said=1; fi
+    previous, said, settled = line, False, False
+    for _ in range(12):
+        time.sleep(0.4)
+        rc, reading = display_helper("resolve", "--strict", wanted)
+        if rc != 0:
+            if not said:
+                say("Waiting for the displays to settle…")
+                said = True
             continue
-        fi
-        if [[ "$reading" == "$previous" ]]; then
-            line="$reading"
-            settled=1
+        if reading == previous:
+            line, settled = reading, True
             break
-        fi
-        if (( ! said )); then say "Waiting for the displays to settle…"; said=1; fi
-        previous="$reading"
-    done
+        if not said:
+            say("Waiting for the displays to settle…")
+            said = True
+        previous = reading
     # Screens genuinely mirrored onto one another stay stacked for good, and that is
     # a setup rather than a transition. Take the ordinary reading instead of
     # refusing to start, and say why the index may not mean what it should.
-    if (( ! settled )); then
-        line="$("$HELPER_DISPLAY" resolve "$wanted" 2>&1)" || {
-            RESOLVE_ERROR="${line#"$NAME"-display: }"
-            return 1
-        }
-        warn "the screens never settled; console mode may open on the wrong one"
-    fi
-    read -r DISPLAY_INDEX WIDTH HEIGHT REFRESH CONNECTOR <<<"$line"
-    if [[ -z "${DISPLAY_INDEX:-}" ]]; then
-        RESOLVE_ERROR="could not work out which display to use"
-        return 1
-    fi
-    return 0
-}
+    if not settled:
+        rc, line = display_helper("resolve", wanted, merge=True)
+        if rc != 0:
+            RESOLVE_ERROR = strip_helper_prefix(line)
+            return False
+        warn("the screens never settled; console mode may open on the wrong one")
+    fields = line.split(None, 4)
+    if not fields:
+        RESOLVE_ERROR = "could not work out which display to use"
+        return False
+    fields += [""] * (5 - len(fields))
+    SCREEN.index, SCREEN.width, SCREEN.height, SCREEN.refresh, SCREEN.connector = fields
+    return True
+
 
 # ---- steam --------------------------------------------------------------
 
-steam_running() { pgrep -x steam >/dev/null 2>&1; }
+def steam_running():
+    return ok(["pgrep", "-x", "steam"])
+
 
 # Every Steam game launch goes through the reaper, so this catches native and
 # Proton titles alike.
-game_running() { pgrep -f 'SteamLaunch AppId=[0-9]' >/dev/null 2>&1; }
+GAME_PATTERN = "SteamLaunch AppId=[0-9]"
 
-running_appids() {
-    pgrep -a -f 'SteamLaunch AppId=[0-9]' 2>/dev/null \
-        | grep -o 'AppId=[0-9][0-9]*' | cut -d= -f2 | sort -u | paste -sd' ' -
-}
 
-# The same title the watcher matches on, for the same window.
-BPM_PATTERN="${CACHY_CONSOLE_BPM_PATTERN:-[Bb]ig ?[Pp]icture}"
+def game_running():
+    return ok(["pgrep", "-f", GAME_PATTERN])
 
-big_picture_open() {
-    have xprop || return 1
-    local wid name
-    for wid in $(xprop -root _NET_CLIENT_LIST 2>/dev/null | grep -o '0x[0-9a-f]*'); do
-        name="$(xprop -id "$wid" _NET_WM_NAME WM_NAME 2>/dev/null)"
-        [[ "$name" =~ $BPM_PATTERN ]] && return 0
-    done
-    return 1
-}
+
+def running_appids():
+    _, text = output(["pgrep", "-a", "-f", GAME_PATTERN])
+    ids = set()
+    for word in text.split():
+        if word.startswith("AppId="):
+            digits = word[6:]
+            n = len(digits) - len(digits.lstrip("0123456789"))
+            if n:
+                ids.add(digits[:n])
+    return " ".join(sorted(ids))
+
+
+def big_picture_open():
+    if not have("xprop"):
+        return False
+    import re
+    pattern = re.compile(BPM_PATTERN)
+    _, root = output(["xprop", "-root", "_NET_CLIENT_LIST"])
+    for wid in re.findall(r"0x[0-9a-f]*", root):
+        _, name = output(["xprop", "-id", wid, "_NET_WM_NAME", "WM_NAME"])
+        if pattern.search(name):
+            return True
+    return False
+
 
 # Get the desktop client out of Big Picture before asking it to quit.
 #
@@ -241,95 +497,97 @@ big_picture_open() {
 # Quitting from the desktop client is a little quicker as well -- measured here,
 # 2.7s against 4.6s from Big Picture -- and once took 33s from Big Picture, which
 # is the case this is really aimed at.
-leave_big_picture() {
-    big_picture_open || return 0
-    say "Leaving Big Picture on the desktop…"
-    steam steam://close/bigpicture >/dev/null 2>&1 || return 0
-    local i
-    for i in $(seq 1 20); do
-        big_picture_open || return 0
-        sleep 0.25
-    done
+def leave_big_picture():
+    if not big_picture_open():
+        return
+    say("Leaving Big Picture on the desktop…")
+    if not ok(["steam", "steam://close/bigpicture"]):
+        return
+    for _ in range(20):
+        if not big_picture_open():
+            return
+        time.sleep(0.25)
     # Not worth waiting on: the shutdown below removes the window regardless.
-    return 0
-}
+
 
 # Restarting Steam takes any running game down with it, so never do that without
 # saying so. Checked before anything else changes.
-refuse_if_game_running() {
-    if game_running && [[ -z "${CACHY_CONSOLE_FORCE:-}" ]]; then
-        die "a game is running (AppID: $(running_appids)) — refusing to restart Steam.
-Quit the game first, or set CACHY_CONSOLE_FORCE=1 to override."
-    fi
-}
+def refuse_if_game_running():
+    if game_running() and not os.environ.get("CACHY_CONSOLE_FORCE"):
+        die(f"a game is running (AppID: {running_appids()}) — refusing to restart Steam.\n"
+            "Quit the game first, or set CACHY_CONSOLE_FORCE=1 to override.")
 
-stop_steam() {
-    steam_running || return 0
-    refuse_if_game_running
-    leave_big_picture
 
-    say "Closing the running Steam client…"
-    steam -shutdown >/dev/null 2>&1 || pkill -x steam || true
+def stop_steam():
+    if not steam_running():
+        return
+    refuse_if_game_running()
+    leave_big_picture()
+
+    say("Closing the running Steam client…")
+    if not ok(["steam", "-shutdown"]):
+        ok(["pkill", "-x", "steam"])
     # Polled finely because Big Picture cannot start until this returns, and a
     # one-second poll was up to a second of the start spent on nothing.
-    local i
-    for i in $(seq 1 300); do
-        steam_running || return 0
-        sleep 0.1
-    done
-    warn "Steam ignored the shutdown request; killing it."
-    pkill -9 -x steam || true
-    sleep 2
-}
+    for _ in range(300):
+        if not steam_running():
+            return
+        time.sleep(0.1)
+    warn("Steam ignored the shutdown request; killing it.")
+    ok(["pkill", "-9", "-x", "steam"])
+    time.sleep(2)
+
 
 # One relaunch at a time, and never one racing a session that is starting.
-steam_lock_path() { printf '%s\n' "${XDG_RUNTIME_DIR:-/tmp}/$NAME-steam.lock"; }
+def steam_lock_path():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", f"{NAME}-steam.lock")
+
+
+# Whatever console mode arranged for the TV, or for running nested inside
+# gamescope. None of it may follow Steam back to the desk: PULSE_SINK and
+# PULSE_SOURCE would leave the desktop client playing through the television
+# and listening to the microphone by the couch.
+SESSION_ONLY_ENV = (
+    "PULSE_SINK", "PULSE_SOURCE",
+    "SDL_VIDEODRIVER", "SDL_GAMECONTROLLER_IGNORE_DEVICES",
+    "SDL_APP_ID", "SDL_VIDEO_X11_WMCLASS",
+    "NODEVICE_SELECT", "DISABLE_LAYER_MESA_ANTI_LAG",
+    "GDK_BACKEND", "QT_QPA_PLATFORM",
+    "MANGOHUD_CONFIGFILE",
+)
+
 
 # Started detached, and in its own transient scope where the user manager can
-# make one: the client has to outlive whoever asked for it. This script is about
+# make one: the client has to outlive whoever asked for it. This process is about
 # to exit, and cachy-console-watch is a systemd service whose control group
 # would otherwise own the desktop Steam client -- and collect its log into the
 # watcher's journal, where it buries the watcher's own output.
-launch_desktop_steam() {
-    local plain="${1:-0}"
-
-    # Nothing console mode arranged for the TV may follow Steam back to the
-    # desk. PULSE_SINK and PULSE_SOURCE would leave the desktop client playing
-    # through the television and listening to the microphone by the couch, and
-    # the rest are workarounds for running nested inside gamescope.
-    local -a clean=(env
-        -u PULSE_SINK -u PULSE_SOURCE
-        -u SDL_VIDEODRIVER -u SDL_GAMECONTROLLER_IGNORE_DEVICES
-        -u SDL_APP_ID -u SDL_VIDEO_X11_WMCLASS
-        -u NODEVICE_SELECT -u DISABLE_LAYER_MESA_ANTI_LAG
-        -u GDK_BACKEND -u QT_QPA_PLATFORM)
-
-    # The extest preload is not one of them. TRACKPAD_FIX is on by default, and a
-    # default is not a request: adding it here would quietly change how the
-    # trackpad behaves in the client the user runs at their desk, every time
-    # console mode ended. It belongs to the session, so it stays in the session.
+def launch_desktop_steam(plain=False):
+    clean = ["env"]
+    for key in SESSION_ONLY_ENV:
+        clean += ["-u", key]
+    # The extest preload is not one of them. A default is not a request: adding
+    # it here would quietly change how the trackpad behaves in the client the user
+    # runs at their desk, every time console mode ended. It belongs to the
+    # session, so it stays in the session.
     #
     # -silent: back to the tray rather than a window thrown over whatever the
     # user returned to. A double press on the Steam button opens Big Picture
     # from the tray just the same, which is the whole reason for bringing it
     # back.
-    local -a cmd=("${clean[@]}" steam -silent)
+    cmd = clean + ["steam", "-silent"]
+    if not plain and have("systemd-run"):
+        cmd = ["systemd-run", "--user", "--quiet", "--collect", "--scope", "--"] + cmd
+    # Our own descriptors are not inheritable, which matters more than it looks:
+    # the relaunch lock is one, and a client that inherited it would hold the lock
+    # meant to cover a relaunch for as long as Steam ran. Every later start then
+    # blocked the full wait in await_steam_relaunch for a client that was never
+    # going to let go -- in silence, with Big Picture on the wrong monitor.
+    spawn(cmd, stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
 
-    # 9>&- matters more than it looks. The relaunch lock above is held on fd 9,
-    # and a child inherits it: the Steam client would carry that descriptor for
-    # its whole life, so the lock meant to cover a relaunch would instead be held
-    # for as long as Steam ran. Every later start then blocked the full 30s in
-    # await_steam_relaunch waiting for a client that was never going to let go --
-    # in silence, with Big Picture sitting on the wrong monitor throughout, which
-    # is exactly what that wait looked like from the sofa.
-    if (( ! plain )) && have systemd-run; then
-        setsid systemd-run --user --quiet --collect --scope -- "${cmd[@]}" \
-            >/dev/null 2>&1 < /dev/null 9>&- &
-    else
-        setsid "${cmd[@]}" >/dev/null 2>&1 < /dev/null 9>&- &
-    fi
-    disown 2>/dev/null || true
-}
+
+_RELAUNCH_LOCK = None
+
 
 # Put the ordinary desktop Steam client back after a console session.
 #
@@ -339,70 +597,71 @@ launch_desktop_steam() {
 # button has nothing to work on, because a double press does not launch Steam,
 # it flips an *already running* client into Big Picture.
 #
-# Both this script's EXIT trap and cachy-console-watch call it, because which of
+# Both this script's exit path and cachy-console-watch call it, because which of
 # them is still alive depends on how console mode ended: the reaper takes our
 # process group down with it when the exit tile is clicked from inside the
 # session, and the watcher is not running at all when STEAM_BUTTON is off. The
 # lock is what keeps two survivors from starting two clients.
-restart_desktop_steam() {
-    restore_player_one
-    is_on "$CFG_RESTART_STEAM" || return 0
-    have steam || return 0
+def restart_desktop_steam():
+    global _RELAUNCH_LOCK
+    restore_player_one()
+    if not is_on(CFG["RESTART_STEAM"]) or not have("steam"):
+        return
 
-    # Held for the whole relaunch, and released when this process exits. Without
-    # flock there is nothing to arbitrate with, so go ahead unlocked rather than
-    # leave the user with no Steam at all.
-    if have flock; then
-        exec 9>"$(steam_lock_path)" || return 0
-        flock -n 9 || return 0
-    fi
+    # Held for the whole relaunch, and released when this process exits.
+    try:
+        lock = open(steam_lock_path(), "w")
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        return
+    _RELAUNCH_LOCK = lock
 
-    local timeout="${CACHY_CONSOLE_STEAM_TIMEOUT:-15}" polls i attempt
-    polls=$(( timeout * 2 ))
+    timeout = int(os.environ.get("CACHY_CONSOLE_STEAM_TIMEOUT") or 15)
+    polls = timeout * 2
 
     # Wait for gamescope's Steam to finish going down first. A second client
     # started while the first still owns the IPC socket never becomes a client:
     # it hands its arguments to the one that is already registered and exits, so
     # starting too early leaves no desktop Steam at all.
-    for (( i = 0; i < polls; i++ )); do
-        steam_running || break
-        sleep 0.5
-    done
+    for _ in range(polls):
+        if not steam_running():
+            break
+        time.sleep(0.5)
     # Still there, so a client is already running and there is nothing to
     # restore -- console mode was left without ever stopping this one.
-    steam_running && return 0
+    if steam_running():
+        return
 
     # Steam is down, so queued library tiles can be written before it comes back
     # and starts holding shortcuts.vdf again. Missing helper is not a relaunch
     # failure: a test tree, or a half-install, still needs the desktop client.
-    local shortcut
-    shortcut="$(dirname -- "$SELF")/$NAME-shortcut"
-    [[ -x "$shortcut" ]] || shortcut="$(command -v "$NAME-shortcut" || true)"
-    [[ -n "$shortcut" ]] && "$shortcut" --flush >/dev/null || true
+    shortcut = sibling(f"{NAME}-shortcut") or shutil.which(f"{NAME}-shortcut")
+    if shortcut:
+        run([shortcut, "--flush"], stdout=DEVNULL)
 
-    local exit_helper
-    exit_helper="$(find_helper "$NAME-exit")"
+    exit_helper = find_helper(f"{NAME}-exit")
 
-    for (( attempt = 1; attempt <= 2; attempt++ )); do
+    for attempt in (1, 2):
         # Never fight the next session. Starting console mode stops the desktop
         # client on purpose, so a client started now would be shut down again a
-        # moment later, and `stop_steam` would refuse if a game had reached it.
-        "$exit_helper" --running && return 0
+        # moment later, and stop_steam would refuse if a game had reached it.
+        if ok([exit_helper, "--running"]):
+            return
 
-        say "Bringing the desktop Steam client back…"
+        say("Bringing the desktop Steam client back…")
         # The second attempt drops the transient scope: if systemd-run could not
         # reach the user manager, nothing started, and plain setsid still works.
-        launch_desktop_steam "$(( attempt - 1 ))"
+        launch_desktop_steam(plain=attempt == 2)
 
-        for (( i = 0; i < polls; i++ )); do
-            steam_running && return 0
-            "$exit_helper" --running && return 0
-            sleep 0.5
-        done
-    done
+        for _ in range(polls):
+            if steam_running():
+                return
+            if ok([exit_helper, "--running"]):
+                return
+            time.sleep(0.5)
 
-    warn "the desktop Steam client did not come back; start Steam yourself."
-}
+    warn("the desktop Steam client did not come back; start Steam yourself.")
+
 
 # Going straight back into console mode is the case the relaunch cannot see by
 # itself: it watches for a *running* gamescope, and stop_steam happens before
@@ -410,275 +669,532 @@ restart_desktop_steam() {
 # up by the time we look, so stop_steam shuts it down like any other, instead of
 # finding nothing and leaving it to appear a moment later beside the Steam
 # gamescope is about to start.
-await_steam_relaunch() {
-    local lock
-    lock="$(steam_lock_path)"
-    [[ -e "$lock" ]] || return 0
-    have flock || return 0
-    # Say so when it actually waits. A silent wait here is indistinguishable from
-    # console mode being slow to start, which is how a lock held by mistake went
-    # unnoticed: thirty seconds of nothing, every single time, with no clue where
-    # it went.
-    if ! ( flock -n 9 ) 9>"$lock" 2>/dev/null; then
-        say "Waiting for a desktop Steam relaunch to finish…"
-    fi
-    ( flock -w "${CACHY_CONSOLE_RELAUNCH_WAIT:-20}" 9 || true ) 9>"$lock" 2>/dev/null || true
-}
+def await_steam_relaunch():
+    path = steam_lock_path()
+    if not os.path.exists(path):
+        return
+    try:
+        fh = open(path, "w")
+    except OSError:
+        return
+    with fh:
+        try:
+            fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return
+        except OSError:
+            pass
+        # Say so when it actually waits. A silent wait here is indistinguishable
+        # from console mode being slow to start, which is how a lock held by
+        # mistake went unnoticed: thirty seconds of nothing, every single time.
+        say("Waiting for a desktop Steam relaunch to finish…")
+        deadline = time.monotonic() + float(os.environ.get("CACHY_CONSOLE_RELAUNCH_WAIT") or 20)
+        while time.monotonic() < deadline:
+            try:
+                fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return
+            except OSError:
+                time.sleep(0.1)
+
+
+# ---- the trackpad -------------------------------------------------------
 
 # Steam drives the controller trackpad through XTEST, and extest reimplements
 # those calls against /dev/uinput so a desktop Wayland session does not turn the
 # first one into an xdg-desktop-portal "allow remote interaction" prompt.
-#
-# On by default, because XTEST on its own moves nothing a client can see. Checked
-# here against Discord in a session: XTEST motion does move the pointer the X
-# server reports -- XQueryPointer follows it exactly -- and Discord does not
-# react to it at all, frame for frame identical while the pointer is walked
-# across the window. XTEST *keys* do arrive, which is the confusing part: the
-# Steam keyboard types fine while the trackpad appears dead. Sent through extest
-# the same motion becomes an "extest fake device" on the seat, and the pointer
-# inside the session moves with it.
-extest_available() {
-    [[ -e /usr/lib32/libextest.so || -e /usr/lib/libextest.so ]]
-}
+def extest_available():
+    return os.path.exists("/usr/lib32/libextest.so") or os.path.exists("/usr/lib/libextest.so")
+
 
 # libextest makes its device on the first fake input and unwraps a Wayland
 # connection to size it. Steam here has no WAYLAND_DISPLAY, so that first
 # trackpad movement aborted the whole client, taking Steam Input and the
 # session's apps down with it. The guard builds the device at Steam's start,
 # against the desktop's compositor, and without it extest is not preloaded.
-extest_guard_available() {
-    [[ -e "$EXTEST_INIT_DIR/lib32/libcachy-extest-init.so" ]]
-}
+def extest_guard_available():
+    return os.path.exists(os.path.join(EXTEST_INIT_DIR, "lib32", "libcachy-extest-init.so"))
 
-extest_wanted() {
-    is_on "$CFG_TRACKPAD_FIX" && extest_available && extest_guard_available
-}
+
+def extest_wanted():
+    return is_on(CFG["TRACKPAD_FIX"]) and extest_available() and extest_guard_available()
+
 
 # extest writes its events to /dev/uinput, and a kernel with no rule granting it
 # leaves it root-only. There is no error to see when that happens -- the trackpad
 # is simply dead again -- so it is worth saying so up front.
-uinput_writable() {
-    [[ -w /dev/uinput ]]
-}
+def uinput_writable():
+    return os.access("/dev/uinput", os.W_OK)
 
-warn_extest() {
-    is_on "$CFG_TRACKPAD_FIX" || return 0
-    if ! extest_available; then
-        warn "TRACKPAD_FIX is on but libextest is not installed."
-        warn "install it with: paru -S libextest-git   (or yay -S libextest-git)"
-        return 0
-    fi
-    if ! extest_guard_available; then
-        warn "TRACKPAD_FIX is on but the extest guard is not built, and without it"
-        warn "libextest crashes Steam at the first trackpad movement. Leaving it off;"
-        warn "run install.sh again to build it (needs gcc and lib32-glibc)."
-        return 0
-    fi
-    uinput_writable && return 0
-    warn "TRACKPAD_FIX is on but /dev/uinput is not writable, so extest cannot"
-    warn "replay the trackpad and there will be no cursor. Steam's own udev rules"
-    warn "grant it: reinstall steam, or add yourself to the group owning it."
-}
+
+def warn_extest():
+    if not is_on(CFG["TRACKPAD_FIX"]):
+        return
+    if not extest_available():
+        warn("TRACKPAD_FIX is on but libextest is not installed.")
+        warn("install it with: paru -S libextest-git   (or yay -S libextest-git)")
+        return
+    if not extest_guard_available():
+        warn("TRACKPAD_FIX is on but the extest guard is not built, and without it")
+        warn("libextest crashes Steam at the first trackpad movement. Leaving it off;")
+        warn("run install.sh again to build it (needs gcc and lib32-glibc).")
+        return
+    if uinput_writable():
+        return
+    warn("TRACKPAD_FIX is on but /dev/uinput is not writable, so extest cannot")
+    warn("replay the trackpad and there will be no cursor. Steam's own udev rules")
+    warn("grant it: reinstall steam, or add yourself to the group owning it.")
+
 
 # ---- gamescope ----------------------------------------------------------
 
-# Captured rather than piped into grep -q, which SIGPIPEs getcap and trips
-# pipefail on a successful match.
-gamescope_has_rt() {
-    local caps
-    have gamescope || return 1
-    caps="$(getcap "$(command -v gamescope)" 2>/dev/null || true)"
-    [[ "$caps" == *cap_sys_nice* ]]
-}
+def gamescope_path():
+    return shutil.which("gamescope")
+
+
+def gamescope_has_rt():
+    path = gamescope_path()
+    if not path:
+        return False
+    _, caps = output(["getcap", path])
+    return "cap_sys_nice" in caps
+
 
 # This gamescope hosts its own emulated-input socket, so Steam's trackpad XTEST
 # stays inside the session instead of becoming a mouse on the desk.
-gamescope_has_eis() {
-    have gamescope || return 1
-    ldd "$(command -v gamescope)" 2>/dev/null | grep -q libeis
-}
+def gamescope_has_eis():
+    path = gamescope_path()
+    if not path:
+        return False
+    _, libs = output(["ldd", path])
+    return "libeis" in libs
 
-gamescope_argv() {
-    local -n out=$1
-    out=(gamescope
-         -w "$WIDTH" -h "$HEIGHT"
-         -W "$WIDTH" -H "$HEIGHT"
-         -r "$REFRESH"
-         --fullscreen
-         --force-windows-fullscreen
-         --steam
-         --xwayland-count 2
-         --expose-wayland)
 
-    is_on "$CFG_VRR" && out+=(--adaptive-sync)
-    is_on "$CFG_HDR" && out+=(--hdr-enabled)
+def extra_gamescope_args():
+    text = CFG["EXTRA_GAMESCOPE_ARGS"]
+    if not text:
+        return []
+    # A list of arguments, not one string. Quotes are honoured, which the old
+    # word splitting never did, so an argument with a space in it is possible.
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+# ---- HDR ----------------------------------------------------------------
+#
+# HDR=auto (the default) follows the television: if HDR is on for that screen in
+# the desktop's display settings, console mode is HDR too, and if it is off the
+# session is SDR, so nothing changes until someone turns it on. HDR=on goes
+# further and turns it on for the screen while console mode runs, then puts it
+# back. Either way it needs the Wayland backend: an SDL window is an X11 window,
+# which KWin has no way to receive HDR from.
+
+HDR_TURNED_ON = False
+
+
+def hdr_active():
+    mode = CFG["HDR"].strip().lower()
+    if BACKEND != "wayland":
+        # As it always was: the flag is passed, for what it is worth nested.
+        return is_on(mode)
+    if mode == "auto":
+        return SCREEN.hdr == "on"
+    return is_on(mode) and SCREEN.hdr in ("on", "off")
+
+
+def kscreen_hdr(connector, enable):
+    return ok(["kscreen-doctor", f"output.{connector}.hdr.{'enable' if enable else 'disable'}"])
+
+
+# HDR=on with the screen's HDR off: switch it on for the session. Checked again
+# afterwards, because a TV that only claims HDR can refuse the mode.
+def prepare_hdr():
+    global HDR_TURNED_ON
+    if BACKEND != "wayland" or not is_on(CFG["HDR"]):
+        return
+    if SCREEN.hdr == "none":
+        warn(f"HDR is on, but {SCREEN.connector} does not report HDR support; "
+             "console mode runs in SDR.")
+        return
+    if SCREEN.hdr == "on":
+        return
+    say(f"Turning HDR on for {SCREEN.connector} while console mode runs…")
+    if not kscreen_hdr(SCREEN.connector, True):
+        warn(f"KWin would not turn HDR on for {SCREEN.connector}; console mode runs in SDR.")
+        return
+    HDR_TURNED_ON = True
+    rc, line = display_helper("kwin-resolve", SCREEN.connector)
+    fields = line.split()
+    SCREEN.hdr = fields[4] if rc == 0 and len(fields) >= 5 else "off"
+    if SCREEN.hdr != "on":
+        warn(f"{SCREEN.connector} did not switch to HDR; console mode runs in SDR.")
+
+
+def restore_hdr():
+    global HDR_TURNED_ON
+    if HDR_TURNED_ON:
+        kscreen_hdr(SCREEN.connector, False)
+        HDR_TURNED_ON = False
+
+
+# ---- Quick Access → Performance -----------------------------------------
+#
+# On a Steam Deck the Performance tab drives gamescope: the frame limit, the
+# scaling filter, VRR, and the overlay's level are all gamescope's, set by Steam
+# through X atoms. Steam only shows the controls a session says it has, by
+# environment variable, so these are the ones SteamOS's own session sets that
+# a nested gamescope genuinely honours. The refresh-rate slider and anything
+# about the panel itself are left out: those need gamescope to own the screen.
+#
+# The overlay is mangoapp, which gamescope starts beside Steam. Steam writes the
+# overlay level to MANGOHUD_CONFIGFILE and mangoapp reads it, so the file has to
+# exist, saying "no_display", before either of them starts -- otherwise the
+# overlay is on at full detail the moment the session opens.
+
+FILTERS = ("linear", "nearest", "fsr", "nis", "pixel", "sgsr")
+
+
+def perf_overlay_wanted():
+    mode = CFG["PERF_OVERLAY"].strip().lower()
+    if mode in ("off", "no", "0", "false"):
+        return False
+    return have("mangoapp") or is_on(mode)
+
+
+def fps_limit():
+    value = CFG["FPS_LIMIT"].strip().lower()
+    return value if value.isdigit() and int(value) > 0 else ""
+
+
+def upscale_filter():
+    value = CFG["UPSCALE_FILTER"].strip().lower()
+    return value if value in FILTERS else ""
+
+
+def mangohud_config_path():
+    return os.path.join(runtime_dir(), "mangohud.conf")
+
+
+def prepare_perf_overlay():
+    if not perf_overlay_wanted():
+        return
+    path = mangohud_config_path()
+    try:
+        os.makedirs(runtime_dir(), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write("no_display\n")
+    except OSError:
+        warn("could not write the performance overlay's settings; it may start visible")
+    # Exported, not handed to Steam alone: mangoapp is gamescope's child.
+    os.environ["MANGOHUD_CONFIGFILE"] = path
+
+
+def steam_perf_env(hdr):
+    env = ["STEAM_GAMESCOPE_FANCY_SCALING_SUPPORT=1",
+           "STEAM_GAMESCOPE_NIS_SUPPORTED=1"]
+    if is_on(CFG["VRR"]):
+        env.append("STEAM_GAMESCOPE_VRR_SUPPORTED=1")
+    if perf_overlay_wanted():
+        env += ["STEAM_USE_MANGOAPP=1",
+                "STEAM_MANGOAPP_PRESETS_SUPPORTED=1",
+                "STEAM_MANGOAPP_HORIZONTAL_SUPPORTED=1",
+                "STEAM_DISABLE_MANGOAPP_ATOM_WORKAROUND=1"]
+    # DXVK only presents HDR when asked to, and Steam only offers its HDR
+    # settings in a gamescope that says it can.
+    if hdr:
+        env += ["DXVK_HDR=1", "STEAM_GAMESCOPE_HDR_SUPPORTED=1"]
+    return env
+
+
+def perf_summary():
+    parts = []
+    parts.append("overlay in Quick Access → Performance" if perf_overlay_wanted()
+                 else "no overlay (PERF_OVERLAY=off, or mangohud is not installed)")
+    parts.append(f"frame limit {fps_limit()} fps" if fps_limit() else "no frame limit")
+    parts.append(f"{upscale_filter()} upscaling" if upscale_filter() else "default upscaling")
+    return ", ".join(parts)
+
+
+def gamescope_argv():
+    s = SCREEN
+    wayland = BACKEND == "wayland"
+    argv = ["gamescope",
+            "-w", s.width, "-h", s.height,
+            "-W", s.width, "-H", s.height,
+            "-r", s.refresh]
+    # On SDL, gamescope makes its own window fullscreen on the screen it was
+    # pointed at. On Wayland that request would be granted on whichever screen
+    # KWin opened the window on -- the desk's -- before the placement script
+    # moved it, so the script makes it fullscreen once it is on the television.
+    if not wayland:
+        argv.append("--fullscreen")
+    argv += ["--force-windows-fullscreen",
+             "--steam",
+             "--xwayland-count", "2",
+             "--expose-wayland"]
+
+    if is_on(CFG["VRR"]):
+        argv.append("--adaptive-sync")
+    hdr = hdr_active()
+    if hdr:
+        argv.append("--hdr-enabled")
 
     # Realtime scheduling silently does nothing without CAP_SYS_NICE, so only
     # ask for it when it will actually be granted.
-    gamescope_has_rt && out+=(--rt)
+    if gamescope_has_rt():
+        argv.append("--rt")
 
-    # Only the SDL backend can target a specific output, and only through
-    # XWayland: SDL's Wayland driver cannot position windows, so the compositor
-    # would choose the screen instead of us.
-        out+=(--backend sdl --display-index "$DISPLAY_INDEX"
-              --prefer-output "$CONNECTOR")
+    if wayland:
+        argv += ["--backend", "wayland"]
+    else:
+        # The SDL backend can only target a specific output through XWayland:
+        # SDL's Wayland driver cannot position windows, so the compositor would
+        # choose the screen instead of us.
+        argv += ["--backend", "sdl", "--display-index", s.index,
+                 "--prefer-output", s.connector]
+
     # On, because it is what draws a cursor at all in a session nested on a
     # desktop. gamescope decides in ShouldDrawCursor(), and the deciding line for
     # us is "if ( g_bForceRelativeMouse ) return true": without it, a nested
     # gamescope hands the cursor image to the compositor hosting it and lets *that*
     # draw one. Which KWin does -- wherever the desktop's own pointer is, and only
-    # while it is over the session's window. On another screen, or grabbed by a
-    # window on top, there is no cursor in the session however far the trackpad is
-    # pushed. Relative mode also keeps the pointer from sliding out of the session
-    # onto the desk's monitor mid-game, which is what it is usually wanted for.
-    is_on "$CFG_GRAB_CURSOR" && out+=(--force-grab-cursor)
+    # while it is over the session's window. Relative mode also keeps the pointer
+    # from sliding out of the session onto the desk's monitor mid-game.
+    if is_on(CFG["GRAB_CURSOR"]):
+        argv.append("--force-grab-cursor")
 
-    if [[ -n "$CFG_EXTRA_GAMESCOPE_ARGS" ]]; then
-        # Deliberately word-split: this is a list of arguments, not one string.
-        # shellcheck disable=SC2206
-        local extra=($CFG_EXTRA_GAMESCOPE_ARGS)
-        out+=("${extra[@]}")
-    fi
+    # Session-wide starting points. Quick Access → Performance changes them per
+    # game from the couch, the way it does on a Deck.
+    if fps_limit():
+        argv += ["--framerate-limit", fps_limit()]
+    if upscale_filter():
+        argv += ["-F", upscale_filter()]
+
+    extra = extra_gamescope_args()
+    # Once only: an EXTRA_GAMESCOPE_ARGS=--mangoapp from before this was built in
+    # would otherwise start two overlays.
+    if perf_overlay_wanted() and "--mangoapp" not in extra:
+        argv.append("--mangoapp")
+    argv += extra
 
     # Steam and games must not inherit the *host* Wayland display. If they do,
-    # a Vulkan game (Slay the Spire 2, etc.) creates a swapchain on GNOME/KWin
-    # instead of inside gamescope. The WSI layer then shows a GTK dialog on the
-    # desktop, where a controller cannot reach it to click OK.
-    # Strip WAYLAND_DISPLAY and force toolkit dialogs onto gamescope's X11.
+    # a Vulkan game creates a swapchain on GNOME/KWin instead of inside
+    # gamescope, and the WSI layer shows a GTK dialog on the desktop, where a
+    # controller cannot reach it to click OK. Toolkit dialogs go to gamescope's
+    # X11 instead.
     # Two Xwaylands, the way SteamOS does it: Steam and Discord on the first,
     # the game on the second. Switching to Discord is then a compositor switch,
-    # not an X11 focus loss, so a Proton game does not drop exclusive fullscreen
-    # and come back as a postage stamp in the corner.
+    # not an X11 focus loss, so a Proton game does not drop exclusive fullscreen.
     # The window class is gamescope's alone: Steam and the games are SDL programs
     # too, and inheriting it would put every one of them under the same rule.
-    out+=(-- env -u WAYLAND_DISPLAY
-          -u SDL_APP_ID -u SDL_VIDEO_X11_WMCLASS
-          GDK_BACKEND=x11
-          QT_QPA_PLATFORM=xcb
-          STEAM_MULTIPLE_XWAYLANDS=1)
+    argv += ["--", "env", "-u", "WAYLAND_DISPLAY",
+             "-u", "SDL_APP_ID", "-u", "SDL_VIDEO_X11_WMCLASS",
+             "GDK_BACKEND=x11",
+             "QT_QPA_PLATFORM=xcb",
+             "STEAM_MULTIPLE_XWAYLANDS=1"]
 
     # Proton hands games Steam Input's virtual pad as 28de:11ff, an id that
     # games which only accept gamepads they know (Dead Rising 2: "Unsupported
-    # gamepad") reject, leaving the controller dead in them while Big Picture,
-    # which reads it directly, works. As an Xbox 360 pad every game takes it.
-    # Proton does this itself for a handful of titles; here it is for all of them.
-    is_on "$CFG_STEAM_PAD_AS_XBOX" && out+=(PROTON_SPOOF_STEAMINPUT_VIDPID=1)
+    # gamepad") reject. As an Xbox 360 pad every game takes it.
+    if is_on(CFG["STEAM_PAD_AS_XBOX"]):
+        argv.append("PROTON_SPOOF_STEAMINPUT_VIDPID=1")
+
+    argv += steam_perf_env(hdr)
 
     # The preload is never exported, because gamescope carries CAP_SYS_NICE for
     # realtime scheduling and file capabilities put a process into glibc's
     # secure-execution mode. There LD_PRELOAD is not merely ignored -- glibc
-    # strips it from the environment so it cannot reach children -- so exporting
-    # it reached neither gamescope nor the Steam it starts, and the trackpad moved
-    # nothing at all. It travels under a name of our own instead, and
-    # steam-in-session puts it on Steam alone, the only process making XTEST calls.
-    # $LIB is left for the dynamic linker, which picks lib32/ for the 32-bit
-    # client and lib/ for anything 64-bit that inherits it.
-    if extest_wanted; then
-        out+=("CACHY_CONSOLE_PRELOAD=${EXTEST_INIT_DIR}/\$LIB/libcachy-extest-init.so:${EXTEST_LIB}"
-              "CACHY_CONSOLE_EXTEST_WAYLAND=${WAYLAND_DISPLAY:-wayland-0}")
-    fi
+    # strips it from the environment so it cannot reach children. It travels
+    # under a name of our own instead, and steam-in-session puts it on Steam
+    # alone, the only process making XTEST calls. $LIB is left for the dynamic
+    # linker, which picks lib32/ for the 32-bit client and lib/ for anything
+    # 64-bit that inherits it.
+    if extest_wanted():
+        argv += [f"CACHY_CONSOLE_PRELOAD={EXTEST_INIT_DIR}/$LIB/libcachy-extest-init.so:{EXTEST_LIB}",
+                 f"CACHY_CONSOLE_EXTEST_WAYLAND={os.environ.get('WAYLAND_DISPLAY') or 'wayland-0'}"]
 
     # Not Steam itself: gamescope starts while the desktop client is still
     # quitting, so the screen changes the moment the button is pressed rather
     # than once Steam is gone, and the child waits for that before starting it.
-    out+=("$SELF" steam-in-session)
-}
+    argv += [SELF, "steam-in-session"]
+    return argv
+
 
 # Routes audio to the console display and exports what Steam should play through
-# and listen on. Run in the process that will exec Steam, so Steam inherits it.
-route_audio() {
-    local route_log sink attempt
+# and listen on. Run in the process that will start Steam, so Steam inherits it.
+def route_audio():
+    route_log, sink = "", ""
     # A screen that has just woken brings its HDMI audio port up a moment after
-    # the screen itself, and until it does the saved device cannot be matched: the
-    # route finds nothing, PULSE_SINK goes unset, and Steam plays through whatever
-    # the desktop happens to be using -- the complaint that console mode came up
-    # on the wrong audio device. Worth a few more tries before giving up on it.
-    for attempt in 1 2 3 4 5 6; do
-        route_log="$("$HELPER_DISPLAY" audio-route 2>&1)" \
-            || warn "could not switch HDMI audio to ${CONNECTOR:-the console display}"
-        sink="$(printf '%s\n' "$route_log" | awk '/^SINK /{print $2; exit}')"
-        [[ -n "$sink" ]] && break
-        (( attempt == 1 )) && say "Waiting for the audio device to appear…"
-        sleep 0.5
-    done
-    say "$route_log"
-    [[ -z "$sink" ]] && warn "no audio device matched ${CFG_AUDIO_DEVICE:-the saved choice}; Steam will use the desktop's own output."
-    # Steam and games inherit this, so they play on the TV even if the
-    # session default is still a headset.
-    [[ -n "$sink" ]] && export PULSE_SINK="$sink"
+    # the screen itself, and until it does the saved device cannot be matched:
+    # the route finds nothing, PULSE_SINK goes unset, and Steam plays through
+    # whatever the desktop happens to be using. Worth a few more tries.
+    for attempt in range(1, 7):
+        rc, route_log = display_helper("audio-route", merge=True)
+        if rc != 0:
+            warn(f"could not switch HDMI audio to {SCREEN.connector or 'the console display'}")
+        sink = next((line.split()[1] for line in route_log.splitlines()
+                     if line.startswith("SINK ") and len(line.split()) > 1), "")
+        if sink:
+            break
+        if attempt == 1:
+            say("Waiting for the audio device to appear…")
+        time.sleep(0.5)
+    say(route_log)
+    if not sink:
+        warn(f"no audio device matched {CFG['AUDIO_DEVICE'] or 'the saved choice'}; "
+             "Steam will use the desktop's own output.")
+    else:
+        # Steam and games inherit this, so they play on the TV even if the
+        # session default is still a headset.
+        os.environ["PULSE_SINK"] = sink
 
-    # Same idea for the microphone, which voice chat in console mode needs: the
-    # desktop default is likely the mic at your desk, not the one by the TV.
-    # Only set when saved, and only for what we launch, so the desktop's own
-    # default source is never changed.
-    local source
-    source="$("$HELPER_DISPLAY" audio-input-resolve 2>/dev/null || true)"
-    if [[ -n "$source" ]]; then
-        export PULSE_SOURCE="$source"
-        say "Microphone: $source"
-    fi
-    return 0
-}
+    # Same idea for the microphone, which voice chat in console mode needs. Only
+    # set when saved, and only for what we launch, so the desktop's own default
+    # source is never changed.
+    _, source = display_helper("audio-input-resolve")
+    if source:
+        os.environ["PULSE_SOURCE"] = source
+        say(f"Microphone: {source}")
+
+
+def session_select_dir():
+    for d in (os.environ.get("CACHY_CONSOLE_LIB") or os.path.expanduser("~/.local/lib/cachy-console"),
+              "/usr/lib/cachy-console",
+              os.path.dirname(SELF)):
+        path = os.path.join(d, "steamos-session-select")
+        if os.access(path, os.X_OK) and os.path.isfile(path):
+            return d
+    return None
+
+
+def exit_status(returncode):
+    # The way a shell reports it, so "status 134" still means SIGABRT.
+    return 128 - returncode if returncode < 0 else returncode
+
 
 # gamescope's child. Starts Big Picture inside the session once the desktop
 # client has gone, which start_console is asking it to do at the same time.
-steam_in_session() {
+# ---- Starting Steam ------------------------------------------------------
+#
+# gamescope's own window only appears once Steam inside it has drawn Big Picture
+# -- seven seconds after the button, measured -- and until then the TV went on
+# showing the desktop's wallpaper. So the Starting Steam screen is a window of
+# the desktop's: started the moment the TV is known, put over it by a KWin
+# script, and closed from inside the session once Big Picture's window exists.
+
+def splash_pidfile():
+    return os.path.join(runtime_dir(), "splash.pid")
+
+
+def screen_name():
+    """The TV as its owner knows it: Optoma UHD, not Optoma Corporation Optoma UHD."""
+    name = CFG.get("DISPLAY_MODEL") or CFG["DISPLAY"]
+    words = name.split()
+    if len(words) > 2 and words[1] in ("Corporation", "Electronics", "Inc.", "Co.,"):
+        return " ".join(words[2:])
+    return name
+
+
+def start_splash(connector):
+    """The Starting Steam screen over the TV. Wayland backend on KDE only: it is
+    KWin that puts it there."""
+    if BACKEND != "wayland":
+        return None
+    splash = sibling(f"{NAME}-splash")
+    if not splash:
+        return None
+    # It is a window of the desktop's, so KWin would hand it the desk's keyboard
+    # the moment it opened. A rule for its class, which is console mode's alone,
+    # says never; written once and left, since nothing else can match it.
+    if on_kde() and kwin_focus_rule(True, SPLASH_RULE_ID, SPLASH_WMCLASS, SPLASH_RULE_TEXT):
+        kwin_reload()
+    proc = spawn([splash, "--name", screen_name(), "--pidfile", splash_pidfile()],
+                 stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr, start_new_session=True)
+    if proc is None:
+        return None
+    if not kwin_place(proc.pid, connector, name=SPLASH_SCRIPT_NAME, cover=True,
+                      wmclass=f"{NAME}-splash"):
+        proc.terminate()
+        return None
+    # Gone whenever this process is, however it ends: a start that stops early
+    # must not leave "Starting Steam" over the TV.
+    atexit.register(stop_splash, proc)
+    return proc
+
+
+def stop_splash(proc):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    kwin_unplace(SPLASH_SCRIPT_NAME)
+
+
+# Inside the session: close the desktop's Starting Steam screen once Big
+# Picture's window exists here, on gamescope's display.
+def close_splash_when_ready():
+    splash = sibling(f"{NAME}-splash")
+    if splash and os.path.exists(splash_pidfile()):
+        spawn([splash, "--close-when-ready", "--pidfile", splash_pidfile()],
+              stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr)
+
+
+def steam_in_session():
+    close_splash_when_ready()
     # A second client started while the first still owns the IPC socket never
     # becomes one: it hands its arguments to the running client and exits, which
     # here would end the session and open Big Picture on the desktop instead.
     # 40s, because stop_steam gives the client 30 before killing it.
-    local i
-    for i in $(seq 1 400); do
-        steam_running || break
-        sleep 0.1
-    done
-    if steam_running; then
-        warn "the desktop Steam client never exited; not starting a second one"
-        exit 1
-    fi
+    for _ in range(400):
+        if not steam_running():
+            break
+        time.sleep(0.1)
+    if steam_running():
+        warn("the desktop Steam client never exited; not starting a second one")
+        raise SystemExit(1)
     # The web helper outlives the client by a moment, holding the browser cache
     # the new client's helper is about to open. Waited on, briefly: an orphaned
     # helper that never exits must not keep console mode from starting.
-    for i in $(seq 1 30); do
-        pgrep -x steamwebhelper >/dev/null 2>&1 || break
-        sleep 0.1
-    done
+    for _ in range(30):
+        if not ok(["pgrep", "-x", "steamwebhelper"]):
+            break
+        time.sleep(0.1)
 
     # Steam writes its controller layouts back when it exits, so they are only
     # ours to change in this gap between the two clients.
-    "$HELPER_DISPLAY" pad-layouts || warn "could not set the trackpad mouse layouts"
-    route_audio
+    if run([HELPER_DISPLAY, "pad-layouts"]).returncode != 0:
+        warn("could not set the trackpad mouse layouts")
+    # Only once the desktop client has gone. Tried while it was still quitting,
+    # to save a third of a second: switching the card's audio profile under a
+    # quitting client made it ignore the shutdown for the full 30 seconds, until
+    # it was killed.
+    route_audio()
     # -steamos3 is what makes Power → Switch to Desktop appear and call
     # steamos-session-select. That name is only put at the front of PATH for
     # this client, so a CachyOS gamescope login session keeps its own helper.
-    local select_dir="" dir
-    for dir in \
-        "${CACHY_CONSOLE_LIB:-$HOME/.local/lib/cachy-console}" \
-        /usr/lib/cachy-console \
-        "$(dirname -- "$SELF")"; do
-        if [[ -x "$dir/steamos-session-select" ]]; then
-            select_dir="$dir"
-            break
-        fi
-    done
-    if [[ -n "$select_dir" ]]; then
-        PATH="$select_dir:$PATH"
-        export PATH
-    fi
-    local pads_pid=""
-    pads_pid="$(start_player_one)"
-    start_game_fixes
-    local status=0
-    if [[ -n "${CACHY_CONSOLE_PRELOAD:-}" ]]; then
-        env -u CACHY_CONSOLE_PRELOAD \
-            "LD_PRELOAD=${CACHY_CONSOLE_PRELOAD}${LD_PRELOAD:+:$LD_PRELOAD}" \
-            steam -steamos3 -gamepadui || status=$?
-    else
-        steam -steamos3 -gamepadui || status=$?
-    fi
-    [[ -n "$pads_pid" ]] && kill "$pads_pid" 2>/dev/null
-    close_leftovers "$status"
-}
+    select_dir = session_select_dir()
+    if select_dir:
+        os.environ["PATH"] = f"{select_dir}:{os.environ.get('PATH', '')}"
+    pads = start_player_one()
+    decky = start_decky()
+    start_game_fixes()
+
+    env = dict(os.environ)
+    preload = env.pop("CACHY_CONSOLE_PRELOAD", "")
+    if preload:
+        env["LD_PRELOAD"] = preload + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+    status = exit_status(run(["steam", "-steamos3", "-gamepadui"], env=env).returncode)
+    for helper in (pads, decky):
+        if helper is not None:
+            try:
+                helper.terminate()
+            except OSError:
+                pass
+    close_leftovers(status)
+
 
 # ---- game fixes -----------------------------------------------------------
 
@@ -689,23 +1205,15 @@ steam_in_session() {
 # the gap before the session's client starts, when no game can be running.
 # In the background: a download must never hold up console mode, and a game
 # whose patch is not in yet when it is launched gets it next session.
-compat_helper() {
-    local helper
-    helper="$(dirname -- "$SELF")/$NAME-compat"
-    [[ -x "$helper" ]] && printf '%s\n' "$helper"
-}
+def start_game_fixes():
+    if not is_on(CFG["GAME_FIXES"]):
+        return
+    helper = sibling(f"{NAME}-compat")
+    if helper:
+        spawn([helper, "apply", "--all"], stdin=DEVNULL, stdout=sys.stderr)
 
-start_game_fixes() {
-    is_on "$CFG_GAME_FIXES" || return 0
-    local helper
-    helper="$(compat_helper)" || return 0
-    "$helper" apply --all </dev/null >&2 9>&- &
-    disown 2>/dev/null || true
-}
 
 # ---- player one -----------------------------------------------------------
-
-STEAM_DEVTOOLS_FLAG="${CACHY_CONSOLE_STEAM_ROOT:-$HOME/.local/share/Steam}/.cef-enable-remote-debugging"
 
 # Steam gives out XInput slots in the order controllers turn up, and a DualSense
 # is there the moment Steam starts while a Steam Controller is still finding its
@@ -714,66 +1222,187 @@ STEAM_DEVTOOLS_FLAG="${CACHY_CONSOLE_STEAM_ROOT:-$HOME/.local/share/Steam}/.cef-
 # player one through the client's own reorder, which it reaches over the
 # DevTools port the flag file turns on. The flag is read when Steam starts, so it
 # is put down here, in the gap before the session's client.
-# Prints the helper's pid, or nothing when there is nothing to run.
-# Only ever the helper installed beside this script: the one on PATH may belong
-# to another copy, and it changes settings in whichever Steam is running.
-pads_helper() {
-    local helper
-    helper="$(dirname -- "$SELF")/$NAME-pads"
-    [[ -x "$helper" ]] && printf '%s\n' "$helper"
-}
+def start_player_one():
+    primary = CFG["PRIMARY_CONTROLLER"].lower()
+    if not primary or primary == "off":
+        return None
+    helper = sibling(f"{NAME}-pads")
+    if not helper:
+        return None
+    if not os.path.exists(STEAM_DEVTOOLS_FLAG):
+        try:
+            open(STEAM_DEVTOOLS_FLAG, "a").close()
+        except OSError:
+            warn("could not turn on Steam's DevTools port; the controller order is left to Steam")
+            return None
+    args = ["watch", "--primary", primary]
+    if is_on(CFG["PRIMARY_ONLY"]):
+        args.append("--only")
+    return spawn([helper, *args], stdin=DEVNULL, stdout=sys.stderr)
 
-start_player_one() {
-    local primary="${CFG_PRIMARY_CONTROLLER,,}" helper
-    [[ -z "$primary" || "$primary" == off ]] && return 0
-    helper="$(pads_helper)" || return 0
-    if [[ ! -e "$STEAM_DEVTOOLS_FLAG" ]]; then
-        touch "$STEAM_DEVTOOLS_FLAG" 2>/dev/null || {
-            warn "could not turn on Steam's DevTools port; the controller order is left to Steam"
-            return 0
-        }
-    fi
-    local args=(watch --primary "$primary")
-    is_on "$CFG_PRIMARY_ONLY" && args+=(--only)
-    "$helper" "${args[@]}" </dev/null >&2 &
-    printf '%s\n' "$!"
-}
 
 # The session puts PlayStation controllers through Steam Input in every game,
 # and that is a client setting that outlives it. Put back once a desktop client
 # is up; the helper keeps waiting for one, and leaves it alone while console mode
 # is running again.
-restore_player_one() {
-    local helper
-    helper="$(pads_helper)" || return 0
-    setsid "$helper" restore </dev/null >/dev/null 2>&1 9>&- &
-    disown 2>/dev/null || true
-}
+def restore_player_one():
+    helper = sibling(f"{NAME}-pads")
+    if helper:
+        spawn([helper, "restore"], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
+              start_new_session=True)
+
+
+# ---- Decky Loader ---------------------------------------------------------
+#
+# Decky adds plugins to Quick Access, the way it does on a Steam Deck. It is a
+# separate program, PluginLoader, that attaches to Steam's interface over the
+# same DevTools port player-one ordering uses, so all console mode has to do is
+# make sure that port is on and, if Decky is not already running, run it.
+#
+# Its official installer puts it in ~/homebrew and adds a *system* service,
+# plugin_loader, that runs all the time and attaches to whichever Steam is up,
+# desktop included. Someone who only wants it on the couch stops that service
+# (sudo systemctl disable --now plugin_loader); console mode then runs the same
+# PluginLoader as the user for the length of the session. Nothing here ever
+# downloads or installs Decky: its installer needs root and comes from Decky.
+
+DECKY_SERVICE = "plugin_loader.service"
+DECKY_INSTALL_URL = "https://decky.xyz"
+
+
+def decky_home():
+    return os.environ.get("CACHY_CONSOLE_DECKY_HOME") or os.path.expanduser("~/homebrew")
+
+
+def decky_loader():
+    path = os.path.join(decky_home(), "services", "PluginLoader")
+    return path if os.access(path, os.X_OK) and os.path.isfile(path) else None
+
+
+def decky_service_active():
+    _, state = output(["systemctl", "is-active", DECKY_SERVICE])
+    return state == "active"
+
+
+def decky_already_running():
+    return decky_service_active() or ok(["pgrep", "-f", "homebrew/services/PluginLoader"])
+
+
+def decky_wanted():
+    return CFG["DECKY"].strip().lower() not in ("off", "no", "0", "false")
+
+
+def devtools_on():
+    """Steam's DevTools port, read when Steam starts. False if it cannot be."""
+    if os.path.exists(STEAM_DEVTOOLS_FLAG):
+        return True
+    try:
+        open(STEAM_DEVTOOLS_FLAG, "a").close()
+        return True
+    except OSError:
+        return False
+
+
+# Run beside the session's Steam, from steam-in-session, in the gap before the
+# client starts so the DevTools flag is read. Returns the loader it started, or
+# None when there is nothing to start or Decky is already looking after itself.
+def start_decky():
+    if not decky_wanted() or not decky_loader():
+        return None
+    if not devtools_on():
+        warn("could not turn on Steam's DevTools port, so Decky cannot attach")
+        return None
+    if decky_already_running():
+        return None
+    home = decky_home()
+    env = dict(os.environ)
+    # What Decky's own service sets: where its plugins and settings live. As the
+    # user, so the same path serves for both.
+    env.update(UNPRIVILEGED_PATH=home, PRIVILEGED_PATH=home, LOG_LEVEL="INFO")
+    say("Starting Decky Loader for the session…")
+    return spawn([decky_loader()], cwd=os.path.join(home, "services"), env=env,
+                 stdin=DEVNULL, stdout=sys.stderr)
+
+
+def decky_summary():
+    if not decky_loader():
+        return "not installed"
+    if not decky_wanted():
+        if decky_service_active():
+            return "DECKY=off, but its system service is running and attaches anyway"
+        return "installed, off (DECKY=off)"
+    if decky_service_active():
+        return "on (its system service attaches to every Steam, desktop included)"
+    return "on, started with console mode and stopped when it ends"
+
+
+def screen_command(args):
+    action = next((a for a in args if not a.startswith("-")), "status")
+    if action == "on":
+        return run([HELPER_DISPLAY, "screen-wake", wanted_display()]).returncode
+    if action == "off":
+        return run([HELPER_DISPLAY, "screen-sleep"]).returncode
+    if action == "status":
+        return run([HELPER_DISPLAY, "screen-status", wanted_display()]).returncode
+    die(f"screen takes on, off or status, not {action}")
+
+
+def decky_command():
+    say("== Decky Loader ==")
+    say(f"  {decky_summary()}")
+    if not decky_loader():
+        say(f"  Decky adds plugins to Quick Access. Install it with its official installer,")
+        say(f"  from {DECKY_INSTALL_URL} — it needs your password, so {NAME} never runs it.")
+        say("  Then, to have it only in console mode rather than on the desktop as well:")
+        say(f"    sudo systemctl disable --now {DECKY_SERVICE}")
+        return 0
+    if decky_service_active():
+        say("  To have it only in console mode, stop the service; console mode then runs it:")
+        say(f"    sudo systemctl disable --now {DECKY_SERVICE}")
+    say(f"  Steam's DevTools port: {'on' if os.path.exists(STEAM_DEVTOOLS_FLAG) else 'turned on when console mode next starts'}")
+    return 0
+
+
+def children_of(pid, exclude):
+    _, text = output(["pgrep", "-P", str(pid)])
+    return [p for p in text.split() if p != str(exclude)]
+
 
 # gamescope ends with its primary child, but that child is gamescopereaper, which
 # waits for everything below it -- and whatever Steam started is re-parented to
 # it when Steam goes. So a Steam that crashed left the session up with nothing
 # in it: Discord's last frame frozen on screen, no Big Picture and no exit tile.
 # Once Steam has exited, for whatever reason, what it left behind is closed too.
-close_leftovers() {
-    local status="$1" reaper="$PPID" comm pids i
-    comm="$(cat "/proc/$reaper/comm" 2>/dev/null || true)"
-    [[ "$comm" == gamescopereaper ]] || return 0
-    pids="$(pgrep -P "$reaper" 2>/dev/null | grep -vx "$$" | paste -sd' ' - || true)"
-    [[ -n "$pids" ]] || return 0
-    if (( status != 0 )); then
-        warn "Steam exited with status $status; closing what it left running"
-    fi
-    # shellcheck disable=SC2086
-    kill -TERM $pids 2>/dev/null || true
-    for i in $(seq 1 50); do
-        pids="$(pgrep -P "$reaper" 2>/dev/null | grep -vx "$$" | paste -sd' ' - || true)"
-        [[ -n "$pids" ]] || return 0
-        sleep 0.1
-    done
-    # shellcheck disable=SC2086
-    kill -KILL $pids 2>/dev/null || true
-}
+def close_leftovers(status):
+    reaper, me = os.getppid(), os.getpid()
+    try:
+        with open(f"/proc/{reaper}/comm") as fh:
+            comm = fh.read().strip()
+    except OSError:
+        comm = ""
+    if comm != "gamescopereaper":
+        return
+    pids = children_of(reaper, me)
+    if not pids:
+        return
+    if status != 0:
+        warn(f"Steam exited with status {status}; closing what it left running")
+
+    def signal_all(sig):
+        for p in pids:
+            try:
+                os.kill(int(p), sig)
+            except OSError:
+                pass
+
+    signal_all(signal.SIGTERM)
+    for _ in range(50):
+        pids = children_of(reaper, me)
+        if not pids:
+            return
+        time.sleep(0.1)
+    signal_all(signal.SIGKILL)
+
 
 # ---- sharing the desk ---------------------------------------------------
 
@@ -781,292 +1410,577 @@ close_leftovers() {
 # relative mode -- but SDL only grabs while its window has keyboard focus, and
 # KWin gives focus to every window that opens. So the moment console mode came
 # up, the mouse at the desk vanished into the television, and the keyboard
-# typed into Big Picture. Anyone clicking the television's screen did the same.
-# A rule saying this window never takes focus keeps both at the desk. Nothing in
-# the session needs host focus: the controller reaches Steam through hidraw and
-# the trackpad reaches gamescope through EIS, and gamescope draws that cursor
-# focused or not. What is lost is a desk keyboard and mouse driving the session,
-# which is what SHARE_DESK=off brings back.
-kwin_rules_file() { printf '%s\n' "${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"; }
+# typed into Big Picture. A rule saying this window never takes focus keeps both
+# at the desk. Nothing in the session needs host focus: the controller reaches
+# Steam through hidraw and the trackpad reaches gamescope through EIS, and
+# gamescope draws that cursor focused or not. What is lost is a desk keyboard
+# and mouse driving the session, which is what SHARE_DESK=off brings back.
+def kwin_rules_file():
+    return os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+                        "kwinrulesrc")
 
-# Puts the rule in (on) or takes it out (off). Returns 0 only when the file
+
+def kread(group, key):
+    _, value = output(["kreadconfig6", "--file", kwin_rules_file(), "--group", group, "--key", key])
+    return value
+
+
+def kwrite(group, key, value=None):
+    argv = ["kwriteconfig6", "--file", kwin_rules_file(), "--group", group, "--key", key]
+    argv += ["--delete"] if value is None else [value]
+    run(argv)
+
+
+# On the Wayland backend gamescope's window is a native Wayland one, and its
+# app_id is always plain "gamescope": nothing gamescope can be told changes it.
+# A rule for that class would also catch a gamescope someone at the desk starts
+# for a game of their own, so this one only exists while console mode runs.
+KWIN_WAYLAND_RULE_ID = "cachy-console-gamescope-wayland"
+WAYLAND_APP_ID = "gamescope"
+FOCUS_RULE_TEXT = "Cachy Console: never take focus from the desk"
+WAYLAND_RULE_TEXT = "Cachy Console: never take focus from the desk (only while console mode runs)"
+
+
+# Puts the rule in (on) or takes it out (off). Returns True only when the file
 # changed, so KWin is asked to reload just once rather than on every start.
-kwin_focus_rule() {
-    local want="$1" file rules r present=0
-    have kreadconfig6 && have kwriteconfig6 || return 1
-    file="$(kwin_rules_file)"
-    rules="$(kreadconfig6 --file "$file" --group General --key rules 2>/dev/null || true)"
-    local -a keep=() list=()
-    IFS=, read -ra list <<<"$rules"
-    for r in "${list[@]}"; do
-        [[ -z "$r" ]] && continue
-        if [[ "$r" == "$KWIN_RULE_ID" ]]; then present=1; else keep+=("$r"); fi
-    done
-    local -a keys=(
-        "Description=Cachy Console: never take focus from the desk"
-        "wmclass=$GS_WMCLASS"
-        "wmclassmatch=1"
-        "acceptfocus=false"
-        "acceptfocusrule=2")
-    local kv
-    if [[ "$want" == on ]]; then
-        if (( present )); then
-            local same=1
-            for kv in "${keys[@]}"; do
-                [[ "$(kreadconfig6 --file "$file" --group "$KWIN_RULE_ID" --key "${kv%%=*}" 2>/dev/null)" == "${kv#*=}" ]] || same=0
-            done
-            (( same )) && return 1
-        fi
-        mkdir -p "$(dirname -- "$file")"
-        for kv in "${keys[@]}"; do
-            kwriteconfig6 --file "$file" --group "$KWIN_RULE_ID" --key "${kv%%=*}" "${kv#*=}"
-        done
-        keep+=("$KWIN_RULE_ID")
-    else
-        (( present )) || return 1
-        for kv in "${keys[@]}"; do
-            kwriteconfig6 --file "$file" --group "$KWIN_RULE_ID" --key "${kv%%=*}" --delete
-        done
-    fi
-    local joined
-    joined="$(IFS=,; printf '%s' "${keep[*]}")"
-    kwriteconfig6 --file "$file" --group General --key count "${#keep[@]}"
-    kwriteconfig6 --file "$file" --group General --key rules "$joined"
-    return 0
-}
+def kwin_focus_rule(want, rule_id=KWIN_RULE_ID, wmclass=GS_WMCLASS, text=FOCUS_RULE_TEXT):
+    if not (have("kreadconfig6") and have("kwriteconfig6")):
+        return False
+    rules = rule_list()
+    present = rule_id in rules
+    keep = [r for r in rules if r != rule_id]
+    keys = [("Description", text),
+            ("wmclass", wmclass),
+            ("wmclassmatch", "1"),
+            ("acceptfocus", "false"),
+            ("acceptfocusrule", "2")]
+    if want:
+        if present and all(kread(rule_id, k) == v for k, v in keys):
+            return False
+        os.makedirs(os.path.dirname(kwin_rules_file()), exist_ok=True)
+        for k, v in keys:
+            kwrite(rule_id, k, v)
+        keep.append(rule_id)
+    else:
+        if not present:
+            return False
+        for k, _ in keys:
+            kwrite(rule_id, k)
+    joined = ",".join(keep)
+    kwrite("General", "count", str(len(keep)))
+    kwrite("General", "rules", joined)
+    # Where Plasma 6 keeps the list now. KWin rewrites rules/count into this the
+    # first time it reloads, and from then on reads only this -- so a rule
+    # written to rules alone would be in place but could never be taken out.
+    kwrite("General", "Order", joined)
+    return True
 
-kwin_reload() {
-    if have qdbus6; then
-        qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 && return 0
-    fi
-    have dbus-send && dbus-send --session --type=method_call \
-        --dest=org.kde.KWin /KWin org.kde.KWin.reconfigure >/dev/null 2>&1
-}
+
+def rule_list():
+    """The rules KWin knows about, under either name it has kept them by."""
+    seen = []
+    for key in ("Order", "rules"):
+        for r in kread("General", key).split(","):
+            if r and r not in seen:
+                seen.append(r)
+    return seen
+
+
+def kwin_reload():
+    if have("qdbus6") and ok(["qdbus6", "org.kde.KWin", "/KWin", "reconfigure"]):
+        return True
+    return have("dbus-send") and ok(["dbus-send", "--session", "--type=method_call",
+                                     "--dest=org.kde.KWin", "/KWin", "org.kde.KWin.reconfigure"])
+
+
+def on_kde():
+    return "KDE" in os.environ.get("XDG_CURRENT_DESKTOP", "")
+
+
+def wayland_focus_rule(want):
+    return kwin_focus_rule(want, KWIN_WAYLAND_RULE_ID, WAYLAND_APP_ID, WAYLAND_RULE_TEXT)
+
 
 # KWin only: elsewhere there is no rule to write, and the window behaves as it
-# always has.
-share_desk() {
-    [[ "${XDG_CURRENT_DESKTOP:-}" == *KDE* ]] || return 0
-    local want=off
-    is_on "$CFG_SHARE_DESK" && want=on
-    if kwin_focus_rule "$want"; then
-        kwin_reload || warn "could not ask KWin to reload its window rules"
-    fi
-    return 0
+# always has. The Wayland rule is taken out on every SDL start too, in case a
+# session that ended badly left it behind.
+def share_desk():
+    if not on_kde():
+        return
+    changed = kwin_focus_rule(is_on(CFG["SHARE_DESK"]))
+    if wayland_focus_rule(BACKEND == "wayland" and is_on(CFG["SHARE_DESK"])):
+        changed = True
+    if changed and not kwin_reload():
+        warn("could not ask KWin to reload its window rules")
+
+
+def unshare_desk():
+    if on_kde() and wayland_focus_rule(False):
+        kwin_reload()
+
+
+# ---- putting the window on the television ---------------------------------
+#
+# The Wayland backend's window opens wherever KWin opens new windows. This
+# script, loaded for one session and unloaded when it ends, finds gamescope's
+# window by process id -- so no other gamescope can be caught -- and puts it on
+# the saved screen by connector name, fullscreen. It does it as the window is
+# added, before KWin draws a frame of it anywhere else, and again whenever the
+# screens change: a television that slept and woke comes back as a new output.
+
+KWIN_SCRIPT_NAME = "cachy-console-place"
+
+PLACE_SCRIPT = """\
+// Written by cachy-console for one console session, and unloaded when it ends.
+const PID = %(pid)d;
+const OUTPUT = %(output)s;
+// Cover: kept above everything as well, out of the taskbar and switcher (the
+// Starting Steam screen, which must sit over the desktop's wallpaper on the TV).
+const COVER = %(cover)s;
+// An X11 window says nothing of its process to KWin, so the Starting Steam
+// screen is found by its window class, which is console mode's alone.
+const CLASS = %(wmclass)s;
+function ours(w) {
+    if (!w) return false;
+    if (CLASS) return String(w.resourceClass).toLowerCase() === CLASS;
+    return w.pid === PID;
 }
+let busy = false;
+function target() {
+    const screens = workspace.screens;
+    for (let i = 0; i < screens.length; i++)
+        if (screens[i].name === OUTPUT) return screens[i];
+    return null;
+}
+function place(w) {
+    if (busy || !ours(w)) return;
+    const o = target();
+    if (!o) return;
+    if (w.output === o && w.fullScreen) return;
+    busy = true;
+    try {
+        if (COVER) {
+            w.keepAbove = true;
+            w.skipTaskbar = true;
+            w.skipSwitcher = true;
+            w.skipPager = true;
+            w.noBorder = true;
+        }
+        if (w.fullScreen) w.fullScreen = false;
+        workspace.sendClientToScreen(w, o);
+        w.fullScreen = true;
+    } finally {
+        busy = false;
+    }
+}
+function watch(w) {
+    if (!ours(w)) return;
+    place(w);
+    w.outputChanged.connect(function () { place(w); });
+    w.fullScreenChanged.connect(function () { place(w); });
+    w.frameGeometryChanged.connect(function () { place(w); });
+}
+workspace.windowAdded.connect(watch);
+workspace.screensChanged.connect(function () { workspace.windowList().forEach(place); });
+workspace.windowList().forEach(watch);
+"""
 
-start_console() {
-    have steam || die "Steam is not installed"
-    have gamescope || die "gamescope is not installed — sudo pacman -S gamescope"
 
-    if [[ -z "${DISPLAY_OVERRIDE:-}" ]]; then
-        local saved
-        saved="$("$HELPER_DISPLAY" saved 2>/dev/null || true)"
-        if [[ -z "$saved" || "$saved" == "(none)" ]]; then
-            die "no display saved. Open Console Mode Settings and pick one.
-It will not choose a screen for you."
-        fi
-    fi
+def runtime_dir():
+    return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", NAME)
 
-    resolve_display || die "$RESOLVE_ERROR"
-    local argv
-    gamescope_argv argv
 
-    if (( DRY_RUN )); then
-        warn_extest
-        say "Would run:"
-        say "  ${argv[*]}"
-        say "  HDMI audio:"
-        "$HELPER_DISPLAY" audio-route --dry-run 2>/dev/null | sed 's/^/    /' || true
-        local dry_source
-        dry_source="$("$HELPER_DISPLAY" audio-input-resolve 2>/dev/null || true)"
-        say "  microphone: ${dry_source:-(session default)}"
-        say "  hidden controllers: ${CFG_IGNORE_CONTROLLERS:-(none)}"
-        say "  player one: ${CFG_PRIMARY_CONTROLLER:-off}"
-        say "  hide other controllers: ${CFG_PRIMARY_ONLY:-off}"
-        say "  Steam's pad as an Xbox 360 pad in games: ${CFG_STEAM_PAD_AS_XBOX:-off}"
-        say "  desk keeps its mouse and keyboard: ${CFG_SHARE_DESK:-off}"
-        say "  known game fixes applied at start: ${CFG_GAME_FIXES:-off}"
-        return 0
-    fi
+SPLASH_SCRIPT_NAME = "cachy-console-splash-place"
+SPLASH_RULE_ID = "cachy-console-splash"
+# Tk capitalises the first letter of a window class, and KWin compares as given.
+SPLASH_WMCLASS = "Cachy-console-splash"
+SPLASH_RULE_TEXT = "Cachy Console: the Starting Steam screen never takes focus"
 
-    # The index is in here because it is the only part gamescope acts on, and the
-    # only part that can be wrong without anything looking wrong: a session that
-    # came up on the gaming monitor with this line naming the projector is the
-    # whole bug, and the number is what tells the two apart afterwards.
-    say "Console mode on $CONNECTOR (display $DISPLAY_INDEX) at ${WIDTH}x${HEIGHT}@${REFRESH}Hz."
-    warn_extest
-    # Checked here, before gamescope takes over a screen: stop_steam refuses too,
-    # but by then the session would already be on the television.
-    refuse_if_game_running
-    # Before the wait below, not after it. This is the window sitting on the wrong
-    # monitor, and clearing it is independent of anything to do with Steam's
-    # lifetime -- so it should never be queued behind a lock. stop_steam asks
-    # again, which costs nothing once there is nothing open.
-    leave_big_picture
-    await_steam_relaunch
 
-    # Hide devices that are only nominally gamepads. Anything holding a lower
-    # js number than the controller is player one as far as a game is
-    # concerned, even if it never sends an event, which leaves the controller
-    # driving a second player that cannot reach the menus. Keyboards with an
-    # analog mode do this: the endpoint is part of their USB descriptor, so it
-    # is there from boot, while Steam Input's virtual pad can only appear once
-    # Steam is up. Scoped to console mode, so the device is still a gamepad on
-    # the desktop.
-    if [[ -n "$CFG_IGNORE_CONTROLLERS" ]]; then
+def kwin_unplace(name=KWIN_SCRIPT_NAME):
+    ok(["qdbus6", "org.kde.KWin", "/Scripting",
+        "org.kde.kwin.Scripting.unloadScript", name])
+
+
+def kwin_place(pid, connector, name=KWIN_SCRIPT_NAME, cover=False, wmclass=""):
+    """Load a placement script for this window's process. False if KWin refused it."""
+    path = os.path.join(runtime_dir(), f"{name}.js")
+    try:
+        os.makedirs(runtime_dir(), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(PLACE_SCRIPT % {"pid": pid, "output": json.dumps(connector),
+                                     "cover": "true" if cover else "false",
+                                     "wmclass": json.dumps(wmclass.lower())})
+    except OSError:
+        return False
+    # One at a time: a script left by a session that was killed is replaced.
+    kwin_unplace(name)
+    rc, script_id = output(["qdbus6", "org.kde.KWin", "/Scripting",
+                            "org.kde.kwin.Scripting.loadScript", path, name])
+    script_id = script_id.strip()
+    if rc != 0 or not script_id.isdigit():
+        return False
+    return ok(["qdbus6", "org.kde.KWin", f"/Scripting/Script{script_id}",
+               "org.kde.kwin.Script.run"])
+
+
+# ---- starting a session -------------------------------------------------
+
+def backend_summary():
+    if BACKEND == "wayland":
+        return f"wayland (KWin puts the window on {SCREEN.connector or 'the saved display'})"
+    return "sdl"
+
+
+def hdr_summary():
+    if BACKEND != "wayland":
+        return "on" if hdr_active() else "off (needs the Wayland backend)"
+    mode = CFG["HDR"].strip().lower()
+    if SCREEN.hdr == "none":
+        return f"off ({SCREEN.connector} does not support HDR)"
+    if hdr_active() and SCREEN.hdr == "on":
+        return "on"
+    if is_on(mode):
+        return f"on (switched on for {SCREEN.connector} while console mode runs)"
+    if mode == "auto":
+        return f"off (HDR=auto, and HDR is off for {SCREEN.connector} in Display Settings)"
+    return "off"
+
+
+def dry_run_report(argv):
+    warn_extest()
+    say("Would run:")
+    say("  " + " ".join(argv))
+    say(f"  backend: {backend_summary()}")
+    say(f"  HDR: {hdr_summary()}")
+    say(f"  performance: {perf_summary()}")
+    say("  HDMI audio:")
+    _, route = display_helper("audio-route", "--dry-run")
+    indent(route, "    ")
+    _, source = display_helper("audio-input-resolve")
+    say(f"  microphone: {source or '(session default)'}")
+    say(f"  hidden controllers: {CFG['IGNORE_CONTROLLERS'] or '(none)'}")
+    say(f"  player one: {CFG['PRIMARY_CONTROLLER'] or 'off'}")
+    say(f"  hide other controllers: {CFG['PRIMARY_ONLY'] or 'off'}")
+    say(f"  Steam's pad as an Xbox 360 pad in games: {CFG['STEAM_PAD_AS_XBOX'] or 'off'}")
+    say(f"  desk keeps its mouse and keyboard: {CFG['SHARE_DESK'] or 'off'}")
+    say(f"  known game fixes applied at start: {CFG['GAME_FIXES'] or 'off'}")
+    say(f"  Decky Loader: {decky_summary()}")
+
+
+def session_environment():
+    # Hide devices that are only nominally gamepads. Anything holding a lower js
+    # number than the controller is player one as far as a game is concerned,
+    # even if it never sends an event. Keyboards with an analog mode do this.
+    # Scoped to console mode, so the device is still a gamepad on the desktop.
+    ignore = CFG["IGNORE_CONTROLLERS"]
+    if ignore:
         # Appended: Steam sets this too, to hide the physical controller it is
-        # presenting through Steam Input, and replacing its value would undo
-        # that.
-        if [[ -n "${SDL_GAMECONTROLLER_IGNORE_DEVICES:-}" ]]; then
-            export SDL_GAMECONTROLLER_IGNORE_DEVICES="${SDL_GAMECONTROLLER_IGNORE_DEVICES},${CFG_IGNORE_CONTROLLERS}"
-        else
-            export SDL_GAMECONTROLLER_IGNORE_DEVICES="$CFG_IGNORE_CONTROLLERS"
-        fi
-        say "Hiding controllers: $CFG_IGNORE_CONTROLLERS"
-    fi
+        # presenting through Steam Input, and replacing its value would undo that.
+        current = os.environ.get("SDL_GAMECONTROLLER_IGNORE_DEVICES")
+        os.environ["SDL_GAMECONTROLLER_IGNORE_DEVICES"] = f"{current},{ignore}" if current else ignore
+        say(f"Hiding controllers: {ignore}")
 
     # Mesa's device-select layer can sit in front of gamescope's WSI hook and
-    # produce a "non-Gamescope swapchain" dialog. Anti-lag is opt-in but if it
-    # was enabled in the session it does the same. Neither is needed inside
-    # a single-GPU nested session.
-    export NODEVICE_SELECT=1
-    export DISABLE_LAYER_MESA_ANTI_LAG=1
+    # produce a "non-Gamescope swapchain" dialog. Anti-lag does the same when it
+    # was enabled in the session. Neither is needed inside a nested session.
+    os.environ["NODEVICE_SELECT"] = "1"
+    os.environ["DISABLE_LAYER_MESA_ANTI_LAG"] = "1"
 
-    export SDL_VIDEODRIVER=x11
+    os.environ["SDL_VIDEODRIVER"] = "x11"
     # Names gamescope's window on the desktop (SDL3 reads the first, sdl2-compat
-    # passes the second through), so the KWin rule below can find it.
-    export SDL_APP_ID="$GS_WMCLASS" SDL_VIDEO_X11_WMCLASS="$GS_WMCLASS"
-    share_desk
+    # passes the second through), so the KWin rule can find it.
+    os.environ["SDL_APP_ID"] = GS_WMCLASS
+    os.environ["SDL_VIDEO_X11_WMCLASS"] = GS_WMCLASS
+
+
+class Session:
+    """The gamescope a start is running, and what it takes to give the desk back."""
+
+    def __init__(self):
+        self.gamescope = None
+        self.armed = False
+        self.placed = False
+        self.splash = None
+
+    # Whatever happens next -- a session that ran for hours, a gamescope that
+    # never came up, or the desktop client refusing to quit -- the two things
+    # console mode took away are given back: the desktop's HDMI audio profile,
+    # and the Steam client. Audio first, so the desktop client does not enumerate
+    # its devices while the GPU profile still points at the television. A
+    # gamescope still up at that point is one whose Steam never started, and it
+    # has to go first: the desktop client is not brought back while a session is
+    # running.
+    def back_to_desktop(self):
+        if not self.armed:
+            return
+        self.armed = False
+        gs = self.gamescope
+        if gs is not None and gs.poll() is None:
+            try:
+                gs.terminate()
+                gs.wait()
+            except OSError:
+                pass
+        stop_splash(self.splash)
+        if self.placed:
+            kwin_unplace()
+        unshare_desk()
+        restore_hdr()
+        run([HELPER_DISPLAY, "audio-restore"])
+        # The TV, if console mode switched or powered it on.
+        run([HELPER_DISPLAY, "screen-sleep"], stdout=DEVNULL)
+        restart_desktop_steam()
+
+
+# KWin would not take the placement script, so the Wayland window would stay on
+# whatever screen it opened on. The SDL backend can still name the screen, by
+# index, so the session is started again on that -- the way it always was.
+def fall_back_to_sdl(gamescope):
+    global BACKEND
+    warn("KWin would not load the placement script; using the SDL backend instead.")
+    # Nothing has started inside it yet, and gamescope sits on SIGTERM, so the
+    # whole tree goes at once -- including steam-in-session, which would
+    # otherwise start a Big Picture with no compositor to draw on.
+    kill_tree(gamescope.pid)
+    try:
+        gamescope.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        pass
+    restore_hdr()
+    BACKEND = "sdl"
+    share_desk()
+    if not resolve_display():
+        die(RESOLVE_ERROR)
+    replacement = spawn(gamescope_argv(), stdin=DEVNULL, env=gamescope_env())
+    if replacement is None:
+        die("could not start gamescope")
+    return replacement
+
+
+# What gamescope itself, and so everything it starts, is given on top of ours.
+#
+# mangoapp, the performance overlay gamescope starts for --mangoapp, segfaulted
+# dozens of times a minute in every session: gamescope hands the programs it
+# starts XDG_SESSION_TYPE=wayland, mangoapp's GLFW takes that as the platform to
+# use, and it cannot set itself up on gamescope's own Wayland socket. Setting
+# the variable on gamescope does nothing -- gamescope sets its own -- but it
+# starts mangoapp by name, so a session-bin folder first on gamescope's PATH
+# holds a mangoapp that says x11 and starts the real one. Only for gamescope:
+# the desktop client brought back afterwards never sees that folder.
+def session_bin():
+    for d in (os.environ.get("CACHY_CONSOLE_LIB") or os.path.expanduser("~/.local/lib/cachy-console"),
+              "/usr/lib/cachy-console"):
+        if os.access(os.path.join(d, "session-bin", "mangoapp"), os.X_OK):
+            return os.path.join(d, "session-bin")
+    # A checkout, run from bin/.
+    here = os.path.join(os.path.dirname(os.path.dirname(SELF)), "share", "session-bin")
+    return here if os.access(os.path.join(here, "mangoapp"), os.X_OK) else None
+
+
+def gamescope_env():
+    env = dict(os.environ)
+    found = session_bin()
+    if found:
+        env["PATH"] = f"{found}:{env.get('PATH', '')}"
+    return env
+
+
+def kill_tree(pid):
+    """SIGKILL a process and everything below it, children first."""
+    _, text = output(["pgrep", "-P", str(pid)])
+    for child in text.split():
+        kill_tree(int(child))
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except OSError:
+        pass
+
+
+def on_signal(signum, _frame):
+    # The shell version ran its EXIT trap on a signal too; this is that.
+    raise SystemExit(128 + signum)
+
+
+def start_console():
+    if not have("steam"):
+        die("Steam is not installed")
+    if not have("gamescope"):
+        die("gamescope is not installed — sudo pacman -S gamescope")
+
+    if not DISPLAY_OVERRIDE:
+        _, saved = display_helper("saved")
+        if not saved or saved == "(none)":
+            die("no display saved. Open Console Mode Settings and pick one.\n"
+                "It will not choose a screen for you.")
+
+    # A TV that is off, or switched off in Display Settings, is woken first:
+    # its output switched on, or powered on over PJLink or HDMI-CEC. The
+    # Steam button's watcher has usually done this already; from the menu or a
+    # terminal it has not. Undone on the way out, in back_to_desktop.
+    if not DRY_RUN:
+        rc, woke = display_helper("screen-wake", wanted_display(), merge=True)
+        if rc == 0 and woke and "already on" not in woke:
+            say(woke.splitlines()[-1])
+
+    # The Starting Steam screen goes up first, before the wait for the screens
+    # to settle below: a single KWin lookup is enough to know what to cover.
+    # After the refusal, which would otherwise leave it over the TV.
+    splash = None
+    if not DRY_RUN and BACKEND == "wayland":
+        refuse_if_game_running()
+        rc, quick = display_helper("kwin-resolve", wanted_display())
+        if rc == 0 and len(quick.split()) >= 4:
+            splash = start_splash(quick.split()[3])
+
+    if not resolve_screen():
+        die(RESOLVE_ERROR)
+    argv = gamescope_argv()
+
+    if DRY_RUN:
+        dry_run_report(argv)
+        return 0
+
+    # On SDL the index is in here because it is the only part gamescope acts on,
+    # and the only part that can be wrong without anything looking wrong: a
+    # session that came up on the gaming monitor with this line naming the
+    # projector is the whole bug, and the number is what tells the two apart.
+    s = SCREEN
+    extra = " (Wayland backend)" if BACKEND == "wayland" else ""
+    say(f"Console mode on {s.describe()}{extra}.")
+    warn_extest()
+    # Checked here, before gamescope takes over a screen: stop_steam refuses too,
+    # but by then the session would already be on the television.
+    refuse_if_game_running()
+    # On the TV within a second of the button, rather than its wallpaper until
+    # Big Picture has drawn; on the SDL backend, or if the quick lookup above
+    # could not name the TV, now.
+    if splash is None:
+        splash = start_splash(s.connector)
+    # Before the wait below, not after it. This is the window sitting on the wrong
+    # monitor, and clearing it is independent of Steam's lifetime -- so it should
+    # never be queued behind a lock. stop_steam asks again, which costs nothing.
+    leave_big_picture()
+    await_steam_relaunch()
+
+    session_environment()
+    prepare_perf_overlay()
+    share_desk()
 
     # Ask which screen it is one last time, as late as possible. SDL reads the
     # index when it creates the window, not when we chose it, and the relaunch
     # lock above can hold us for seconds during which a screen can sleep, wake,
     # or be rearranged -- every one of which renumbers the list. A stale index is
-    # not an error anywhere: gamescope passes it to SDL_WINDOWPOS_UNDEFINED_DISPLAY
-    # and checks nothing, and sdl2-compat turns an index past the end of the list
+    # not an error anywhere: sdl2-compat turns an index past the end of the list
     # into display ID 0 -- the primary screen, which is the monitor being played
     # on. One strict reading that matches is enough to go on; only a change is
     # worth the full wait for the layout to settle.
-    local fresh
-    if ! fresh="$("$HELPER_DISPLAY" resolve --strict "${DISPLAY_OVERRIDE:-$CFG_DISPLAY}" 2>/dev/null)" \
-            || [[ "$fresh" != "$DISPLAY_INDEX $WIDTH $HEIGHT $REFRESH $CONNECTOR" ]]; then
-        local before="$DISPLAY_INDEX"
-        resolve_display || die "$RESOLVE_ERROR"
-        if [[ "$DISPLAY_INDEX" != "$before" ]]; then
-            say "The screens were renumbered: $CONNECTOR is display $DISPLAY_INDEX now."
-        fi
-        gamescope_argv argv
-    fi
+    if BACKEND == "wayland":
+        rc, fresh = display_helper("kwin-resolve", wanted_display())
+    else:
+        rc, fresh = display_helper("resolve", "--strict", wanted_display())
+    if rc != 0 or fresh != s.line():
+        before = s.index
+        if not resolve_screen():
+            die(RESOLVE_ERROR)
+        if BACKEND == "sdl" and s.index != before:
+            say(f"The screens were renumbered: {s.connector} is display {s.index} now.")
+        argv = gamescope_argv()
 
-    # One GPU HDMI profile is visible at a time. Steam's audio list is that
-    # profile plus USB devices, so without this the projector never appears.
-    #
-    # Installed before gamescope starts, so that whatever happens next -- a
-    # session that ran for hours, a gamescope that never came up, or the desktop
-    # client refusing to quit -- the two things console mode took away are given
-    # back: the desktop's HDMI audio profile, and the Steam client. Audio first, so
-    # the desktop client does not enumerate its devices while the GPU profile
-    # still points at the television. A gamescope still up at that point is one
-    # whose Steam never started, and it has to go first: the desktop client is
-    # not brought back while a session is running.
-    local helper_exit i
-    helper_exit="$(find_helper "$NAME-exit")"
-    back_to_desktop() {
-        if [[ -n "$GS_PID" ]] && kill -0 "$GS_PID" 2>/dev/null; then
-            kill "$GS_PID" 2>/dev/null || true
-            wait "$GS_PID" 2>/dev/null || true
-        fi
-        "$HELPER_DISPLAY" audio-restore || true
-        restart_desktop_steam || true
-    }
-    trap back_to_desktop EXIT
+    helper_exit = find_helper(f"{NAME}-exit")
+    session = Session()
+    session.splash = splash
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
+        signal.signal(sig, on_signal)
+    session.armed = True
+    try:
+        # Inside the try: switching the TV to HDR is something to undo.
+        if BACKEND == "wayland" and is_on(CFG["HDR"]):
+            prepare_hdr()
+            argv = gamescope_argv()
+        # gamescope first and the desktop client second, so the screen changes as
+        # soon as the button is pressed instead of after Steam has finished
+        # quitting -- measured here, that wait was 3.3s of the 10 it took Big
+        # Picture to appear. Its child, steam-in-session, starts Big Picture once
+        # the desktop client is gone.
+        session.gamescope = spawn(argv, stdin=DEVNULL, env=gamescope_env())
+        if session.gamescope is None:
+            die("could not start gamescope")
+        if BACKEND == "wayland":
+            session.placed = kwin_place(session.gamescope.pid, s.connector)
+            if not session.placed:
+                session.gamescope = fall_back_to_sdl(session.gamescope)
+        stop_steam()
 
-    # gamescope first and the desktop client second, so the screen changes as soon
-    # as the button is pressed instead of after Steam has finished quitting --
-    # measured here, that wait was 3.3s of the 10 it took Big Picture to appear.
-    # Its child, steam-in-session, starts Big Picture once the desktop client is
-    # gone. Not exec: the EXIT trap has to run so the desktop HDMI device comes
-    # back.
-    "${argv[@]}" &
-    GS_PID=$!
-    stop_steam
+        # gamescope often forks to gamescope-wl and the parent exits immediately.
+        # Wait until that compositor is *up*, then until it is gone — otherwise we
+        # restore the desk's HDMI before Steam starts, and the list shows the monitor.
+        for _ in range(250):
+            if ok([helper_exit, "--running"], stdout=None):
+                run([HELPER_DISPLAY, "audio-route"], stdout=DEVNULL)
+                break
+            if session.gamescope.poll() is not None:
+                time.sleep(0.6)
+                if ok([helper_exit, "--running"], stdout=None):
+                    break
+                warn("gamescope exited before console mode came up")
+                break
+            time.sleep(0.1)
+        session.gamescope.wait()
+        session.gamescope = None
+        while ok([helper_exit, "--running"], stdout=None):
+            time.sleep(0.4)
+    finally:
+        session.back_to_desktop()
+    return 0
 
-    # gamescope often forks to gamescope-wl and the parent exits immediately.
-    # Wait until that compositor is *up*, then until it is gone — otherwise we
-    # restore Odyssey HDMI before Steam starts, and the list shows the monitor.
-    for i in $(seq 1 250); do
-        if "$helper_exit" --running; then
-            "$HELPER_DISPLAY" audio-route >/dev/null || true
-            break
-        fi
-        if ! kill -0 "$GS_PID" 2>/dev/null; then
-            sleep 0.6
-            "$helper_exit" --running && break
-            warn "gamescope exited before console mode came up"
-            break
-        fi
-        sleep 0.1
-    done
-    wait "$GS_PID" || true
-    GS_PID=""
-    while "$helper_exit" --running; do
-        sleep 0.4
-    done
-}
 
 # ---- setup --------------------------------------------------------------
 
-write_config() {
-    mkdir -p "$CONFIG_DIR"
-    # An existing file is patched, not rewritten. setup only asked about the
-    # display and two flags; AUDIO_NEVER_MUTE, MOUSE_LAYOUT_APPS and the rest
-    # are the user's. The last time this wrote the whole file it reset Discord
-    # to the default names and dropped the appid that keeps it audible.
-    if [[ -r "$CONFIG_FILE" ]]; then
-        "$HELPER_DISPLAY" config-set \
-            "DISPLAY=$CFG_DISPLAY" \
-            "VRR=$CFG_VRR" \
-            "HDR=$CFG_HDR"
-        say "Updated $CONFIG_FILE (other settings left as they were)"
-        return
-    fi
-    cat > "$CONFIG_FILE" <<EOF
+CONFIG_TEMPLATE = """\
 # cachy-console configuration
 # Written by 'cachy-console setup'; safe to edit by hand.
 
 # Which display console mode runs on. A connector name (HDMI-1, DP-2).
 # Not "auto": if this display is off, console mode waits rather than using
 # another screen. Change it with: cachy-console settings
-DISPLAY=$CFG_DISPLAY
+DISPLAY={DISPLAY}
 
 # Resolution and refresh rate. "auto" follows whatever that display is already
 # set to in your desktop's display settings, which is almost always what you
 # want. Override with e.g. RESOLUTION=1920x1080 and REFRESH=120.
-RESOLUTION=$CFG_RESOLUTION
-REFRESH=$CFG_REFRESH
+RESOLUTION={RESOLUTION}
+REFRESH={REFRESH}
+
+# How gamescope reaches the screen. "auto" is the Wayland backend on KDE
+# Plasma: a native window KWin can scan out directly, with VRR and HDR, put on
+# the screen above by a KWin script. "sdl" is the older nested X11 window, which
+# also works on GNOME. "auto" falls back to sdl wherever Wayland cannot be used.
+BACKEND={BACKEND}
 
 # Variable refresh rate (FreeSync/G-Sync) inside console mode.
-VRR=$CFG_VRR
+VRR={VRR}
 
-# HDR. Only worth turning on if the display and your games support it.
-HDR=$CFG_HDR
+# HDR. "auto" follows the television: on when HDR is on for that screen in
+# Display Settings. "on" also switches it on for the screen while console mode
+# runs, and back off afterwards. Needs the Wayland backend.
+HDR={HDR}
 
 # Preload extest so Steam's trackpad becomes a real mouse on the desk. Off,
 # because this gamescope already turns those XTEST calls into its own cursor,
 # and extest would move the desktop pointer instead — Discord and Spotify
 # then follow the desk mouse. Only on for a gamescope built without libeis.
-TRACKPAD_FIX=$CFG_TRACKPAD_FIX
+TRACKPAD_FIX={TRACKPAD_FIX}
 
 # Hold gamescope in relative mouse mode so it draws its own cursor and keeps
 # the pointer in the session. Off hands the cursor back to the desktop.
-GRAB_CURSOR=$CFG_GRAB_CURSOR
+GRAB_CURSOR={GRAB_CURSOR}
 
 # Start the ordinary desktop Steam client again when console mode ends. Leaving
 # takes gamescope's Steam down with it, and the Steam button cannot open Big
 # Picture with no client running, so this is what makes a second press work.
 # It comes back minimised to the tray, on the desktop's own audio devices.
-RESTART_STEAM=$CFG_RESTART_STEAM
+RESTART_STEAM={RESTART_STEAM}
 
 # Open console mode when you press the Steam button twice on a controller.
 # Read by cachy-console-watch.service.
@@ -1108,518 +2022,548 @@ AUDIO_PIN_VOICE=on
 # Audio output inside console mode. An HDMI monitor name (Optoma UHD) or
 # a device name (RODECaster Duo). Empty follows the saved display.
 # Change it with: cachy-console settings
-AUDIO_DEVICE=$CFG_AUDIO_DEVICE
+AUDIO_DEVICE={AUDIO_DEVICE}
 
 # Microphone inside console mode, for voice chat from the couch. A device name
 # (HyperX Cloud III S Wireless). Empty leaves input alone, so whatever your
 # desktop uses is what console mode uses.
 # Change it with: cachy-console settings
-AUDIO_INPUT_DEVICE=$CFG_AUDIO_INPUT_DEVICE
+AUDIO_INPUT_DEVICE={AUDIO_INPUT_DEVICE}
 
 # Devices console mode should not treat as gamepads, as "0xVENDOR/0xPRODUCT",
 # comma separated. For a keyboard with an analog gamepad mode, which takes the
 # first controller slot at boot and so becomes player one ahead of the
 # controller. Empty hides nothing. They stay gamepads on the desktop.
 # List them with: cachy-console controllers
-IGNORE_CONTROLLERS=$CFG_IGNORE_CONTROLLERS
+IGNORE_CONTROLLERS={IGNORE_CONTROLLERS}
 
 # Which controller is player one when more than one is connected: steam,
 # playstation, xbox, switch, or off to leave Steam's order alone. Moved there
 # through Steam's own controller reorder, which needs Steam's DevTools port
 # (bound to this machine only), and PlayStation controllers go through Steam
 # Input for the session so they can be ordered at all. Also in Cachy Console.
-PRIMARY_CONTROLLER=$CFG_PRIMARY_CONTROLLER
+PRIMARY_CONTROLLER={PRIMARY_CONTROLLER}
 
 # Hide every other controller while the one above is connected, so Big Picture
 # and games only see player one. Off for local multiplayer. Needs the USB
 # helper ./install.sh can grant (one sudo, then no password).
-PRIMARY_ONLY=$CFG_PRIMARY_ONLY
+PRIMARY_ONLY={PRIMARY_ONLY}
 
 # Show games Steam's controller as an Xbox 360 pad rather than as Steam's own
 # virtual pad, which older games that only accept pads they know (Dead Rising 2)
 # refuse. Off only if a game needs to see the real Steam pad.
-STEAM_PAD_AS_XBOX=$CFG_STEAM_PAD_AS_XBOX
+STEAM_PAD_AS_XBOX={STEAM_PAD_AS_XBOX}
 
 # Two people at once: console mode on the television, someone else at the desk.
 # On, console mode's window never takes focus, so the desk's mouse and keyboard
 # stay at the desk while the controller and its trackpad drive the session.
 # Off lets a keyboard and mouse at the desk be used in the session. KDE only.
-SHARE_DESK=$CFG_SHARE_DESK
+SHARE_DESK={SHARE_DESK}
 
 # Apply known per-game controller fixes when console mode starts, to installed
 # games whose own input code ignores a controller console mode hands them
 # (Assassin's Creed: EaglePatch). Only the exact game builds each patch was made
 # for, from downloads checked against a pinned hash, and never over a file
 # something else put there. See them with: cachy-console compat
-GAME_FIXES=$CFG_GAME_FIXES
+GAME_FIXES={GAME_FIXES}
+
+# Quick Access → Performance. "auto" starts the performance overlay (mangoapp,
+# from the mangohud package) hidden, so its level slider works from the couch.
+# Off leaves it out.
+PERF_OVERLAY={PERF_OVERLAY}
+
+# Session-wide starting points; the Performance tab changes them per game.
+# FPS_LIMIT: off, or a frame rate such as 30, 40 or 60.
+# UPSCALE_FILTER: auto (gamescope's linear), fsr, nis, pixel or nearest. Used
+# when a game renders below the screen's resolution. Also in Cachy Console.
+FPS_LIMIT={FPS_LIMIT}
+UPSCALE_FILTER={UPSCALE_FILTER}
+
+# Decky Loader's Quick Access plugins. "auto" runs it with console mode when it
+# is installed and its own system service is stopped, so it is only on the
+# couch; with the service running it is already everywhere. Off never starts it.
+# See: cachy-console decky
+DECKY={DECKY}
+
+# Waking the TV. Console mode switches the screen's output on if Display
+# Settings has it off, and a TV or projector with a wake-on-signal setting
+# (Optoma Signal Power On, Epson/BenQ Auto Power On) then powers up by itself;
+# that needs its standby set to Active or Network, not Eco. SCREEN_PJLINK names
+# a projector on the network (address, or address:port) to power on with
+# PJLink; SCREEN_CEC=auto uses a USB-CEC adapter if one is plugged in.
+# SCREEN_OFF_AFTER puts back only what console mode turned on.
+# See: cachy-console screen status
+SCREEN_WAKE=auto
+SCREEN_PJLINK=
+SCREEN_PJLINK_PASSWORD=
+SCREEN_CEC=auto
+SCREEN_OFF_AFTER=on
 
 # Extra arguments passed straight to gamescope, for anything not covered above.
-# For example: EXTRA_GAMESCOPE_ARGS=--mangoapp
-EXTRA_GAMESCOPE_ARGS=$CFG_EXTRA_GAMESCOPE_ARGS
-EOF
-    say "Saved $CONFIG_FILE"
-}
+# For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled
+EXTRA_GAMESCOPE_ARGS={EXTRA_GAMESCOPE_ARGS}
+"""
 
-setup() {
-    say "== $NAME setup =="
-    say
-    say "Displays detected:"
-    "$HELPER_DISPLAY" list --no-hint
-    say
 
-    local -a connectors=()
-    mapfile -t connectors < <("$HELPER_DISPLAY" list --json |
-        python3 -c 'import json,sys; [print(d["connector"]) for d in json.load(sys.stdin)]')
-    (( ${#connectors[@]} )) || die "no displays detected"
+def write_config():
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    # An existing file is patched, not rewritten. setup only asked about the
+    # display and two flags; AUDIO_NEVER_MUTE, MOUSE_LAYOUT_APPS and the rest
+    # are the user's. The last time this wrote the whole file it reset Discord
+    # to the default names and dropped the appid that keeps it audible.
+    if os.access(CONFIG_FILE, os.R_OK):
+        run([HELPER_DISPLAY, "config-set",
+             f"DISPLAY={CFG['DISPLAY']}", f"VRR={CFG['VRR']}", f"HDR={CFG['HDR']}"])
+        say(f"Updated {CONFIG_FILE} (other settings left as they were)")
+        return
+    with open(CONFIG_FILE, "w") as fh:
+        fh.write(CONFIG_TEMPLATE.format(**CFG))
+    say(f"Saved {CONFIG_FILE}")
 
-    if (( ${#connectors[@]} == 1 )); then
-        CFG_DISPLAY="${connectors[0]}"
-        say "Only one display (${connectors[0]}), so console mode will use it."
-    else
-        local reply
-        read -rp "Which display should console mode use? [number] " reply
-        if [[ "$reply" =~ ^[0-9]+$ ]] && (( reply < ${#connectors[@]} )); then
-            CFG_DISPLAY="${connectors[$reply]}"
-        else
-            die "not one of the numbers listed: $reply
-Pick a display; console mode will not choose one by itself."
-        fi
-        say "Console mode will use: $CFG_DISPLAY"
-    fi
 
-    local reply
-    read -rp "Enable variable refresh rate (FreeSync/G-Sync)? [Y/n] " reply
-    [[ "${reply,,}" == n* ]] && CFG_VRR=off || CFG_VRR=on
+def ask(prompt):
+    # On stderr, the way `read -p` put it, so a redirected stdout still asks.
+    sys.stderr.write(prompt)
+    sys.stderr.flush()
+    line = sys.stdin.readline()
+    return line.rstrip("\n")
 
-    read -rp "Enable HDR? Only if your display and games support it. [y/N] " reply
-    [[ "${reply,,}" == y* ]] && CFG_HDR=on || CFG_HDR=off
 
-    write_config
-    say
-    say "Done. Start console mode with:  $NAME"
-    say "Check everything with:          $NAME status"
-}
+def setup():
+    say(f"== {NAME} setup ==")
+    say()
+    say("Displays detected:")
+    run([HELPER_DISPLAY, "list", "--no-hint"])
+    say()
+
+    _, text = display_helper("list", "--json")
+    try:
+        connectors = [d["connector"] for d in json.loads(text or "[]")]
+    except (ValueError, KeyError, TypeError):
+        connectors = []
+    if not connectors:
+        die("no displays detected")
+
+    if len(connectors) == 1:
+        CFG["DISPLAY"] = connectors[0]
+        say(f"Only one display ({connectors[0]}), so console mode will use it.")
+    else:
+        reply = ask("Which display should console mode use? [number] ")
+        if reply.isdigit() and int(reply) < len(connectors):
+            CFG["DISPLAY"] = connectors[int(reply)]
+        else:
+            die(f"not one of the numbers listed: {reply}\n"
+                "Pick a display; console mode will not choose one by itself.")
+        say(f"Console mode will use: {CFG['DISPLAY']}")
+
+    reply = ask("Enable variable refresh rate (FreeSync/G-Sync)? [Y/n] ")
+    CFG["VRR"] = "off" if reply.lower().startswith("n") else "on"
+
+    reply = ask("HDR: follow the TV's own setting, always on, or off? [AUTO/on/off] ")
+    reply = reply.strip().lower()
+    CFG["HDR"] = "on" if reply in ("on", "y", "yes") else (
+        "off" if reply in ("off", "n", "no") else "auto")
+
+    write_config()
+    say()
+    say(f"Done. Start console mode with:  {NAME}")
+    say(f"Check everything with:          {NAME} status")
+
 
 # A leftover ./install.sh copies into ~/.local/bin and user systemd units.
 # Those win over the package: PATH prefers ~/.local/bin, and a user unit
 # shadows /usr/lib/systemd/user. Only retire them when the package is present.
-retire_home_install() {
-    [[ -x /usr/bin/cachy-console ]] || return 0
-    local bin_dir="${XDG_BIN_HOME:-$HOME/.local/bin}"
-    local unit_dir="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
-    local removed=0 tool unit
-    for tool in cachy-console cachy-console-display cachy-console-watch \
-                cachy-console-audio cachy-console-exit cachy-console-shortcut \
-                cachy-console-app cachy-console-art cachy-console-settings \
-                cachy-console-session cachy-console-pads projector-exit; do
-        if [[ -e "$bin_dir/$tool" ]]; then
-            rm -f "$bin_dir/$tool"
-            removed=1
-        fi
-    done
-    for unit in cachy-console-watch.service cachy-console-audio.service; do
-        if [[ -e "$unit_dir/$unit" ]]; then
-            rm -f "$unit_dir/$unit"
-            removed=1
-        fi
-    done
-    if (( removed )); then
-        systemctl --user daemon-reload 2>/dev/null || true
-        say "  removed leftover home-install copies so /usr is what runs"
-    fi
-}
+def retire_home_install():
+    if not os.access("/usr/bin/cachy-console", os.X_OK):
+        return
+    bin_dir = os.environ.get("XDG_BIN_HOME") or os.path.expanduser("~/.local/bin")
+    unit_dir = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.expanduser("~/.local/share"),
+                            "systemd", "user")
+    removed = False
+    for tool in ("cachy-console", "cachy-console-display", "cachy-console-watch",
+                 "cachy-console-audio", "cachy-console-exit", "cachy-console-shortcut",
+                 "cachy-console-app", "cachy-console-art", "cachy-console-settings",
+                 "cachy-console-session", "cachy-console-pads", "projector-exit"):
+        path = os.path.join(bin_dir, tool)
+        if os.path.lexists(path):
+            os.remove(path)
+            removed = True
+    for unit in ("cachy-console-watch.service", "cachy-console-audio.service"):
+        path = os.path.join(unit_dir, unit)
+        if os.path.lexists(path):
+            os.remove(path)
+            removed = True
+    if removed:
+        ok(["systemctl", "--user", "daemon-reload"])
+        say("  removed leftover home-install copies so /usr is what runs")
 
-first_run() {
-    say "== $NAME first-run =="
-    retire_home_install
-    systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY \
-        XDG_SESSION_TYPE XDG_CURRENT_DESKTOP 2>/dev/null || true
-    if systemctl --user list-unit-files cachy-console-watch.service >/dev/null 2>&1; then
-        systemctl --user daemon-reload
-        systemctl --user enable --now cachy-console-watch.service
-        systemctl --user enable --now cachy-console-audio.service
-        say "  services enabled"
-    else
-        warn "user services are not installed; run ./install.sh or install the package"
-    fi
-    if [[ -z "${CFG_DISPLAY}" || "${CFG_DISPLAY}" == auto ]]; then
-        setup
-    else
-        say "  display already saved: $CFG_DISPLAY"
-    fi
-    "$(find_helper "$NAME-shortcut")" --queue-defaults
-}
+
+def first_run():
+    say(f"== {NAME} first-run ==")
+    retire_home_install()
+    ok(["systemctl", "--user", "import-environment", "DISPLAY", "WAYLAND_DISPLAY",
+        "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"])
+    if ok(["systemctl", "--user", "list-unit-files", "cachy-console-watch.service"]):
+        run(["systemctl", "--user", "daemon-reload"])
+        run(["systemctl", "--user", "enable", "--now", "cachy-console-watch.service"])
+        run(["systemctl", "--user", "enable", "--now", "cachy-console-audio.service"])
+        say("  services enabled")
+    else:
+        warn("user services are not installed; run ./install.sh or install the package")
+    if not CFG["DISPLAY"] or CFG["DISPLAY"] == "auto":
+        setup()
+    else:
+        say(f"  display already saved: {CFG['DISPLAY']}")
+    run([find_helper(f"{NAME}-shortcut"), "--queue-defaults"])
+
 
 # ---- status -------------------------------------------------------------
 
+def row(label, value, width=20):
+    say(f"  {label:<{width}} {value}")
+
+
+def session_running():
+    helper = find_helper(f"{NAME}-exit", required=False)
+    return bool(helper) and ok([helper, "--running"])
+
+
 # The checks for console mode on the TV and someone else at the desk, neither
 # getting in the other's way. Returns the number of warnings.
-status_sharing() {
-    local n=0 rules console_sink desk_sink pads prompt
-    if [[ "${XDG_CURRENT_DESKTOP:-}" != *KDE* ]]; then
-        say "  focus: not KDE, so console mode's window may take the desk's"
-        say "  mouse and keyboard when it opens (SHARE_DESK needs KWin)."
-    elif is_on "$CFG_SHARE_DESK"; then
-        rules="$(kreadconfig6 --file "$(kwin_rules_file)" --group General --key rules 2>/dev/null || true)"
-        if [[ ",$rules," == *",$KWIN_RULE_ID,"* ]] && [[ "$(kreadconfig6 --file "$(kwin_rules_file)" \
-                --group "$KWIN_RULE_ID" --key acceptfocus 2>/dev/null)" == false ]]; then
-            say "  focus: the KWin rule is in place; console mode never takes the"
-            say "  desk's mouse or keyboard (SHARE_DESK=on)."
-        else
-            say "  focus: the KWin rule is added when console mode next starts"
-            say "  (SHARE_DESK=on)."
-        fi
-    else
-        say "  focus: SHARE_DESK is off; clicking the TV gives the session the desk's"
-        say "  mouse and keyboard."
-    fi
+def status_sharing():
+    n = 0
+    if not on_kde():
+        say("  focus: not KDE, so console mode's window may take the desk's")
+        say("  mouse and keyboard when it opens (SHARE_DESK needs KWin).")
+    elif is_on(CFG["SHARE_DESK"]):
+        if KWIN_RULE_ID in rule_list() and kread(KWIN_RULE_ID, "acceptfocus") == "false":
+            say("  focus: the KWin rule is in place; console mode never takes the")
+            say("  desk's mouse or keyboard (SHARE_DESK=on).")
+        else:
+            say("  focus: the KWin rule is added when console mode next starts")
+            say("  (SHARE_DESK=on).")
+    else:
+        say("  focus: SHARE_DESK is off; clicking the TV gives the session the desk's")
+        say("  mouse and keyboard.")
 
-    local primary="${CFG_PRIMARY_CONTROLLER,,}" guide_only=on
-    [[ -r "$CONFIG_FILE" ]] && guide_only="$(sed -n 's/^[[:space:]]*GUIDE_PRIMARY_ONLY[[:space:]]*=[[:space:]]*//p' "$CONFIG_FILE" | tail -1)"
-    guide_only="${guide_only:-on}"
-    if is_on "$guide_only" && [[ "$primary" =~ ^(steam|playstation|xbox|switch)$ ]]; then
-        say "  Steam button: only a $primary controller starts console mode, so a"
-        say "  gamepad at the desk cannot (GUIDE_PRIMARY_ONLY=on)."
-    else
-        say "  Steam button: any controller's guide button starts console mode."
-    fi
+    primary = CFG["PRIMARY_CONTROLLER"].lower()
+    guide_only = config_raw("GUIDE_PRIMARY_ONLY") or "on"
+    if is_on(guide_only) and primary in ("steam", "playstation", "xbox", "switch"):
+        say(f"  Steam button: only a {primary} controller starts console mode, so a")
+        say("  gamepad at the desk cannot (GUIDE_PRIMARY_ONLY=on).")
+    else:
+        say("  Steam button: any controller's guide button starts console mode.")
 
-    console_sink="$("$HELPER_DISPLAY" audio-resolve 2>/dev/null || true)"
-    desk_sink="$(pactl get-default-sink 2>/dev/null || true)"
-    if [[ -n "$console_sink" ]]; then
-        say "  audio: console mode plays on $console_sink (set in Cachy Console);"
-        say "  the desk's default output is ${desk_sink:-unknown}."
-        if [[ -n "$desk_sink" && "$desk_sink" == "$console_sink" ]] && ! "$(find_helper "$NAME-exit")" --running; then
-            warn "the desktop's default output is console mode's TV output with no"
-            warn "session running, so the desk's sound is going to the TV. Pick the"
-            warn "desk's output in the system volume settings."
-            n=$(( n + 1 ))
-        fi
-    else
-        say "  audio: console mode plays on ${CFG_AUDIO_DEVICE:-the console display}"
-        say "  (set in Cachy Console), whose output appears once console mode starts;"
-        say "  the desk keeps ${desk_sink:-its own default output}."
-    fi
-    if [[ "$(systemctl --user is-active "$NAME-audio.service" 2>/dev/null)" != active ]]; then
-        warn "$NAME-audio is not running, so console mode's sound is not kept on the"
-        warn "output picked in Cachy Console if Big Picture or a game moves it."
-        n=$(( n + 1 ))
-    fi
+    _, console_sink = display_helper("audio-resolve")
+    _, desk_sink = output(["pactl", "get-default-sink"])
+    if console_sink:
+        say(f"  audio: console mode plays on {console_sink} (set in Cachy Console);")
+        say(f"  the desk's default output is {desk_sink or 'unknown'}.")
+        if desk_sink and desk_sink == console_sink and not session_running():
+            warn("the desktop's default output is console mode's TV output with no")
+            warn("session running, so the desk's sound is going to the TV. Pick the")
+            warn("desk's output in the system volume settings.")
+            n += 1
+    else:
+        say(f"  audio: console mode plays on {CFG['AUDIO_DEVICE'] or 'the console display'}")
+        say("  (set in Cachy Console), whose output appears once console mode starts;")
+        say(f"  the desk keeps {desk_sink or 'its own default output'}.")
+    _, active = output(["systemctl", "--user", "is-active", f"{NAME}-audio.service"])
+    if active != "active":
+        warn(f"{NAME}-audio is not running, so console mode's sound is not kept on the")
+        warn("output picked in Cachy Console if Big Picture or a game moves it.")
+        n += 1
 
-    prompt="$(find_helper "$NAME-prompt" 2>/dev/null || true)"
-    if [[ -n "$prompt" ]]; then
-        pads="$("$prompt" --list-pads 2>/dev/null || true)"
-        if [[ -n "$pads" ]]; then
-            say "  close-games popup hears:"
-            printf '%s\n' "$pads" | sed 's/^/    /'
-        else
-            say "  close-games popup hears no controller right now: is the console"
-            say "  controller switched on?"
-        fi
-    fi
-    return "$n"
-}
+    prompt = find_helper(f"{NAME}-prompt", required=False)
+    if prompt:
+        _, pads = output([prompt, "--list-pads"])
+        if pads:
+            say("  close-games popup hears:")
+            indent(pads, "    ")
+        else:
+            say("  close-games popup hears no controller right now: is the console")
+            say("  controller switched on?")
+    return n
 
-status() {
-    local problems=0 warnings=0
 
-    say "== system =="
-    printf '  %-20s %s\n' "session" "${XDG_SESSION_TYPE:-unknown}"
-    printf '  %-20s %s\n' "desktop" "${XDG_CURRENT_DESKTOP:-unknown}"
-    printf '  %-20s %s\n' "config" \
-        "$([[ -r "$CONFIG_FILE" ]] && echo "$CONFIG_FILE" || echo "none yet (run: $NAME setup)")"
+def modules_layout_changed():
+    """True when another kernel's folder is where the running one's should be.
 
-    local bin
-    for bin in steam gamescope python3; do
-        if have "$bin"; then
-            printf '  %-20s %s\n' "$bin" "$(command -v "$bin")"
-        else
-            printf '  %-20s %s\n' "$bin" "MISSING"
-            problems=$(( problems + 1 ))
-        fi
-    done
+    A kernel update deletes the running kernel's module directory, and nothing
+    says so until something needs a module that is not loaded yet: a DualSense
+    plugged in afterwards gets its audio but no gamepad. Only a reboot fixes it.
+    Distributions that keep modules elsewhere (NixOS) or keep the old kernel
+    installed (Fedora, Ubuntu) are never told to restart.
+    """
+    kernel = os.uname().release
+    roots = [os.environ["CACHY_CONSOLE_MODULES_ROOT"]] if os.environ.get("CACHY_CONSOLE_MODULES_ROOT") \
+        else ["/usr/lib/modules", "/lib/modules"]
+    layout = False
+    for root in roots:
+        if os.path.isdir(os.path.join(root, kernel)):
+            return False
+        try:
+            if any(os.path.isdir(os.path.join(root, e)) for e in os.listdir(root)):
+                layout = True
+        except OSError:
+            pass
+    return layout
 
-    if have gamescope; then
-        if gamescope_has_rt; then
-            printf '  %-20s %s\n' "gamescope --rt" "available"
-        else
-            printf '  %-20s %s\n' "gamescope --rt" "unavailable"
-            say "     gamescope cannot use realtime scheduling without CAP_SYS_NICE,"
-            say "     which costs you frame pacing under load. Grant it with:"
-            say "       sudo setcap CAP_SYS_NICE=eip $(command -v gamescope)"
-            warnings=$(( warnings + 1 ))
-        fi
-    fi
 
-    # A kernel update deletes the running kernel's module directory, and nothing
-    # says so until something needs a module that is not loaded yet: a DualSense
-    # plugged in afterwards gets its audio (snd-usb-audio is already in) but no
-    # gamepad, because hid-playstation can no longer be loaded and hid-generic
-    # leaves devices with a driver of their own alone. Only a reboot fixes it.
-    # Only when another kernel's folder is where ours was -- what an in-place
-    # update leaves. Distributions that keep modules elsewhere (NixOS) or keep
-    # the old kernel installed (Fedora, Ubuntu) are never told to restart.
-    local kernel root restart=no layout=0 roots=(/usr/lib/modules /lib/modules)
-    kernel="$(uname -r)"
-    [[ -n "${CACHY_CONSOLE_MODULES_ROOT:-}" ]] && roots=("$CACHY_CONSOLE_MODULES_ROOT")
-    for root in "${roots[@]}"; do
-        if [[ -d "$root/$kernel" ]]; then layout=0; break; fi
-        compgen -G "$root/*/" >/dev/null && layout=1
-    done
-    (( layout )) && restart=yes
-    if [[ "$restart" == no ]]; then
-        printf '  %-20s %s\n' "restart needed" "no"
-    else
-        printf '  %-20s %s\n' "restart needed" "YES"
-        say "     A system update installed a new kernel (the core of the OS), and"
-        say "     it only takes over after a restart. Until then, controllers you"
-        say "     plug in -- a PS5 controller, for one -- may not be detected."
-        say "     Restart the computer to fix it."
-        warnings=$(( warnings + 1 ))
-    fi
+def usb_helper_installed():
+    return any(os.access(p, os.X_OK) for p in ("/usr/lib/cachy-console/cachy-console-usb",
+                                                "/usr/libexec/cachy-console-usb",
+                                                "/usr/local/libexec/cachy-console-usb"))
+
+
+def status():
+    problems = warnings = 0
+
+    say("== system ==")
+    row("session", os.environ.get("XDG_SESSION_TYPE") or "unknown")
+    row("desktop", os.environ.get("XDG_CURRENT_DESKTOP") or "unknown")
+    row("config", CONFIG_FILE if os.access(CONFIG_FILE, os.R_OK)
+        else f"none yet (run: {NAME} setup)")
+
+    for name in ("steam", "gamescope", "python3"):
+        path = shutil.which(name)
+        if path:
+            row(name, path)
+        else:
+            row(name, "MISSING")
+            problems += 1
+
+    if have("gamescope"):
+        if gamescope_has_rt():
+            row("gamescope --rt", "available")
+        else:
+            row("gamescope --rt", "unavailable")
+            say("     gamescope cannot use realtime scheduling without CAP_SYS_NICE,")
+            say("     which costs you frame pacing under load. Grant it with:")
+            say(f"       sudo setcap CAP_SYS_NICE=eip {gamescope_path()}")
+            warnings += 1
+
+    if not modules_layout_changed():
+        row("restart needed", "no")
+    else:
+        row("restart needed", "YES")
+        say("     A system update installed a new kernel (the core of the OS), and")
+        say("     it only takes over after a restart. Until then, controllers you")
+        say("     plug in -- a PS5 controller, for one -- may not be detected.")
+        say("     Restart the computer to fix it.")
+        warnings += 1
     # kernel-modules-hook keeps the running kernel's modules through an update,
     # so a controller plugged in before the restart still works.
-    if have pacman && pacman -Q kernel-modules-hook >/dev/null 2>&1; then
-        printf '  %-20s %s\n' "update protection" "on (kernel-modules-hook)"
-    elif have pacman; then
-        printf '  %-20s %s\n' "update protection" "off"
-        say "     Without it, every kernel update stops newly plugged controllers"
-        say "     working until you restart. Turn it on with:"
-        say "       sudo pacman -S kernel-modules-hook"
-        say "       sudo systemctl enable linux-modules-cleanup.service"
-        warnings=$(( warnings + 1 ))
-    fi
+    if have("pacman") and ok(["pacman", "-Q", "kernel-modules-hook"]):
+        row("update protection", "on (kernel-modules-hook)")
+    elif have("pacman"):
+        row("update protection", "off")
+        say("     Without it, every kernel update stops newly plugged controllers")
+        say("     working until you restart. Turn it on with:")
+        say("       sudo pacman -S kernel-modules-hook")
+        say("       sudo systemctl enable linux-modules-cleanup.service")
+        warnings += 1
 
     # The services read X11 window properties, so they need DISPLAY and
     # XAUTHORITY in the *systemd user manager's* environment, which is separate
-    # from this shell's. Desktops are supposed to import them at login; when one
-    # does not, the watcher simply never reacts to the Steam button, and the
-    # only clue is a line in its journal. Say so here instead.
-    local sd_env
-    sd_env="$(systemctl --user show-environment 2>/dev/null || true)"
-    if [[ "$sd_env" == *DISPLAY=* && "$sd_env" == *XAUTHORITY=* ]]; then
-        printf '  %-20s %s\n' "service environment" "ok"
-    else
-        printf '  %-20s %s\n' "service environment" "INCOMPLETE"
-        say "     systemd's user session is missing DISPLAY or XAUTHORITY."
-        say "     That is common on Plasma; the session wrapper and autostart"
-        say "     fill it in. If the Steam button still does nothing, run:"
-        say "       systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY"
-        warnings=$(( warnings + 1 ))
-    fi
+    # from this shell's. When a desktop does not import them, the watcher simply
+    # never reacts to the Steam button, and the only clue is a line in its
+    # journal. Say so here instead.
+    _, sd_env = output(["systemctl", "--user", "show-environment"])
+    if "DISPLAY=" in sd_env and "XAUTHORITY=" in sd_env:
+        row("service environment", "ok")
+    else:
+        row("service environment", "INCOMPLETE")
+        say("     systemd's user session is missing DISPLAY or XAUTHORITY.")
+        say("     That is common on Plasma; the session wrapper and autostart")
+        say("     fill it in. If the Steam button still does nothing, run:")
+        say("       systemctl --user import-environment DISPLAY WAYLAND_DISPLAY XAUTHORITY")
+        warnings += 1
 
-    say
-    say "== displays =="
-    if ! "$HELPER_DISPLAY" list; then
-        warn "could not enumerate displays"
-        problems=$(( problems + 1 ))
-    fi
+    say()
+    say("== displays ==")
+    if run([HELPER_DISPLAY, "list"]).returncode != 0:
+        warn("could not enumerate displays")
+        problems += 1
 
-        say
-        say "== trackpad =="
-        # Both of these have to be on for a trackpad to move a visible cursor, and
-        # each fails silently on its own: off, the motion never reaches the session;
-        # on without the grab, gamescope leaves the drawing to the desktop and there
-        # is no cursor in the session to aim. From the couch either one looks like a
-        # dead tile rather than a pointer problem.
-        if is_on "$CFG_GRAB_CURSOR"; then
-            say "  GRAB_CURSOR is on, so gamescope draws its own cursor and keeps the"
-            say "  pointer inside the session."
-        else
-            warn "GRAB_CURSOR is off, so a nested gamescope leaves the cursor to the"
-            warn "desktop: it is drawn only while the desktop's pointer is over the"
-            warn "session's window, and never from the trackpad alone."
-            warnings=$(( warnings + 1 ))
-        fi
-        if is_on "$CFG_SHARE_DESK"; then
-            say "  SHARE_DESK is on, so console mode never takes the desk's mouse or"
-            say "  keyboard: the controller drives the session, the desk stays yours."
-        else
-            say "  SHARE_DESK is off, so clicking the television hands the desk's mouse"
-            say "  and keyboard to the session until you leave it."
-        fi
-        if is_on "$CFG_TRACKPAD_FIX"; then
-            if gamescope_has_eis; then
-                warn "TRACKPAD_FIX is on, so the trackpad is a mouse on the desk as well"
-                warn "as in the session. Turn it off to keep the two cursors apart."
-                warnings=$(( warnings + 1 ))
-            fi
-            if ! extest_available; then
-                warn "TRACKPAD_FIX is on but libextest is not installed."
-                say "       paru -S libextest-git"
-                warnings=$(( warnings + 1 ))
-            fi
-            # A bare soname resolves through the linker cache. Captured rather than
-            # piped into grep -q, which SIGPIPEs ldconfig and trips pipefail.
-            local cache
-            cache="$(ldconfig -p 2>/dev/null || true)"
-            if extest_available && [[ "$EXTEST_LIB" != /* && "$cache" != *"$EXTEST_LIB"* ]]; then
-                warn "$EXTEST_LIB is not in the linker cache; run: sudo ldconfig"
-                warnings=$(( warnings + 1 ))
-            fi
-            if ! uinput_writable; then
-                warn "/dev/uinput is not writable, so extest cannot inject input."
-                warnings=$(( warnings + 1 ))
-            fi
-            if extest_available && ! extest_guard_available; then
-                warn "the extest guard is not built, so extest is left off: alone it"
-                warn "crashes Steam at the first trackpad movement. Run install.sh again."
-                warnings=$(( warnings + 1 ))
-            fi
-        elif gamescope_has_eis; then
-            say "  TRACKPAD_FIX is off, so the trackpad moves gamescope's cursor and"
-            say "  leaves the desktop pointer alone."
-        else
-            warn "TRACKPAD_FIX is off, and this gamescope cannot emulate the trackpad"
-            warn "itself. The Steam keyboard still types; the trackpad does nothing."
-            warn "Turn TRACKPAD_FIX on, or use a gamescope built with libeis."
-            warnings=$(( warnings + 1 ))
-        fi
+    say()
+    say("== trackpad ==")
+    # Both of these have to be on for a trackpad to move a visible cursor, and
+    # each fails silently on its own. From the couch either one looks like a
+    # dead tile rather than a pointer problem.
+    if is_on(CFG["GRAB_CURSOR"]):
+        say("  GRAB_CURSOR is on, so gamescope draws its own cursor and keeps the")
+        say("  pointer inside the session.")
+    else:
+        warn("GRAB_CURSOR is off, so a nested gamescope leaves the cursor to the")
+        warn("desktop: it is drawn only while the desktop's pointer is over the")
+        warn("session's window, and never from the trackpad alone.")
+        warnings += 1
+    if is_on(CFG["SHARE_DESK"]):
+        say("  SHARE_DESK is on, so console mode never takes the desk's mouse or")
+        say("  keyboard: the controller drives the session, the desk stays yours.")
+    else:
+        say("  SHARE_DESK is off, so clicking the television hands the desk's mouse")
+        say("  and keyboard to the session until you leave it.")
+    if is_on(CFG["TRACKPAD_FIX"]):
+        if gamescope_has_eis():
+            warn("TRACKPAD_FIX is on, so the trackpad is a mouse on the desk as well")
+            warn("as in the session. Turn it off to keep the two cursors apart.")
+            warnings += 1
+        if not extest_available():
+            warn("TRACKPAD_FIX is on but libextest is not installed.")
+            say("       paru -S libextest-git")
+            warnings += 1
+        # A bare soname resolves through the linker cache.
+        _, cache = output(["ldconfig", "-p"])
+        if extest_available() and not EXTEST_LIB.startswith("/") and EXTEST_LIB not in cache:
+            warn(f"{EXTEST_LIB} is not in the linker cache; run: sudo ldconfig")
+            warnings += 1
+        if not uinput_writable():
+            warn("/dev/uinput is not writable, so extest cannot inject input.")
+            warnings += 1
+        if extest_available() and not extest_guard_available():
+            warn("the extest guard is not built, so extest is left off: alone it")
+            warn("crashes Steam at the first trackpad movement. Run install.sh again.")
+            warnings += 1
+    elif gamescope_has_eis():
+        say("  TRACKPAD_FIX is off, so the trackpad moves gamescope's cursor and")
+        say("  leaves the desktop pointer alone.")
+    else:
+        warn("TRACKPAD_FIX is off, and this gamescope cannot emulate the trackpad")
+        warn("itself. The Steam keyboard still types; the trackpad does nothing.")
+        warn("Turn TRACKPAD_FIX on, or use a gamescope built with libeis.")
+        warnings += 1
 
-    say
-    say "== services =="
-    local unit enabled active
-    for unit in "$NAME-watch" "$NAME-audio"; do
-        if systemctl --user list-unit-files "$unit.service" >/dev/null 2>&1 &&
-           [[ -n "$(systemctl --user list-unit-files "$unit.service" --no-legend 2>/dev/null)" ]]; then
-            # `|| true` rather than `|| echo inactive`: both of these print the
-            # state and *also* exit non-zero for anything but enabled and active,
-            # so a fallback that echoed appended a second copy and split the line
-            # in two. The status still has to be swallowed, or set -e takes the
-            # whole report down at the first service that is not running.
-            enabled="$(systemctl --user is-enabled "$unit.service" 2>/dev/null)" || true
-            active="$(systemctl --user is-active "$unit.service" 2>/dev/null)" || true
-            printf '  %-24s %s / %s\n' "$unit" "${enabled:-unknown}" "${active:-unknown}"
+    say()
+    say("== services ==")
+    for unit in (f"{NAME}-watch", f"{NAME}-audio"):
+        rc, listed = output(["systemctl", "--user", "list-unit-files", f"{unit}.service", "--no-legend"])
+        if rc == 0 and listed:
+            _, enabled = output(["systemctl", "--user", "is-enabled", f"{unit}.service"])
+            _, active = output(["systemctl", "--user", "is-active", f"{unit}.service"])
+            say(f"  {unit:<24} {enabled or 'unknown'} / {active or 'unknown'}")
             # Enabled but not running is the state worth spelling out. It looks
-            # like everything is set up, and the symptoms point somewhere else
-            # entirely: the Steam button opens Big Picture on the desktop and on
-            # the wrong screen, games talk over each other, and none of it
-            # mentions a service.
-            #
-            # 78 is how the services say they were turned off in the config, so
-            # that reads as the setting it is rather than as a fault.
-            if [[ "$enabled" == enabled && "$active" != active ]] &&
-               [[ "$(systemctl --user show "$unit.service" -p ExecMainStatus --value 2>/dev/null)" == 78 ]]; then
-                say "      off in your config, which is why it is not running."
-            elif [[ "$enabled" == enabled && "$active" != active ]]; then
-                case "$unit" in
-                    "$NAME-watch")
-                        say "      not running, so the Steam button opens Big Picture on the"
-                        say "      desktop instead of console mode. Start it with:"
-                        say "        systemctl --user start $unit" ;;
-                    "$NAME-audio")
-                        say "      not running, so nothing mutes background games or holds"
-                        say "      voice chat on console mode's devices. Start it with:"
-                        say "        systemctl --user start $unit" ;;
-                esac
-            fi
-        else
-            printf '  %-24s %s\n' "$unit" "not installed"
-        fi
-    done
+            # like everything is set up, and the symptoms point somewhere else.
+            # 78 is how the services say they were turned off in the config.
+            if enabled == "enabled" and active != "active":
+                _, code = output(["systemctl", "--user", "show", f"{unit}.service",
+                                  "-p", "ExecMainStatus", "--value"])
+                if code == "78":
+                    say("      off in your config, which is why it is not running.")
+                elif unit == f"{NAME}-watch":
+                    say("      not running, so the Steam button opens Big Picture on the")
+                    say("      desktop instead of console mode. Start it with:")
+                    say(f"        systemctl --user start {unit}")
+                else:
+                    say("      not running, so nothing mutes background games or holds")
+                    say("      voice chat on console mode's devices. Start it with:")
+                    say(f"        systemctl --user start {unit}")
+        else:
+            say(f"  {unit:<24} not installed")
 
-    say
-    say "== steam =="
-    if steam_running; then
-        say "  running; it will be restarted into console mode."
-    else
-        say "  not running."
-    fi
-    if is_on "$CFG_RESTART_STEAM"; then
-        say "  the desktop client comes back when console mode ends, so the"
-        say "  Steam button can open Big Picture again (RESTART_STEAM=on)."
-    else
-        say "  RESTART_STEAM is off, so leaving console mode leaves no Steam"
-        say "  running and the Steam button will have nothing to open."
-    fi
-    if game_running; then
-        warn "a game is running (AppID: $(running_appids)); starting console mode"
-        warn "now would refuse, because restarting Steam would close it."
-        warnings=$(( warnings + 1 ))
-    fi
+    say()
+    say("== steam ==")
+    if steam_running():
+        say("  running; it will be restarted into console mode.")
+    else:
+        say("  not running.")
+    if is_on(CFG["RESTART_STEAM"]):
+        say("  the desktop client comes back when console mode ends, so the")
+        say("  Steam button can open Big Picture again (RESTART_STEAM=on).")
+    else:
+        say("  RESTART_STEAM is off, so leaving console mode leaves no Steam")
+        say("  running and the Steam button will have nothing to open.")
+    if game_running():
+        warn(f"a game is running (AppID: {running_appids()}); starting console mode")
+        warn("now would refuse, because restarting Steam would close it.")
+        warnings += 1
 
-    say
-    say "== HDMI audio =="
-    "$HELPER_DISPLAY" audio-list || true
+    say()
+    say("== HDMI audio ==")
+    run([HELPER_DISPLAY, "audio-list"])
 
-    say
-    say "== microphone =="
-    "$HELPER_DISPLAY" audio-input-list || true
+    say()
+    say("== microphone ==")
+    run([HELPER_DISPLAY, "audio-input-list"])
 
-    say
-    say "== controllers =="
-    "$HELPER_DISPLAY" controllers || true
-    say "  player one: ${CFG_PRIMARY_CONTROLLER:-off}"
-    say "  hide other controllers: ${CFG_PRIMARY_ONLY:-off}"
-    if [[ "${CFG_PRIMARY_CONTROLLER,,}" != off && ! -e "$STEAM_DEVTOOLS_FLAG" ]]; then
-        say "  (Steam's DevTools port is turned on when console mode next starts)"
-    fi
-    if is_on "$CFG_PRIMARY_ONLY" && [[ "${CFG_PRIMARY_CONTROLLER,,}" != off \
-            && ! -x /usr/lib/cachy-console/cachy-console-usb \
-            && ! -x /usr/libexec/cachy-console-usb \
-            && ! -x /usr/local/libexec/cachy-console-usb ]]; then
-        warn "PRIMARY_ONLY is on but the USB helper is not installed, so other"
-        warn "controllers stay visible in games. Grant it with ./install.sh."
-        warnings=$(( warnings + 1 ))
-    fi
+    say()
+    say("== controllers ==")
+    run([HELPER_DISPLAY, "controllers"])
+    say(f"  player one: {CFG['PRIMARY_CONTROLLER'] or 'off'}")
+    say(f"  hide other controllers: {CFG['PRIMARY_ONLY'] or 'off'}")
+    primary = CFG["PRIMARY_CONTROLLER"].lower()
+    if primary != "off" and not os.path.exists(STEAM_DEVTOOLS_FLAG):
+        say("  (Steam's DevTools port is turned on when console mode next starts)")
+    if is_on(CFG["PRIMARY_ONLY"]) and primary != "off" and not usb_helper_installed():
+        warn("PRIMARY_ONLY is on but the USB helper is not installed, so other")
+        warn("controllers stay visible in games. Grant it with ./install.sh.")
+        warnings += 1
 
-    local compat
-    if compat="$(compat_helper)"; then
-        say
-        say "== game fixes =="
-        say "  apply at start: ${CFG_GAME_FIXES:-off}"
-        local pending
-        pending="$("$compat" list --pending 2>/dev/null || true)"
-        if [[ -n "$pending" ]]; then
-            printf '%s\n' "$pending" | sed 's/^ */  /'
-            if is_on "$CFG_GAME_FIXES"; then
-                say "  (pending fixes go in when console mode next starts, or now with: $NAME compat apply --all)"
-            else
-                warn "GAME_FIXES is off, so these games keep ignoring the controller."
-                warn "Apply them with: $NAME compat apply --all"
-                warnings=$(( warnings + 1 ))
-            fi
-        else
-            say "  nothing pending"
-        fi
-    fi
+    compat = sibling(f"{NAME}-compat")
+    if compat:
+        say()
+        say("== game fixes ==")
+        say(f"  apply at start: {CFG['GAME_FIXES'] or 'off'}")
+        _, pending = output([compat, "list", "--pending"])
+        if pending:
+            indent("\n".join(line.lstrip() for line in pending.splitlines()), "  ")
+            if is_on(CFG["GAME_FIXES"]):
+                say(f"  (pending fixes go in when console mode next starts, or now with: {NAME} compat apply --all)")
+            else:
+                warn("GAME_FIXES is off, so these games keep ignoring the controller.")
+                warn(f"Apply them with: {NAME} compat apply --all")
+                warnings += 1
+        else:
+            say("  nothing pending")
 
-    say
-    say "== two people at once =="
-    status_sharing || warnings=$(( warnings + $? ))
+    say()
+    say("== waking the TV ==")
+    run([HELPER_DISPLAY, "screen-status"])
 
-    say
-    say "== library tiles =="
+    say()
+    say("== Decky Loader ==")
+    say(f"  {decky_summary()}")
+
+    say()
+    say("== two people at once ==")
+    warnings += status_sharing()
+
+    say()
+    say("== library tiles ==")
     # Discord and Spotify are how voice and music get on the couch. A missing
     # wrapper or AUDIO_NEVER_MUTE entry is the silent failure status is for.
-    if "$(find_helper "$NAME-shortcut")" --check-tiles; then
-        :
-    else
-        warnings=$(( warnings + 1 ))
-    fi
+    shortcut = find_helper(f"{NAME}-shortcut", required=False)
+    if not shortcut or run([shortcut, "--check-tiles"]).returncode != 0:
+        warnings += 1
 
-    say
-    say "== what would run =="
-    if ! have gamescope; then
-        say "  gamescope is missing, so nothing can run yet."
-    elif resolve_display; then
-        local argv
-        gamescope_argv argv
-        say "  display: $CONNECTOR (gamescope index $DISPLAY_INDEX) at ${WIDTH}x${HEIGHT}@${REFRESH}Hz"
-        say "  ${argv[*]}"
-    else
-        warn "${RESOLVE_ERROR:-cannot resolve the configured display}"
-        say "  is it plugged in and switched on? see: $NAME displays"
-        problems=$(( problems + 1 ))
-    fi
+    say()
+    say("== what would run ==")
+    if not have("gamescope"):
+        say("  gamescope is missing, so nothing can run yet.")
+    elif resolve_screen():
+        argv = gamescope_argv()
+        s = SCREEN
+        if BACKEND == "wayland":
+            say(f"  display: {s.connector} at {s.width}x{s.height}@{s.refresh}Hz")
+        else:
+            say(f"  display: {s.connector} (gamescope index {s.index}) at {s.width}x{s.height}@{s.refresh}Hz")
+        say(f"  backend: {backend_summary()}")
+        say(f"  HDR: {hdr_summary()}")
+        say(f"  performance: {perf_summary()}")
+        say("  " + " ".join(argv))
+    else:
+        warn(RESOLVE_ERROR or "cannot resolve the configured display")
+        say(f"  is it plugged in and switched on? see: {NAME} displays")
+        problems += 1
 
-    say
-    if (( problems )); then
-        say "$problems problem(s), $warnings warning(s)."
+    say()
+    if problems:
+        say(f"{problems} problem(s), {warnings} warning(s).")
         return 1
-    fi
-    say "No problems. $warnings warning(s)."
-}
+    say(f"No problems. {warnings} warning(s).")
+    return 0
+
 
 # ---- hiding controllers from games -----------------------------------------
 
@@ -1630,88 +2574,148 @@ status() {
 # applies it now as well as from the next plug-in. It is system-wide -- the pad
 # is gone from the desktop too -- and running it again after emptying the list
 # takes the rule out and switches those interfaces back on.
-HIDE_RULES="/etc/udev/rules.d/70-cachy-console-hide-controllers.rules"
+HIDE_SCRIPT = r'''
+tmp=$1 rules=$2 split=$3; shift 3
+if [ -s "$tmp" ]; then install -m 0644 "$tmp" "$rules"; else rm -f "$rules"; fi
+udevadm control --reload
+i=4
+for iface in "$@"; do
+    case "$iface" in /sys/bus/usb/devices/*:*) ;; *) exit 2 ;; esac
+    if [ "$i" -lt "$split" ]; then echo 0; else echo 1; fi >"$iface/authorized"
+    i=$((i + 1))
+done'''
 
-hide_controllers() {
-    local tmp hide=() restore=()
-    tmp="$(mktemp)" || die "cannot make a temporary file"
-    "$HELPER_DISPLAY" hide-rules >"$tmp" || { rm -f "$tmp"; die "could not build the rules"; }
-    mapfile -t hide < <("$HELPER_DISPLAY" hide-interfaces)
-    mapfile -t restore < <("$HELPER_DISPLAY" hide-interfaces --restore)
 
-    if [[ -s "$tmp" ]]; then
-        say "Hiding from everything, including games: ${CFG_IGNORE_CONTROLLERS}"
-    else
-        say "IGNORE_CONTROLLERS is empty, so nothing is hidden below Steam."
-    fi
-    (( ${#hide[@]} )) && say "  switching off now: ${hide[*]}"
-    (( ${#restore[@]} )) && say "  switching back on: ${restore[*]}"
-    if (( DRY_RUN )); then
-        say "Would write $HIDE_RULES:"; sed 's/^/  /' "$tmp"
-        rm -f "$tmp"; return 0
-    fi
-    if [[ ! -s "$tmp" && ! -e "$HIDE_RULES" && ${#restore[@]} -eq 0 ]]; then
-        rm -f "$tmp"; return 0
-    fi
-    have pkexec || { rm -f "$tmp"; die "needs pkexec (polkit) to write $HIDE_RULES"; }
+def hide_controllers():
+    import tempfile
+    rc, rules = display_helper("hide-rules", quiet=False)
+    if rc != 0:
+        die("could not build the rules")
+    rules = rules + "\n" if rules else ""
+    _, hide = display_helper("hide-interfaces", quiet=False)
+    _, restore = display_helper("hide-interfaces", "--restore", quiet=False)
+    hide, restore = hide.split("\n") if hide else [], restore.split("\n") if restore else []
+
+    if rules:
+        say(f"Hiding from everything, including games: {CFG['IGNORE_CONTROLLERS']}")
+    else:
+        say("IGNORE_CONTROLLERS is empty, so nothing is hidden below Steam.")
+    if hide:
+        say(f"  switching off now: {' '.join(hide)}")
+    if restore:
+        say(f"  switching back on: {' '.join(restore)}")
+    if DRY_RUN:
+        say(f"Would write {HIDE_RULES}:")
+        indent(rules, "  ")
+        return 0
+    if not rules and not os.path.exists(HIDE_RULES) and not restore:
+        return 0
+    if not have("pkexec"):
+        die(f"needs pkexec (polkit) to write {HIDE_RULES}")
 
     # One root shell, so one password prompt. The paths come from sysfs via the
-    # helper, and are checked again here before anything is written to them.
-    local split=$(( ${#hide[@]} + 4 )) status=0
-    # shellcheck disable=SC2016
-    pkexec /bin/sh -c '
-        tmp=$1 rules=$2 split=$3; shift 3
-        if [ -s "$tmp" ]; then install -m 0644 "$tmp" "$rules"; else rm -f "$rules"; fi
-        udevadm control --reload
-        i=4
-        for iface in "$@"; do
-            case "$iface" in /sys/bus/usb/devices/*:*) ;; *) exit 2 ;; esac
-            if [ "$i" -lt "$split" ]; then echo 0; else echo 1; fi >"$iface/authorized"
-            i=$((i + 1))
-        done' sh "$tmp" "$HIDE_RULES" "$split" "${hide[@]+"${hide[@]}"}" \
-        "${restore[@]+"${restore[@]}"}" || status=$?
-    rm -f "$tmp"
-    (( status == 0 )) || die "not changed (pkexec exited $status)"
-    say "Done. The keyboard keeps typing; its gamepad is gone until you run this again with it unlisted."
-}
+    # helper, and are checked again there before anything is written to them.
+    with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+        fh.write(rules)
+        tmp = fh.name
+    try:
+        split = len(hide) + 4
+        rc = run(["pkexec", "/bin/sh", "-c", HIDE_SCRIPT, "sh", tmp, HIDE_RULES,
+                  str(split), *hide, *restore]).returncode
+    finally:
+        os.unlink(tmp)
+    if rc != 0:
+        die(f"not changed (pkexec exited {rc})")
+    say("Done. The keyboard keeps typing; its gamepad is gone until you run this again with it unlisted.")
+    return 0
+
 
 # ---- main ---------------------------------------------------------------
 
-COMMAND=start
-ARGS=()
+COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
+                      "controllers", "hide-controllers", "compat", "exit", "stop",
+                      "shortcut", "first-run", "restart-steam", "steam-in-session",
+                      "decky", "screen"))
 
-while (( $# )); do
-    case "$1" in
-        -h|--help|help)     usage ;;
-        start|setup|settings|status|check|displays|controllers|hide-controllers|compat|exit|stop|shortcut|first-run|restart-steam|steam-in-session)
-                            COMMAND="$1" ;;
-        --display)          DISPLAY_OVERRIDE="${2-}"; shift ;;
-        --display=*)        DISPLAY_OVERRIDE="${1#*=}" ;;
-        # Also forwarded: `shortcut --dry-run` would otherwise write for real.
-        --dry-run)          DRY_RUN=1; ARGS+=("$1") ;;
-        *)                  ARGS+=("$1") ;;
-    esac
-    shift
-done
 
-load_config
-HELPER_DISPLAY="$(find_helper "$NAME-display")"
+def exec_helper(name, args=()):
+    helper = find_helper(name)
+    sys.stdout.flush()
+    os.execv(helper, [helper, *args])
 
-case "$COMMAND" in
-    start)      start_console ;;
-    setup)      setup ;;
-    settings)   exec "$(find_helper "$NAME-settings")" ;;
-    status|check) status ;;
-    displays)   "$HELPER_DISPLAY" list ;;
-    controllers) "$HELPER_DISPLAY" controllers ;;
-    hide-controllers) hide_controllers ;;
-    compat)     exec "$(find_helper "$NAME-compat")" "${ARGS[@]+"${ARGS[@]}"}" ;;
-    exit|stop)  exec "$(find_helper "$NAME-exit")" ;;
-    shortcut)   exec "$(find_helper "$NAME-shortcut")" "${ARGS[@]+"${ARGS[@]}"}" ;;
-    first-run)  first_run ;;
-    # How cachy-console-watch puts the client back when it, and not this
-    # script, is the one left alive after a session.
-    restart-steam) restart_desktop_steam ;;
+
+def main(argv):
+    global DRY_RUN, DISPLAY_OVERRIDE, HELPER_DISPLAY, BACKEND
+    command, args = "start", []
+    chosen = False
+    i = 0
+    while i < len(argv):
+        a = argv[i]
+        if a in ("-h", "--help", "help") and not chosen:
+            print(USAGE)
+            return 0
+        # The first command word is the command; any later one is its argument
+        # (`screen status` is the screen command, not the status report).
+        if a in COMMANDS and not chosen:
+            command, chosen = a, True
+        elif a == "--display":
+            DISPLAY_OVERRIDE = argv[i + 1] if i + 1 < len(argv) else ""
+            i += 1
+        elif a.startswith("--display="):
+            DISPLAY_OVERRIDE = a.split("=", 1)[1]
+        elif a == "--dry-run":
+            # Also forwarded: `shortcut --dry-run` would otherwise write for real.
+            DRY_RUN = True
+            args.append(a)
+        else:
+            args.append(a)
+        i += 1
+
+    load_config()
+    HELPER_DISPLAY = find_helper(f"{NAME}-display")
+    if command in ("start", "status", "check"):
+        BACKEND = choose_backend()
+
+    if command == "start":
+        return start_console()
+    if command == "setup":
+        return setup()
+    if command == "settings":
+        exec_helper(f"{NAME}-settings")
+    if command in ("status", "check"):
+        return status()
+    if command == "displays":
+        return run([HELPER_DISPLAY, "list"]).returncode
+    if command == "controllers":
+        return run([HELPER_DISPLAY, "controllers"]).returncode
+    if command == "hide-controllers":
+        return hide_controllers()
+    if command == "compat":
+        exec_helper(f"{NAME}-compat", args)
+    if command in ("exit", "stop"):
+        exec_helper(f"{NAME}-exit")
+    if command == "shortcut":
+        exec_helper(f"{NAME}-shortcut", args)
+    if command == "first-run":
+        return first_run()
+    if command == "decky":
+        return decky_command()
+    if command == "screen":
+        return screen_command(args)
+    # How cachy-console-watch puts the client back when it, and not this script,
+    # is the one left alive after a session.
+    if command == "restart-steam":
+        restart_desktop_steam()
+        return 0
     # gamescope's child during a start; not something to run by hand.
-    steam-in-session) steam_in_session ;;
-esac
+    if command == "steam-in-session":
+        steam_in_session()
+        return 0
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main(sys.argv[1:]) or 0)
+    except KeyboardInterrupt:
+        sys.exit(130)

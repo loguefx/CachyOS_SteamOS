@@ -1,16 +1,31 @@
 [Desktop Entry]
 Type=Application
+Version=1.5
 Name=Cachy Console
-GenericName=Steam console display
-Comment=Choose which display and audio Steam console mode uses. Search for Cachy Console anytime to change it.
+GenericName=Steam console mode
+Comment=Choose the TV, audio, controllers and picture Steam console mode uses
 Exec=cachy-console settings
 TryExec=cachy-console-settings
-Icon=preferences-desktop-display
+Icon=cachy-console
 Terminal=false
-Categories=Settings;Game;Utility;
-Keywords=cachy;cachyconsole;console;steam;bigpicture;gamescope;display;monitor;hdmi;projector;tv;audio;speaker;
+# One main category, so no menu lists it twice. Games is where Steam is.
+Categories=Game;
+Keywords=cachy;cachyconsole;console;steam;bigpicture;gamescope;display;monitor;hdmi;projector;tv;audio;speaker;hdr;decky;controller;
 StartupNotify=true
 StartupWMClass=io.cachyos.CachyConsole
 DBusActivatable=false
 X-GNOME-Keywords=cachy;console;steam;display;gamescope;projector;
 X-KDE-Keywords=cachy,console,steam,display,gamescope,projector
+# Right-click the entry (KDE, GNOME and most others): the same as the Steam
+# button and as Power → Switch to Desktop.
+Actions=start;leave;
+
+[Desktop Action start]
+Name=Start console mode
+Exec=cachy-console
+Icon=cachy-console
+
+[Desktop Action leave]
+Name=Leave console mode
+Exec=cachy-console exit
+Icon=application-exit

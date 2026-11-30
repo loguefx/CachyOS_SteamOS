@@ -4,13 +4,32 @@ on:
   push:
   pull_request:
 
+# Arch rather than Ubuntu, because Arch (CachyOS) is where this runs: the same
+# python, the same kconfig for the KWin rule tests, the same pgrep. The suites
+# drive everything with fakes, so no Steam, gamescope or display is needed.
 jobs:
   test:
     runs-on: ubuntu-latest
+    container: archlinux:latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
+      - name: Install what the suites and linters use
+        run: |
+          pacman -Syu --noconfirm --needed \
+            git python gcc procps-ng util-linux systemd kconfig libpulse \
+            shellcheck ruff desktop-file-utils sdl2-compat
+
+      - uses: actions/checkout@v5
+
+      - name: Lint shell scripts
+        run: tools/lint.sh shell
+
+      - name: Lint Python
+        run: tools/lint.sh python
+
+      # As an ordinary user: several checks are about files a user can or
+      # cannot write (/dev/uinput, Steam's folder), and root can write anything.
       - name: Run test suites
-        run: tests/run-all.sh
+        run: |
+          useradd -m tester
+          chown -R tester: "$GITHUB_WORKSPACE"
+          su tester -c "cd '$GITHUB_WORKSPACE' && tests/run-all.sh"

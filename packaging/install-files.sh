@@ -19,7 +19,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-audio cachy-console-exit cachy-console-shortcut \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
-            cachy-console-prompt cachy-console-compat; do
+            cachy-console-prompt cachy-console-compat cachy-console-splash; do
     install_bin "$tool"
 done
 
@@ -40,6 +40,12 @@ install -Dm644 "$SRC/share/applications/cachy-console.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console.desktop"
 install -Dm644 "$SRC/share/applications/cachy-console-settings.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console-settings.desktop"
+install -Dm755 "$SRC/share/session-bin/mangoapp" \
+    "$ROOT/lib/cachy-console/session-bin/mangoapp"
+install -Dm644 "$SRC/share/root/60-cachy-console-cec.rules" \
+    "$DESTDIR/usr/lib/udev/rules.d/60-cachy-console-cec.rules"
+install -Dm644 "$SRC/share/icons/cachy-console.svg" \
+    "$DESTDIR/usr/share/icons/hicolor/scalable/apps/cachy-console.svg"
 install -Dm644 "$SRC/share/autostart/cachy-console-session-env.desktop" \
     "$DESTDIR/etc/xdg/autostart/cachy-console-session-env.desktop"
 
@@ -56,7 +62,9 @@ install -Dm644 "$SRC/share/root/50-cachy-console-usb-system.rules" \
 
 install -Dm644 "$SRC/share/extest-init/cachy-extest-init.c" \
     "$ROOT/share/cachy-console/cachy-extest-init.c"
-install -Dm644 "$SRC/LICENSE" "$DESTDIR/usr/share/licenses/cachy-console-git/LICENSE"
+# Under the package's own name: cachy-console-git from the AUR, cachy-console
+# from a release build.
+install -Dm644 "$SRC/LICENSE" "$DESTDIR/usr/share/licenses/${PKGNAME:-cachy-console-git}/LICENSE"
 
 # Same $LIB layout install.sh uses, so Steam's 32-bit client and 64-bit
 # children each pick the matching guard.

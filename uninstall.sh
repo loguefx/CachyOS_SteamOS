@@ -35,7 +35,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-audio cachy-console-exit cachy-console-shortcut \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
-            cachy-console-prompt cachy-console-compat; do
+            cachy-console-prompt cachy-console-compat cachy-console-splash; do
     if [[ -e "$BIN_DIR/$tool" ]]; then
         rm -f "$BIN_DIR/$tool"
         say "  removed $tool"
@@ -44,23 +44,33 @@ done
 rm -f "$BIN_DIR/projector-exit"
 rm -rf "$HOME/.local/lib/cachy-console"
 
-rm -f "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop"
+rm -f "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop" \
+      "$APP_DIR/cachy-console-exit.desktop"
+rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/cachy-console.svg"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/cachy-console-session-env.desktop"
 
-# The KWin rule that keeps console mode from taking the desk's focus.
+# The KWin rules that keep console mode from taking the desk's focus. Plasma 6
+# keeps the list under Order, older KWin under rules/count; KWin rewrites the
+# one into the other, so both are read and both are written.
 rules="${XDG_CONFIG_HOME:-$HOME/.config}/kwinrulesrc"
-if command -v kreadconfig6 >/dev/null && command -v kwriteconfig6 >/dev/null \
-        && [[ ",$(kreadconfig6 --file "$rules" --group General --key rules 2>/dev/null)," == *,cachy-console-gamescope,* ]]; then
-    for key in Description wmclass wmclassmatch acceptfocus acceptfocusrule; do
-        kwriteconfig6 --file "$rules" --group cachy-console-gamescope --key "$key" --delete
-    done
-    left="$(kreadconfig6 --file "$rules" --group General --key rules \
-            | tr , '\n' | grep -vx 'cachy-console-gamescope' | grep -v '^$' | paste -sd, -)" || true
-    kwriteconfig6 --file "$rules" --group General --key rules "$left"
-    kwriteconfig6 --file "$rules" --group General --key count \
-        "$( [[ -z "$left" ]] && echo 0 || tr , '\n' <<<"$left" | wc -l )"
-    qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
-    say "  removed the KWin focus rule"
+if command -v kreadconfig6 >/dev/null && command -v kwriteconfig6 >/dev/null; then
+    listed="$(kreadconfig6 --file "$rules" --group General --key Order 2>/dev/null),$(
+              kreadconfig6 --file "$rules" --group General --key rules 2>/dev/null)"
+    if [[ ",$listed," == *,cachy-console-gamescope* ]]; then
+        for group in cachy-console-gamescope cachy-console-gamescope-wayland; do
+            for key in Description wmclass wmclassmatch acceptfocus acceptfocusrule; do
+                kwriteconfig6 --file "$rules" --group "$group" --key "$key" --delete
+            done
+        done
+        left="$(tr , '\n' <<<"$listed" | grep -vxE 'cachy-console-gamescope(-wayland)?' \
+                | grep -v '^$' | awk '!seen[$0]++' | paste -sd, -)" || true
+        kwriteconfig6 --file "$rules" --group General --key Order "$left"
+        kwriteconfig6 --file "$rules" --group General --key rules "$left"
+        kwriteconfig6 --file "$rules" --group General --key count \
+            "$( [[ -z "$left" ]] && echo 0 || tr , '\n' <<<"$left" | wc -l )"
+        qdbus6 org.kde.KWin /KWin reconfigure >/dev/null 2>&1 || true
+        say "  removed the KWin focus rules"
+    fi
 fi
 
 if (( PURGE )); then

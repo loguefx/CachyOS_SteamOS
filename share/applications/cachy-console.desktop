@@ -1,13 +1,15 @@
 [Desktop Entry]
 Type=Application
+Version=1.5
 Name=Cachy Console Session
 GenericName=Start Steam console mode
 Comment=Start Steam Big Picture in gamescope on the saved display
 Exec=cachy-console
-Icon=steam
+Icon=cachy-console
 Terminal=false
 Categories=Game;
 Keywords=cachy;console;steam;bigpicture;gamescope;
 StartupNotify=false
-# Settings is the app you search for. Starting a session is the Steam button.
+# Settings is the app you search for. Starting a session is the Steam button,
+# or Start console mode on that entry's right-click menu.
 NoDisplay=true

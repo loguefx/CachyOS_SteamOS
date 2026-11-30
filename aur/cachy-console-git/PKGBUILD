@@ -15,6 +15,11 @@ optdepends=(
     'discord: couch voice-chat tile'
     'spotify-launcher: couch music tile'
     'kernel-modules-hook: controllers plugged in after a kernel update work before you restart'
+    'mangohud: performance overlay in Quick Access'
+    'libkscreen: Wayland backend and HDR on Plasma (kscreen-doctor)'
+    'qt6-tools: Wayland backend on Plasma (qdbus6, to place the window)'
+    'libcec: turning a TV on and off through a USB-CEC adapter (HDMI Link, Anynet+)'
+    'v4l-utils: turning a TV on and off through a kernel CEC device (cec-ctl)'
 )
 makedepends=('git' 'gcc' 'lib32-glibc')
 provides=('cachy-console')

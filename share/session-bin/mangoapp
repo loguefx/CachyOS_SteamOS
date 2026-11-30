@@ -1,0 +1,23 @@
+#!/bin/sh
+# cachy-console: the performance overlay, as console mode's gamescope starts it.
+#
+# gamescope starts mangoapp by name for --mangoapp, with XDG_SESSION_TYPE set to
+# wayland, which is what it sets for the programs it starts. mangoapp's GLFW
+# takes that as the platform to use, connects to gamescope's own Wayland socket,
+# fails to set up window decorations and segfaults -- and gamescope starts it
+# again, dozens of times a minute, with no overlay ever drawn. Told x11 it opens
+# on gamescope's Xwayland and runs. This folder is only on PATH inside console
+# mode, so nothing else ever finds this wrapper.
+XDG_SESSION_TYPE=x11
+export XDG_SESSION_TYPE
+
+# The real mangoapp: the first one on PATH that is not this file.
+self="$(readlink -f "$0")"
+IFS=:
+for dir in $PATH; do
+    [ -x "$dir/mangoapp" ] || continue
+    [ "$(readlink -f "$dir/mangoapp")" = "$self" ] && continue
+    exec "$dir/mangoapp" "$@"
+done
+echo "mangoapp is not installed (mangohud)" >&2
+exit 127

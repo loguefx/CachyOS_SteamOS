@@ -1,0 +1,238 @@
+#!/usr/bin/env python3
+"""cachy-console-splash — what the TV shows while Steam starts in console mode.
+
+Console mode is on the television in about a second, but measured on a real
+desk, gamescope's own window only appears once Steam inside it has drawn Big
+Picture -- seven seconds after the button, five of them spent on the desktop
+client quitting and the new one starting. Until then the TV went on showing the
+desktop's wallpaper, which looked like the press had done nothing.
+
+So this is a window of the desktop's, not of gamescope's: "Starting Steam",
+with a spinner, put over the TV by a KWin script the moment the button is
+pressed, kept above, and refused focus by a KWin rule so the desk keeps its
+keyboard. Inside the session, `--close-when-ready` waits
+for Big Picture's window and closes it; it also closes itself after a while,
+and console mode closes it on the way out.
+
+    cachy-console-splash --pidfile PATH [--name "Optoma UHD"] [--timeout 120]
+    cachy-console-splash --close-when-ready --pidfile PATH   (inside gamescope)
+    cachy-console-splash --wait-for-big-picture              (exit 0 once up)
+"""
+
+import argparse
+import ctypes
+import math
+import os
+import signal
+import sys
+import time
+
+TITLE = "Starting Steam"
+BG = "#0b0f14"
+ACCENT = "#1fb98a"
+TEXT = "#eef2f5"
+DIM = "#8a97a3"
+
+
+# ---- is Big Picture up yet --------------------------------------------------
+
+def big_picture_up(display=None):
+    """True once a window titled like Big Picture exists on this X display."""
+    x11 = ctypes.CDLL("libX11.so.6")
+    x11.XOpenDisplay.restype = ctypes.c_void_p
+    x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+    x11.XDefaultRootWindow.argtypes = [ctypes.c_void_p]
+    x11.XDefaultRootWindow.restype = ctypes.c_ulong
+    x11.XQueryTree.argtypes = [ctypes.c_void_p, ctypes.c_ulong,
+                               ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.c_ulong),
+                               ctypes.POINTER(ctypes.POINTER(ctypes.c_ulong)),
+                               ctypes.POINTER(ctypes.c_uint)]
+    x11.XFetchName.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_char_p)]
+    x11.XFree.argtypes = [ctypes.c_void_p]
+    x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+    x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+    x11.XInternAtom.restype = ctypes.c_ulong
+    x11.XGetWindowProperty.argtypes = [
+        ctypes.c_void_p, ctypes.c_ulong, ctypes.c_ulong, ctypes.c_long, ctypes.c_long,
+        ctypes.c_int, ctypes.c_ulong, ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_int), ctypes.POINTER(ctypes.c_ulong),
+        ctypes.POINTER(ctypes.c_ulong), ctypes.POINTER(ctypes.POINTER(ctypes.c_ubyte))]
+    # A window can vanish between being listed and being asked its name, and
+    # Xlib's default answer to that is to exit the program.
+    handler = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p, ctypes.c_void_p)(lambda d, e: 0)
+    x11.XSetErrorHandler(handler)
+
+    dpy = x11.XOpenDisplay(display.encode() if display else None)
+    if not dpy:
+        return False
+    # Steam's windows are all "steamwebhelper" in the old WM_NAME; the title,
+    # "Steam Big Picture Mode", is only in the UTF-8 _NET_WM_NAME.
+    net_wm_name = x11.XInternAtom(dpy, b"_NET_WM_NAME", 0)
+    utf8 = x11.XInternAtom(dpy, b"UTF8_STRING", 0)
+
+    def utf8_name(win):
+        kind, fmt = ctypes.c_ulong(), ctypes.c_int()
+        count, after = ctypes.c_ulong(), ctypes.c_ulong()
+        data = ctypes.POINTER(ctypes.c_ubyte)()
+        if x11.XGetWindowProperty(dpy, win, net_wm_name, 0, 256, 0, utf8, ctypes.byref(kind),
+                                  ctypes.byref(fmt), ctypes.byref(count), ctypes.byref(after),
+                                  ctypes.byref(data)) != 0 or not data:
+            return ""
+        try:
+            return bytes(data[:count.value]).decode(errors="replace")
+        finally:
+            x11.XFree(data)
+
+    def names(win, depth=0):
+        name = ctypes.c_char_p()
+        if x11.XFetchName(dpy, win, ctypes.byref(name)) and name.value:
+            yield name.value.decode(errors="replace")
+        title = utf8_name(win)
+        if title:
+            yield title
+        if depth >= 3:
+            return
+        root, parent = ctypes.c_ulong(), ctypes.c_ulong()
+        kids, n = ctypes.POINTER(ctypes.c_ulong)(), ctypes.c_uint()
+        if x11.XQueryTree(dpy, win, ctypes.byref(root), ctypes.byref(parent),
+                          ctypes.byref(kids), ctypes.byref(n)):
+            found = [kids[i] for i in range(n.value)]
+            if n.value:
+                x11.XFree(kids)
+            for child in found:
+                yield from names(child, depth + 1)
+
+    try:
+        return any("Big Picture" in n for n in names(x11.XDefaultRootWindow(dpy)))
+    finally:
+        x11.XCloseDisplay(dpy)
+
+
+def wait_for_big_picture(timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if big_picture_up():
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def read_pid(pidfile):
+    try:
+        with open(pidfile) as fh:
+            return int(fh.read().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def close(pidfile):
+    """Close the splash named in PIDFILE, if it is still ours and still up."""
+    pid = read_pid(pidfile)
+    if pid is None:
+        return
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            if b"cachy-console-splash" not in fh.read():
+                return            # the pid was reused; not ours to signal
+        os.kill(pid, signal.SIGTERM)
+    except OSError:
+        pass
+
+
+def close_when_ready(pidfile, timeout):
+    """Inside the session: close the desktop's splash once Big Picture is up."""
+    wait_for_big_picture(timeout)
+    close(pidfile)
+    return 0
+
+
+# ---- the screen ---------------------------------------------------------------
+
+def show(name, timeout, pidfile):
+    import tkinter as tk
+
+    root = tk.Tk(className="cachy-console-splash")
+    root.title(TITLE)
+    root.configure(background=BG, cursor="none")
+    # An ordinary window: KWin will not resize a "splash" one. The KWin script
+    # makes it fullscreen on the TV and keeps it above, and a KWin rule for its
+    # class keeps it from taking the desk's keyboard.
+    root.geometry("960x540")
+
+    canvas = tk.Canvas(root, background=BG, highlightthickness=0, bd=0)
+    canvas.pack(fill="both", expand=True)
+    where = f"Console mode on {name}" if name else "Console mode"
+    items = {}
+
+    def layout(_event=None):
+        canvas.delete("all")
+        width, height = max(canvas.winfo_width(), 2), max(canvas.winfo_height(), 2)
+        scale = height / 1080
+        cx, cy = width / 2, height / 2 - 60 * scale
+        radius, ring = 46 * scale, max(2, 7 * scale)
+        box = (cx - radius, cy - radius, cx + radius, cy + radius)
+        canvas.create_oval(*box, outline="#1c2630", width=ring)
+        items["arc"] = canvas.create_arc(*box, start=90, extent=-100, style="arc",
+                                         outline=ACCENT, width=ring)
+        canvas.create_text(cx, cy + radius + 70 * scale, text=TITLE, fill=TEXT,
+                           font=("Noto Sans", max(14, int(40 * scale)), "bold"))
+        canvas.create_text(cx, cy + radius + 125 * scale, text=where, fill=DIM,
+                           font=("Noto Sans", max(10, int(20 * scale))))
+
+    canvas.bind("<Configure>", layout)
+    started = time.monotonic()
+
+    def tick():
+        elapsed = time.monotonic() - started
+        if "arc" in items:
+            angle = (elapsed * 300) % 360
+            canvas.itemconfigure(items["arc"], start=90 - angle,
+                                 extent=-(60 + 80 * (1 + math.sin(elapsed * 3)) / 2))
+        if elapsed > timeout:
+            root.destroy()
+            return
+        root.after(16, tick)
+
+    def finish(*_):
+        root.after(0, root.destroy)
+
+    signal.signal(signal.SIGTERM, finish)
+    if pidfile:
+        try:
+            with open(pidfile, "w") as fh:
+                fh.write(str(os.getpid()))
+        except OSError:
+            pass
+    root.after(16, tick)
+    try:
+        root.mainloop()
+    finally:
+        if pidfile and read_pid(pidfile) == os.getpid():
+            try:
+                os.remove(pidfile)
+            except OSError:
+                pass
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--name", default="", help="the screen, as the user knows it")
+    ap.add_argument("--timeout", type=float, default=120.0)
+    ap.add_argument("--pidfile", default="")
+    ap.add_argument("--close-when-ready", action="store_true")
+    ap.add_argument("--wait-for-big-picture", action="store_true")
+    args = ap.parse_args()
+    if args.wait_for_big_picture:
+        return 0 if wait_for_big_picture(args.timeout) else 1
+    if args.close_when_ready:
+        return close_when_ready(args.pidfile, args.timeout)
+    try:
+        return show(args.name, args.timeout, args.pidfile)
+    except Exception as exc:          # a splash must never stand in Steam's way
+        print(f"cachy-console-splash: {exc}", file=sys.stderr)
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

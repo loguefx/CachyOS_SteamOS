@@ -1,0 +1,28 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Cachy Console: a television with a controller in front of it. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="0 0 128 128">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#1f8a70"/>
+      <stop offset="1" stop-color="#11594a"/>
+    </linearGradient>
+    <linearGradient id="screen" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#2b3a4a"/>
+      <stop offset="1" stop-color="#141d27"/>
+    </linearGradient>
+  </defs>
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="url(#bg)"/>
+  <!-- the television -->
+  <rect x="20" y="24" width="88" height="56" rx="7" fill="#e9f1ef"/>
+  <rect x="25" y="29" width="78" height="46" rx="4" fill="url(#screen)"/>
+  <path d="M58 41 L74 52 L58 63 Z" fill="#7fe0c4"/>
+  <rect x="54" y="80" width="20" height="6" fill="#e9f1ef"/>
+  <rect x="44" y="85" width="40" height="5" rx="2.5" fill="#e9f1ef"/>
+  <!-- the controller -->
+  <path d="M38 92 h52 c9 0 14 6 15 14 l1 6 c1 6-5 9-10 5 l-8-7 H44 l-8 7 c-5 4-11 1-10-5 l1-6 c1-8 6-14 11-14 z"
+        fill="#ffffff" stroke="#11594a" stroke-width="2.5"/>
+  <rect x="40" y="99" width="12" height="4" rx="1.5" fill="#11594a"/>
+  <rect x="44" y="95" width="4" height="12" rx="1.5" fill="#11594a"/>
+  <circle cx="82" cy="98" r="3" fill="#11594a"/>
+  <circle cx="88" cy="104" r="3" fill="#11594a"/>
+</svg>

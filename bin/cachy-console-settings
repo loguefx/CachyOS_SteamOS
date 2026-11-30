@@ -97,6 +97,211 @@ def primary_label(kind):
     return dict(pads.CHOICES).get(kind, kind)
 
 
+# Starting points for every game; Quick Access → Performance changes them per
+# game from the couch.
+FPS_CHOICES = (("off", "No limit"), ("30", "30 fps"), ("40", "40 fps"),
+               ("45", "45 fps"), ("60", "60 fps"), ("90", "90 fps"),
+               ("120", "120 fps"))
+FILTER_CHOICES = (("auto", "Linear (gamescope's default)"),
+                  ("fsr", "AMD FSR"), ("nis", "NVIDIA Image Scaling"),
+                  ("pixel", "Pixel art"), ("nearest", "Nearest neighbour"))
+
+
+def _choice(value, choices, default):
+    value = (value or "").strip().lower()
+    return value if value in dict(choices) else default
+
+
+def saved_perf():
+    """(frame limit, upscale filter, overlay on) as the config has them."""
+    config = ccd.read_config()
+    overlay = (config.get("PERF_OVERLAY") or "auto").strip().lower()
+    return (_choice(config.get("FPS_LIMIT"), FPS_CHOICES, "off"),
+            _choice(config.get("UPSCALE_FILTER"), FILTER_CHOICES, "auto"),
+            overlay not in ("off", "no", "0", "false"))
+
+
+# ---- every other setting --------------------------------------------------
+#
+# Everything in the config file that is not chosen above, described once here so
+# the GTK window and the Tk fallback build the same controls from it. A setting
+# read by one of the services names it, so a change can restart that service.
+
+class Setting:
+    def __init__(self, key, kind, label, default, choices=None, on="on", off="off",
+                 service=None, hint=None):
+        self.key, self.kind, self.label, self.default = key, kind, label, default
+        self.choices, self.on, self.off = choices, on, off
+        self.service, self.hint = service, hint
+
+
+OFF_WORDS = ("off", "no", "0", "false")
+WATCH = "cachy-console-watch.service"
+AUDIO = "cachy-console-audio.service"
+
+ALL_SETTINGS = (
+    ("video", "Picture", (
+        Setting("BACKEND", "choice", "How gamescope reaches the TV", "auto",
+                (("auto", "Automatic (Wayland on Plasma)"),
+                 ("wayland", "Wayland"),
+                 ("sdl", "SDL (the older nested window)")),
+                hint="Wayland lets KWin put the session straight on the screen, with "
+                     "VRR and HDR. SDL is the older way; pick it if the Wayland one "
+                     "misbehaves."),
+        Setting("HDR", "choice", "HDR", "auto",
+                (("auto", "Follow the TV's Display Settings"),
+                 ("on", "On (switch the TV to HDR for the session)"),
+                 ("off", "Off")),
+                hint="Needs the Wayland backend and a screen that supports HDR."),
+        Setting("VRR", "bool", "Variable refresh rate (FreeSync / G-Sync)", "on"),
+        Setting("RESOLUTION", "text", "Resolution", "auto",
+                hint="auto follows the TV's current mode, or e.g. 1920x1080."),
+        Setting("REFRESH", "text", "Refresh rate", "auto",
+                hint="auto follows the TV's current mode, or e.g. 120."),
+    )),
+    ("tv", "Turning the TV on", (
+        Setting("SCREEN_WAKE", "bool", "Switch the TV on when console mode starts", "auto",
+                on="auto", off="off",
+                hint="Switches its output on if Display Settings has it off. A TV or "
+                     "projector with Signal Power On / Auto Power On then wakes by "
+                     "itself; set its standby to Active or Network, not Eco."),
+        Setting("SCREEN_OFF_AFTER", "bool", "Turn it back off afterwards", "on",
+                hint="Only what console mode turned on: a TV someone else switched on "
+                     "is left on."),
+        Setting("SCREEN_CEC", "bool", "Use an HDMI-CEC adapter if one is plugged in", "auto",
+                on="auto", off="off",
+                hint="Powers most TVs and projectors on and off: HDMI-CEC is Optoma's "
+                     "HDMI Link, Samsung's Anynet+, LG's SimpLink, Sony's Bravia Sync. "
+                     "Needs a USB-CEC adapter: PC graphics cards do not carry CEC."),
+        Setting("SCREEN_PJLINK", "text", "Projector's network address (PJLink)", "",
+                hint="e.g. 192.168.1.50, or 192.168.1.50:4352. Powers a networked "
+                     "projector on and off."),
+        Setting("SCREEN_PJLINK_PASSWORD", "text", "PJLink password", "",
+                hint="Only if the projector has one set."),
+        Setting("SCREEN_WAKE_WAIT", "text", "Seconds to wait for it to warm up", "60"),
+    )),
+    ("steam", "Steam and the Steam button", (
+        Setting("STEAM_BUTTON", "bool", "Pressing the Steam button twice opens console mode",
+                "on", service=WATCH),
+        Setting("GUIDE_PRIMARY_ONLY", "bool",
+                "Only player one's kind of controller can open it", "on", service=WATCH,
+                hint="So someone playing at the desk with their own gamepad cannot "
+                     "put console mode on the TV."),
+        Setting("RESTART_STEAM", "bool", "Bring the desktop Steam client back afterwards",
+                "on", hint="Without it, the Steam button has nothing to open next time."),
+        Setting("DECKY", "bool", "Run Decky Loader with console mode (when installed)",
+                "auto", on="auto", off="off"),
+    )),
+    ("controllers", "More controller options", (
+        Setting("STEAM_PAD_AS_XBOX", "bool", "Show games the Steam pad as an Xbox 360 pad",
+                "on", hint="Older games that only accept pads they know need this."),
+        Setting("GAME_FIXES", "bool", "Apply known per-game controller fixes", "on",
+                hint="See them with: cachy-console compat"),
+        Setting("SHARE_DESK", "bool", "Keep the desk's mouse and keyboard at the desk (KDE)",
+                "on"),
+        Setting("GRAB_CURSOR", "bool", "Session draws its own cursor", "on",
+                hint="Off hands the cursor to the desktop, which draws none from the trackpad."),
+        Setting("TRACKPAD_FIX", "bool", "Trackpad is a mouse on the desk too (extest)", "off",
+                hint="Only for a gamescope built without libeis."),
+        Setting("IGNORE_CONTROLLERS", "text", "Not gamepads (USB ids)", "",
+                hint="e.g. 0x31e3/0x1400, comma separated. See: cachy-console controllers"),
+        Setting("MOUSE_LAYOUT_APPS", "text", "Apps with a trackpad mouse layout",
+                "Discord, Spotify", hint="Empty turns this off."),
+    )),
+    ("audio", "Sound", (
+        Setting("AUDIO_FOCUS", "bool", "Only the game you are looking at is audible", "on",
+                service=AUDIO),
+        Setting("AUDIO_PIN_VOICE", "bool", "Keep voice chat on console mode's devices", "on",
+                service=AUDIO),
+        Setting("AUDIO_NEVER_MUTE", "text", "Never muted", "Discord, Spotify",
+                service=AUDIO, hint="Names or appids, comma separated."),
+    )),
+    ("steam", "Advanced", (
+        Setting("EXTRA_GAMESCOPE_ARGS", "text", "Extra gamescope arguments", "",
+                hint="Passed straight to gamescope, e.g. --hdr-itm-enabled"),
+    )),
+)
+
+
+# The window's tabs, in order. Each group of settings above names its tab.
+TABS = (("video", "Video"), ("audio", "Audio"), ("controllers", "Controllers"),
+        ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"))
+
+
+def groups_for(tab):
+    return [(title, group) for where, title, group in ALL_SETTINGS if where == tab]
+
+
+def all_settings():
+    return [s for _, _, group in ALL_SETTINGS for s in group]
+
+
+def load_all():
+    """Each setting's value as the config has it, or its default."""
+    config = ccd.read_config()
+    values = {}
+    for s in all_settings():
+        raw = config.get(s.key)
+        if s.kind == "text":
+            # Present but empty means something (MOUSE_LAYOUT_APPS: off).
+            values[s.key] = s.default if raw is None else raw
+        elif s.kind == "choice":
+            raw = (raw or "").strip().lower()
+            values[s.key] = raw if raw in dict(s.choices) else s.default
+        else:
+            raw = (raw or "").strip().lower() or s.default
+            values[s.key] = s.off if raw in OFF_WORDS else s.on
+    return values
+
+
+def bool_value(setting, active):
+    return setting.on if active else setting.off
+
+
+def is_active(value):
+    return (value or "").strip().lower() not in OFF_WORDS
+
+
+def clean_text(value):
+    # One line, and no '#': every reader of this file treats the rest of a line
+    # after one as a comment.
+    return " ".join((value or "").replace("#", "").split())
+
+
+def save_all(values):
+    """Write the settings that changed; restart a service that reads one.
+
+    Returns a sentence for the status line, or "" when nothing changed.
+    """
+    before = load_all()
+    changes = {}
+    for s in all_settings():
+        if s.key not in values:
+            continue
+        value = clean_text(values[s.key]) if s.kind == "text" else values[s.key]
+        if value != before[s.key]:
+            changes[s.key] = value
+    if not changes:
+        return ""
+    ccd.update_config(changes)
+    services = sorted({s.service for s in all_settings() if s.key in changes and s.service})
+    if services and console_running():
+        return " Some changes reach the background services after you leave console mode."
+    for unit in services:
+        try:
+            subprocess.run(["systemctl", "--user", "try-restart", unit], timeout=15,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return " Other settings saved; they apply the next time console mode starts."
+
+
+def save_perf(fps, upscale, overlay):
+    ccd.update_config({"FPS_LIMIT": _choice(fps, FPS_CHOICES, "off"),
+                       "UPSCALE_FILTER": _choice(upscale, FILTER_CHOICES, "auto"),
+                       "PERF_OVERLAY": "auto" if overlay else "off"})
+
+
 def snapshot_input():
     """Microphones, plus the saved one ("" means the session default)."""
     return ccd.audio_input_choices(), ccd.saved_audio_input_device() or ""
@@ -187,6 +392,15 @@ ONLY_HINT = (
     "takes effect the next time console mode starts."
 )
 
+PERF_HINT = (
+    "Where every game starts. Quick Access → Performance changes these per "
+    "game from the couch, the way it does on a Steam Deck. The upscaling "
+    "filter is used when a game renders below the TV's resolution. Takes effect "
+    "the next time console mode starts."
+)
+
+OVERLAY_LABEL = "Performance overlay in Quick Access (needs mangohud)"
+
 TILES_HINT = (
     "Adds Discord and Spotify to your Steam library. "
     "An older Exit Console Mode tile is removed. "
@@ -210,113 +424,168 @@ def run_gtk():
     import gi
     gi.require_version("Gtk", "3.0")
     gi.require_version("Gio", "2.0")
-    from gi.repository import Gio, Gtk
+    from gi.repository import Gio, GLib, Gtk
 
     class Window(Gtk.ApplicationWindow):
         def __init__(self, app):
             super().__init__(application=app, title=APP_NAME)
-            self.set_default_size(560, 720)
-            self.set_border_width(16)
+            self.set_default_size(600, 640)
+            self.set_border_width(12)
             self.choice = None
             self.choice_model = ""
             self.choice_audio = ""
             self.choice_input = ""
+            self.setting_widgets = {}
 
-            # Three groups of radios do not fit every screen, and Save has to
-            # stay reachable, so only the choices scroll.
-            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            # Tabs across the top, one subject each; Save and the status line
+            # stay below them, and save every tab at once.
+            outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
             self.add(outer)
-            scroller = Gtk.ScrolledWindow()
-            scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            outer.pack_start(scroller, True, True, 0)
+            self.stack = Gtk.Stack()
+            self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
+            switcher = Gtk.StackSwitcher(stack=self.stack)
+            switcher.set_halign(Gtk.Align.CENTER)
+            outer.pack_start(switcher, False, False, 0)
+            outer.pack_start(self.stack, True, True, 0)
+            pages = {tab: self._page(tab, title) for tab, title in TABS}
 
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-            scroller.add(box)
-
-            title = Gtk.Label()
-            title.set_markup(f"<b>{APP_NAME}</b> — which display should console mode use?")
-            title.set_xalign(0)
-            box.pack_start(title, False, False, 0)
-
-            hint = Gtk.Label(label=HINT)
-            hint.set_line_wrap(True)
-            hint.set_xalign(0)
-            hint.set_max_width_chars(56)
-            box.pack_start(hint, False, False, 0)
-
+            # Video: which TV, then how the picture gets there.
+            page = pages["video"]
+            self._heading(page, "Which display console mode uses")
+            self._hint(page, HINT)
             self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            box.pack_start(self.list_box, True, True, 0)
+            page.pack_start(self.list_box, False, False, 0)
+            self._settings(page, "video")
 
-            audio_title = Gtk.Label()
-            audio_title.set_markup("<b>Audio output</b>")
-            audio_title.set_xalign(0)
-            box.pack_start(audio_title, False, False, 0)
-
-            audio_hint = Gtk.Label(label=AUDIO_HINT)
-            audio_hint.set_line_wrap(True)
-            audio_hint.set_xalign(0)
-            audio_hint.set_max_width_chars(56)
-            box.pack_start(audio_hint, False, False, 0)
-
+            # Audio: where sound goes, the microphone, and who is heard.
+            page = pages["audio"]
+            self._heading(page, "Audio output")
+            self._hint(page, AUDIO_HINT)
             self.audio_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            box.pack_start(self.audio_box, True, True, 0)
-
-            input_title = Gtk.Label()
-            input_title.set_markup("<b>Microphone</b>")
-            input_title.set_xalign(0)
-            box.pack_start(input_title, False, False, 0)
-
-            input_hint = Gtk.Label(label=INPUT_HINT)
-            input_hint.set_line_wrap(True)
-            input_hint.set_xalign(0)
-            input_hint.set_max_width_chars(56)
-            box.pack_start(input_hint, False, False, 0)
-
+            page.pack_start(self.audio_box, False, False, 0)
+            self._heading(page, "Microphone")
+            self._hint(page, INPUT_HINT)
             self.input_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            box.pack_start(self.input_box, True, True, 0)
+            page.pack_start(self.input_box, False, False, 0)
+            self._settings(page, "audio")
 
-            primary_title = Gtk.Label()
-            primary_title.set_markup("<b>Player one</b>")
-            primary_title.set_xalign(0)
-            box.pack_start(primary_title, False, False, 0)
-
-            primary_hint = Gtk.Label(label=PRIMARY_HINT)
-            primary_hint.set_line_wrap(True)
-            primary_hint.set_xalign(0)
-            primary_hint.set_max_width_chars(56)
-            box.pack_start(primary_hint, False, False, 0)
-
+            # Controllers: player one first, then everything else about input.
+            page = pages["controllers"]
+            self._heading(page, "Player one")
+            self._hint(page, PRIMARY_HINT)
             self.primary_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-            box.pack_start(self.primary_box, True, True, 0)
-
+            page.pack_start(self.primary_box, False, False, 0)
             self.only_check = Gtk.CheckButton(label="Hide other controllers")
-            box.pack_start(self.only_check, False, False, 0)
-            only_hint = Gtk.Label(label=ONLY_HINT)
-            only_hint.set_line_wrap(True)
-            only_hint.set_xalign(0)
-            only_hint.set_max_width_chars(56)
-            box.pack_start(only_hint, False, False, 0)
+            self.only_check.set_tooltip_text(ONLY_HINT)
+            page.pack_start(self.only_check, False, False, 0)
+            self._settings(page, "controllers")
+
+            # Performance: where every game starts.
+            page = pages["performance"]
+            self._heading(page, "Performance")
+            self._hint(page, PERF_HINT)
+            self.fps_combo = Gtk.ComboBoxText()
+            for value, label in FPS_CHOICES:
+                self.fps_combo.append(value, label)
+            self.filter_combo = Gtk.ComboBoxText()
+            for value, label in FILTER_CHOICES:
+                self.filter_combo.append(value, label)
+            self._row(page, "Frame limit", self.fps_combo)
+            self._row(page, "Upscaling", self.filter_combo)
+            self.overlay_check = Gtk.CheckButton(label=OVERLAY_LABEL)
+            page.pack_start(self.overlay_check, False, False, 0)
+
+            self._settings(pages["tv"], "tv")
+
+            # Steam: the button, the client, Decky, the couch tiles.
+            page = pages["steam"]
+            self._settings(page, "steam", skip=("Advanced",))
+            self._heading(page, "Library tiles")
+            self._hint(page, TILES_HINT)
+            tiles = Gtk.Button(label="Add Discord and Spotify to the library")
+            tiles.set_halign(Gtk.Align.START)
+            tiles.connect("clicked", self.on_queue_tiles)
+            page.pack_start(tiles, False, False, 0)
+            # Last, where nobody trips over it.
+            self._settings(page, "steam", only=("Advanced",))
 
             self.status = Gtk.Label()
             self.status.set_line_wrap(True)
             self.status.set_xalign(0)
-            self.status.set_max_width_chars(56)
+            self.status.set_max_width_chars(64)
             outer.pack_start(self.status, False, False, 0)
 
             buttons = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
             refresh = Gtk.Button(label="Refresh")
             refresh.connect("clicked", lambda *_: self.reload())
-            tiles = Gtk.Button(label="Add library tiles")
-            tiles.set_tooltip_text(TILES_HINT)
-            tiles.connect("clicked", self.on_queue_tiles)
             save = Gtk.Button(label="Save")
             save.get_style_context().add_class("suggested-action")
             save.connect("clicked", self.on_save)
             buttons.pack_end(save, False, False, 0)
             buttons.pack_end(refresh, False, False, 0)
-            buttons.pack_start(tiles, False, False, 0)
             outer.pack_end(buttons, False, False, 0)
             self.reload()
+
+        # -- building the tabs --
+
+        def _page(self, name, title):
+            scroller = Gtk.ScrolledWindow()
+            scroller.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            # Tall enough that a tab is a page and not a slot, wherever the
+            # window manager sizes it; anything longer scrolls.
+            scroller.set_min_content_height(460)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            box.set_border_width(8)
+            scroller.add(box)
+            self.stack.add_titled(scroller, name, title)
+            return box
+
+        def _heading(self, box, text):
+            label = Gtk.Label()
+            label.set_markup(f"<b>{GLib.markup_escape_text(text)}</b>")
+            label.set_xalign(0)
+            label.set_margin_top(6)
+            box.pack_start(label, False, False, 0)
+
+        def _hint(self, box, text):
+            label = Gtk.Label(label=text)
+            label.set_line_wrap(True)
+            label.set_xalign(0)
+            label.set_max_width_chars(64)
+            label.get_style_context().add_class("dim-label")
+            box.pack_start(label, False, False, 0)
+
+        def _row(self, box, text, widget):
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+            label = Gtk.Label(label=text)
+            label.set_xalign(0)
+            row.pack_start(label, False, False, 0)
+            # One width for every value, so they line up as a column.
+            widget.set_size_request(300, -1)
+            row.pack_end(widget, False, False, 0)
+            box.pack_start(row, False, False, 0)
+
+        def _settings(self, box, tab, skip=(), only=None):
+            for title, group in groups_for(tab):
+                if title in skip or (only and title not in only):
+                    continue
+                self._heading(box, title)
+                for s in group:
+                    if s.kind == "bool":
+                        widget = Gtk.CheckButton(label=s.label)
+                        box.pack_start(widget, False, False, 0)
+                    else:
+                        if s.kind == "choice":
+                            widget = Gtk.ComboBoxText()
+                            for value, text in s.choices:
+                                widget.append(value, text)
+                        else:
+                            widget = Gtk.Entry()
+                            widget.set_width_chars(26)
+                        self._row(box, s.label, widget)
+                    if s.hint:
+                        widget.set_tooltip_text(s.hint)
+                    self.setting_widgets[s.key] = (s, widget)
 
         def reload(self):
             for child in list(self.list_box.get_children()):
@@ -396,6 +665,18 @@ def run_gtk():
                 radio.set_active(kind == saved_kind)
                 self.primary_box.pack_start(radio, False, False, 0)
             self.only_check.set_active(saved_primary_only())
+            fps, upscale, overlay = saved_perf()
+            self.fps_combo.set_active_id(fps)
+            self.filter_combo.set_active_id(upscale)
+            self.overlay_check.set_active(overlay)
+            values = load_all()
+            for key, (s, widget) in self.setting_widgets.items():
+                if s.kind == "bool":
+                    widget.set_active(is_active(values[key]))
+                elif s.kind == "choice":
+                    widget.set_active_id(values[key])
+                else:
+                    widget.set_text(values[key])
 
             if saved:
                 extra = " Console mode is running on the previous display." if console_running() else ""
@@ -421,6 +702,7 @@ def run_gtk():
 
         def on_save(self, _button):
             if not self.choice:
+                self.stack.set_visible_child_name("video")
                 self.status.set_text("Pick a display first.")
                 return
             model = self.choice_model
@@ -450,6 +732,17 @@ def run_gtk():
             save_primary(primary)
             only = self.only_check.get_active()
             save_primary_only(only)
+            save_perf(self.fps_combo.get_active_id(), self.filter_combo.get_active_id(),
+                      self.overlay_check.get_active())
+            values = {}
+            for key, (s, widget) in self.setting_widgets.items():
+                if s.kind == "bool":
+                    values[key] = bool_value(s, widget.get_active())
+                elif s.kind == "choice":
+                    values[key] = widget.get_active_id() or s.default
+                else:
+                    values[key] = widget.get_text()
+            others = save_all(values)
             applied = False
             if audio and console_running():
                 applied = apply_audio_now()
@@ -457,7 +750,7 @@ def run_gtk():
             hidden = " others hidden." if only else " others left visible."
             self.status.set_text(apply_message(self.choice, audio, applied, mic)
                                  + f" Player one: {primary_label(primary)}."
-                                 + hidden)
+                                 + hidden + others)
 
         def on_queue_tiles(self, _button):
             ok, text = queue_couch_tiles()
@@ -496,66 +789,142 @@ def run_tk():
     import tkinter as tk
     from tkinter import ttk
 
-    root = tk.Tk()
+    root = tk.Tk(className="io.cachyos.CachyConsole")
     root.title(APP_NAME)
-    root.minsize(520, 680)
+    root.minsize(600, 560)
     var = tk.StringVar()
     audio_var = tk.StringVar()
     input_var = tk.StringVar()
-    status = tk.StringVar()
-    frame = ttk.Frame(root, padding=16)
-    frame.pack(fill="both", expand=True)
-    ttk.Label(frame, text=f"{APP_NAME} — which display should console mode use?",
-              font=("", 12, "bold")).pack(anchor="w")
-    ttk.Label(frame, text=HINT, wraplength=460, justify="left").pack(
-        anchor="w", pady=(4, 12))
-    radios = ttk.Frame(frame)
-    radios.pack(fill="both", expand=True)
-    ttk.Label(frame, text="Audio output", font=("", 12, "bold")).pack(
-        anchor="w", pady=(8, 0))
-    ttk.Label(frame, text=AUDIO_HINT, wraplength=460, justify="left").pack(
-        anchor="w", pady=(4, 8))
-    audio_radios = ttk.Frame(frame)
-    audio_radios.pack(fill="both", expand=True)
-    ttk.Label(frame, text="Microphone", font=("", 12, "bold")).pack(
-        anchor="w", pady=(8, 0))
-    ttk.Label(frame, text=INPUT_HINT, wraplength=460, justify="left").pack(
-        anchor="w", pady=(4, 8))
-    input_radios = ttk.Frame(frame)
-    input_radios.pack(fill="both", expand=True)
     primary_var = tk.StringVar()
-    ttk.Label(frame, text="Player one", font=("", 12, "bold")).pack(
-        anchor="w", pady=(8, 0))
-    ttk.Label(frame, text=PRIMARY_HINT, wraplength=460, justify="left").pack(
-        anchor="w", pady=(4, 8))
-    primary_radios = ttk.Frame(frame)
-    primary_radios.pack(fill="both", expand=True)
-    for kind, label in pads.CHOICES:
-        ttk.Radiobutton(primary_radios, text=label, value=kind,
-                        variable=primary_var).pack(anchor="w", pady=2)
     only_var = tk.BooleanVar()
-    ttk.Checkbutton(frame, text="Hide other controllers",
-                    variable=only_var).pack(anchor="w", pady=(8, 0))
-    ttk.Label(frame, text=ONLY_HINT, wraplength=460, justify="left").pack(
-        anchor="w", pady=(4, 8))
+    fps_var, filter_var, overlay_var = tk.StringVar(), tk.StringVar(), tk.BooleanVar()
+    status = tk.StringVar()
+    fps_labels, filter_labels = dict(FPS_CHOICES), dict(FILTER_CHOICES)
+    variables = {}
+
+    outer = ttk.Frame(root, padding=12)
+    outer.pack(fill="both", expand=True)
+    # Tabs across the top, one subject each; Save below them saves every tab.
+    notebook = ttk.Notebook(outer)
+    notebook.pack(fill="both", expand=True)
+    pages = {}
+    for tab, title in TABS:
+        page = ttk.Frame(notebook, padding=12)
+        notebook.add(page, text=title)
+        pages[tab] = page
+
+    def heading(page, text):
+        ttk.Label(page, text=text, font=("", 11, "bold")).pack(anchor="w", pady=(8, 2))
+
+    def hint(page, text):
+        ttk.Label(page, text=text, wraplength=540, justify="left").pack(anchor="w", pady=(0, 6))
+
+    def row(page, text, widget_factory):
+        line = ttk.Frame(page)
+        line.pack(fill="x", pady=2)
+        ttk.Label(line, text=text).pack(side="left")
+        widget_factory(line).pack(side="right")
+
+    def value_of(label, choices):
+        return next((value for value, text in choices if text == label), "")
+
+    def settings(page, tab, skip=(), only=None):
+        for title, group in groups_for(tab):
+            if title in skip or (only and title not in only):
+                continue
+            heading(page, title)
+            for s in group:
+                if s.kind == "bool":
+                    v = tk.BooleanVar()
+                    ttk.Checkbutton(page, text=s.label, variable=v).pack(anchor="w", pady=1)
+                elif s.kind == "choice":
+                    v = tk.StringVar()
+                    row(page, s.label, lambda parent, v=v, s=s: ttk.Combobox(
+                        parent, textvariable=v, state="readonly", width=36,
+                        values=[t for _, t in s.choices]))
+                else:
+                    v = tk.StringVar()
+                    row(page, s.label, lambda parent, v=v: ttk.Entry(
+                        parent, textvariable=v, width=38))
+                variables[s.key] = (s, v)
+
+    page = pages["video"]
+    heading(page, "Which display console mode uses")
+    hint(page, HINT)
+    radios = ttk.Frame(page)
+    radios.pack(fill="x")
+    settings(page, "video")
+
+    page = pages["audio"]
+    heading(page, "Audio output")
+    hint(page, AUDIO_HINT)
+    audio_radios = ttk.Frame(page)
+    audio_radios.pack(fill="x")
+    heading(page, "Microphone")
+    hint(page, INPUT_HINT)
+    input_radios = ttk.Frame(page)
+    input_radios.pack(fill="x")
+    settings(page, "audio")
+
+    page = pages["controllers"]
+    heading(page, "Player one")
+    hint(page, PRIMARY_HINT)
+    for kind, label in pads.CHOICES:
+        ttk.Radiobutton(page, text=label, value=kind, variable=primary_var).pack(anchor="w", pady=1)
+    ttk.Checkbutton(page, text="Hide other controllers", variable=only_var).pack(anchor="w", pady=(6, 0))
+    settings(page, "controllers")
+
+    page = pages["performance"]
+    heading(page, "Performance")
+    hint(page, PERF_HINT)
+    row(page, "Frame limit", lambda parent: ttk.Combobox(
+        parent, textvariable=fps_var, state="readonly", values=[t for _, t in FPS_CHOICES]))
+    row(page, "Upscaling", lambda parent: ttk.Combobox(
+        parent, textvariable=filter_var, state="readonly", values=[t for _, t in FILTER_CHOICES]))
+    ttk.Checkbutton(page, text=OVERLAY_LABEL, variable=overlay_var).pack(anchor="w", pady=(6, 0))
+
+    settings(pages["tv"], "tv")
+
+    page = pages["steam"]
+    settings(page, "steam", skip=("Advanced",))
+    heading(page, "Library tiles")
+    hint(page, TILES_HINT)
+
+    def on_queue_tiles():
+        ok, text = queue_couch_tiles()
+        line = text.splitlines()[-1] if text else ""
+        status.set(line or ("queued" if ok else "could not queue tiles"))
+
+    ttk.Button(page, text="Add Discord and Spotify to the library",
+               command=on_queue_tiles).pack(anchor="w")
+    settings(page, "steam", only=("Advanced",))
 
     def reload():
         primary_var.set(saved_primary())
         only_var.set(saved_primary_only())
-        for child in radios.winfo_children():
-            child.destroy()
-        for child in audio_radios.winfo_children():
-            child.destroy()
-        for child in input_radios.winfo_children():
-            child.destroy()
+        fps, upscale, overlay = saved_perf()
+        fps_var.set(fps_labels[fps])
+        filter_var.set(filter_labels[upscale])
+        overlay_var.set(overlay)
+        values = load_all()
+        for key, (s, v) in variables.items():
+            if s.kind == "bool":
+                v.set(is_active(values[key]))
+            elif s.kind == "choice":
+                v.set(dict(s.choices)[values[key]])
+            else:
+                v.set(values[key])
+        for frame in (radios, audio_radios, input_radios):
+            for child in frame.winfo_children():
+                child.destroy()
         rows, saved = snapshot()
         audio_rows, saved_audio = snapshot_audio()
         input_rows, saved_input = snapshot_input()
         if saved:
             var.set(saved)
-            for row in rows:
-                if ccd.connectors_match(row["connector"], saved):
-                    var.set(row["connector"])
+            for r in rows:
+                if ccd.connectors_match(r["connector"], saved):
+                    var.set(r["connector"])
                     break
             extra = " Console mode is running on the previous display." if console_running() else ""
             audio = f" Audio: {saved_audio}." if saved_audio else ""
@@ -568,36 +937,28 @@ def run_tk():
         input_var.set(saved_input or "")
         if not rows:
             ttk.Label(radios, text="No displays detected.").pack(anchor="w")
-        else:
-            for row in rows:
-                text = f"{row['connector']}  —  {row['model']}  ({row['mode']})"
-                ttk.Radiobutton(radios, text=text, value=row["connector"],
-                                variable=var).pack(anchor="w", pady=2)
+        for r in rows:
+            ttk.Radiobutton(radios, text=f"{r['connector']}  —  {r['model']}  ({r['mode']})",
+                            value=r["connector"], variable=var).pack(anchor="w", pady=1)
         if not audio_rows:
             ttk.Label(audio_radios, text="No audio devices detected.").pack(anchor="w")
-        else:
-            for row in audio_rows:
-                text = f"{row['label']}  ({row['detail']})"
-                ttk.Radiobutton(audio_radios, text=text, value=row["id"],
-                                variable=audio_var).pack(anchor="w", pady=2)
+        for r in audio_rows:
+            ttk.Radiobutton(audio_radios, text=f"{r['label']}  ({r['detail']})",
+                            value=r["id"], variable=audio_var).pack(anchor="w", pady=1)
         # Always offered, so there is a way back to not touching input.
         ttk.Radiobutton(input_radios, text=DEFAULT_INPUT_LABEL, value="",
-                        variable=input_var).pack(anchor="w", pady=2)
-        for row in input_rows:
-            text = f"{row['label']}  ({row['detail']})"
-            ttk.Radiobutton(input_radios, text=text, value=row["id"],
-                            variable=input_var).pack(anchor="w", pady=2)
+                        variable=input_var).pack(anchor="w", pady=1)
+        for r in input_rows:
+            ttk.Radiobutton(input_radios, text=f"{r['label']}  ({r['detail']})",
+                            value=r["id"], variable=input_var).pack(anchor="w", pady=1)
 
     def on_save():
         connector = var.get().strip()
         if not connector:
+            notebook.select(pages["video"])
             status.set("Pick a display first.")
             return
-        model = ""
-        for row in snapshot()[0]:
-            if row["connector"] == connector:
-                model = row["model"]
-                break
+        model = next((r["model"] for r in snapshot()[0] if r["connector"] == connector), "")
         audio = audio_var.get().strip()
         mic = input_var.get().strip()
         save_connector(connector, model)
@@ -609,25 +970,29 @@ def run_tk():
         save_primary(primary)
         only = bool(only_var.get())
         save_primary_only(only)
+        save_perf(value_of(fps_var.get(), FPS_CHOICES),
+                  value_of(filter_var.get(), FILTER_CHOICES), bool(overlay_var.get()))
+        out = {}
+        for key, (s, v) in variables.items():
+            if s.kind == "bool":
+                out[key] = bool_value(s, bool(v.get()))
+            elif s.kind == "choice":
+                out[key] = value_of(v.get(), s.choices) or s.default
+            else:
+                out[key] = v.get()
+        others = save_all(out)
         applied = bool(audio and console_running() and apply_audio_now())
         reload()
         hidden = " others hidden." if only else " others left visible."
         status.set(apply_message(connector, audio, applied, mic)
-                   + f" Player one: {primary_label(primary)}." + hidden)
+                   + f" Player one: {primary_label(primary)}." + hidden + others)
 
-    def on_queue_tiles():
-        ok, text = queue_couch_tiles()
-        line = text.splitlines()[-1] if text else ""
-        status.set(line or ("queued" if ok else "could not queue tiles"))
-
-    ttk.Label(frame, textvariable=status, wraplength=460, justify="left").pack(
+    ttk.Label(outer, textvariable=status, wraplength=560, justify="left").pack(
         anchor="w", pady=(8, 8))
-    btns = ttk.Frame(frame)
+    btns = ttk.Frame(outer)
     btns.pack(fill="x")
-    ttk.Button(btns, text="Add library tiles", command=on_queue_tiles).pack(
-        side="left")
-    ttk.Button(btns, text="Refresh", command=reload).pack(side="right")
-    ttk.Button(btns, text="Save", command=on_save).pack(side="right", padx=8)
+    ttk.Button(btns, text="Save", command=on_save).pack(side="right")
+    ttk.Button(btns, text="Refresh", command=reload).pack(side="right", padx=8)
     reload()
     root.mainloop()
     return 0

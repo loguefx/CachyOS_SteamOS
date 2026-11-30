@@ -530,6 +530,12 @@ class XlibProps:
                        for name in ("_NET_CLIENT_LIST", "_NET_ACTIVE_WINDOW",
                                     "_NET_WM_NAME", "WM_CLASS")}
 
+    def close(self):
+        """Drop the display connection (used while waiting for the session)."""
+        if self._dpy:
+            self._x.XCloseDisplay(self._c.c_void_p(self._dpy))
+            self._dpy = None
+
     def _get(self, window, atom):
         """(format, raw bytes, item count) of a property, or None."""
         c = self._c
@@ -699,6 +705,11 @@ class Session:
         """
         if not self.display or self.display.lower() == "auto" or self.display.isdigit():
             return False
+        if self._has():
+            return True
+        return self.wake()
+
+    def _has(self):
         try:
             res = subprocess.run(
                 [self.helper, "has", self.display],
@@ -706,6 +717,45 @@ class Session:
         except (OSError, subprocess.TimeoutExpired):
             return False
         return res.returncode == 0
+
+    # Between two tries at waking the screen. The engage loop asks again every
+    # few seconds while Big Picture is up, and a projector should not be sent a
+    # power-on every few seconds while it is warming up from the last one.
+    WAKE_RETRY = 60.0
+
+    def wake(self):
+        """Switch the saved screen on, or power it on, and say so (SCREEN_WAKE).
+
+        The helper does the work and decides what applies: the output switched
+        on in KWin, PJLink for a projector on the network, HDMI-CEC through an
+        adapter. Leaving console mode undoes what it did.
+        """
+        last = getattr(self, "_woke_at", None)
+        if last is not None and time.monotonic() - last < self.WAKE_RETRY:
+            return False
+        self._woke_at = time.monotonic()
+        # Why it could not be woken, in the helper's words, for the notification.
+        self.wake_error = ""
+        if self.dry_run:
+            log(f"would wake {self.display}")
+            return False
+        notify("Turning on the TV", f"Console mode is switching {self.display} on.")
+        try:
+            res = subprocess.run([self.helper, "screen-wake", self.display],
+                                 capture_output=True, text=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            log(f"waking {self.display} took too long")
+            return False
+        detail = (res.stdout + res.stderr).strip()
+        if detail:
+            log(detail)
+        if res.returncode == 0 and self._has():
+            return True
+        for line in reversed(res.stderr.strip().splitlines()):
+            if line.startswith("cachy-console-display: ") and "PJLink:" not in line:
+                self.wake_error = line[len("cachy-console-display: "):]
+                break
+        return False
 
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a
@@ -933,6 +983,10 @@ def keycap_has_bit(text, bit):
     if idx >= len(words):
         return False
     return bool(words[-(idx + 1)] & (1 << off))
+
+
+# Seconds after a session ends in which a guide press is not a request for one.
+GUIDE_QUIET_AFTER_SESSION = 3.0
 
 
 class DoublePress:
@@ -1298,13 +1352,24 @@ def main():
         display = "" if (not raw or raw.lower() == "auto" or raw.isdigit()) else raw
 
     bpm_re = re.compile(args.bpm_pattern, re.I)
-    ensure_session_env()
-    xprop = window_source()
 
-    if xprop.active_window() is None and not xprop.client_list():
-        log("cannot read X11 windows. Is DISPLAY/XAUTHORITY set? "
-            "(a systemd --user service inherits them from the session)")
-        return 1
+    # At login the service can start a moment before Xwayland and the session
+    # environment are up. Failing straight away worked -- systemd restarted it
+    # 5s later -- but left a "Failed" unit in the journal on every boot, which
+    # reads like a real fault. Wait a little for the display first.
+    wait_until = time.monotonic() + float(os.environ.get("CACHY_X11_WAIT", "20"))
+    while True:
+        ensure_session_env()
+        xprop = window_source()
+        if xprop.active_window() is not None or xprop.client_list():
+            break
+        if hasattr(xprop, "close"):
+            xprop.close()
+        if time.monotonic() >= wait_until:
+            log("cannot read X11 windows. Is DISPLAY/XAUTHORITY set? "
+                "(a systemd --user service inherits them from the session)")
+            return 1
+        time.sleep(1)
 
     if args.discover:
         try:
@@ -1387,6 +1452,7 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
     # Cachy Console. Wait until Big Picture has actually gone away, then treat
     # the next appearance as a real request.
     awaiting_bpm_clear = False
+    guide_quiet_until = 0.0
     # When the /proc scan for a gamescope started by hand is next due. Ours is
     # followed from STARTING, so the scan only finds sessions nothing is waiting
     # on, and at five polls a second it was the watcher's largest cost.
@@ -1409,9 +1475,20 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             # Console mode counts as busy as well as a game on the desktop: the
             # dialog would open on the desk, behind whatever is on the TV.
             kernel.check(now(), in_session=state != IDLE)
+        if state in (GAME, STARTING):
+            # Read and thrown away. Inside a session the Steam button opens the
+            # Steam menu and Quick Access, and unread presses queue up in the
+            # controller's event buffers; read all at once when the session
+            # ended, two of them were a "double press" -- and leaving console
+            # mode started it again, half a second later.
+            guide.double_pressed(now())
         if state == GAME:
             if not session.running():
                 log("console mode ended -> bringing the desktop Steam client back.")
+                # And a moment where no press counts at all: the controller is
+                # handed back to the desktop Steam starting up, and what it
+                # reports while that happens is not someone asking for a session.
+                guide_quiet_until = now() + GUIDE_QUIET_AFTER_SESSION
                 if hasattr(session, "restore_audio"):
                     session.restore_audio()
                 session.relaunch_desktop_steam()
@@ -1454,6 +1531,8 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             else:
                 kinds = present_kinds(xprop, bpm_re)
                 guide_hit = guide.double_pressed(now())
+                if now() < guide_quiet_until:
+                    guide_hit = False
                 if awaiting_bpm_clear:
                     if "bigpicture" in kinds:
                         stand_down("awaiting-clear",
@@ -1523,13 +1602,22 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                     # press -- which is worth saying, because the alternative
                     # reading of the same screen is that it went to the wrong one.
                     if not session.connected():
-                        stand_down(
-                            "disconnected",
-                            f"{session.display} is off or unplugged, so Big "
-                            f"Picture is staying on the desktop rather than "
-                            f"opening on another screen. Turn it on and console "
-                            f"mode moves there on its own.",
-                            headline=f"Console mode is waiting for {session.display}")
+                        # A wake that was tried and failed says why, and what to
+                        # change; that is the useful thing to see from the couch.
+                        why = getattr(session, "wake_error", "")
+                        if why:
+                            stand_down(
+                                "wake-failed",
+                                f"{why} Big Picture is staying on the desktop.",
+                                headline=f"Could not turn on {session.display}")
+                        else:
+                            stand_down(
+                                "disconnected",
+                                f"{session.display} is off or unplugged, so Big "
+                                f"Picture is staying on the desktop rather than "
+                                f"opening on another screen. Turn it on and console "
+                                f"mode moves there on its own.",
+                                headline=f"Console mode is waiting for {session.display}")
                         sleep(args.interval * 5)
                         continue
 

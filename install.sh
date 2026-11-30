@@ -80,7 +80,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-audio cachy-console-exit cachy-console-shortcut \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
-            cachy-console-prompt cachy-console-compat; do
+            cachy-console-prompt cachy-console-compat cachy-console-splash; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done
@@ -115,6 +115,8 @@ done
 install -m755 "$SRC/bin/steamos-session-select" \
     "$EXTEST_INIT_DIR/steamos-session-select"
 printf '  %s -> %s\n' "steamos-session-select" "$EXTEST_INIT_DIR"
+# Programs only console mode's gamescope finds first on its PATH.
+install -Dm755 "$SRC/share/session-bin/mangoapp" "$EXTEST_INIT_DIR/session-bin/mangoapp"
 
 if (( extest_built )); then
     printf '  %s -> %s\n' "extest guard" "$EXTEST_INIT_DIR"
@@ -127,14 +129,21 @@ mkdir -p "$APP_DIR"
 install -m644 "$SRC/share/applications/cachy-console.desktop" "$APP_DIR/"
 install -m644 "$SRC/share/applications/cachy-console-settings.desktop" "$APP_DIR/"
 # Plasma's app menu uses a PATH without ~/.local/bin, so TryExec would hide
-# the picker unless these point at the files we just installed.
-sed -i "s|^Exec=cachy-console$|Exec=$BIN_DIR/cachy-console|" \
-    "$APP_DIR/cachy-console.desktop"
-sed -i "s|^Exec=cachy-console settings$|Exec=$BIN_DIR/cachy-console settings|" \
-    "$APP_DIR/cachy-console-settings.desktop"
-sed -i "s|^TryExec=cachy-console-settings$|TryExec=$BIN_DIR/cachy-console-settings|" \
-    "$APP_DIR/cachy-console-settings.desktop"
+# the picker unless these point at the files we just installed. Every Exec,
+# the right-click actions' included.
+sed -i -E "s#^(Try)?Exec=cachy-console#\1Exec=$BIN_DIR/cachy-console#" \
+    "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop"
+# The old Exit Console Mode entry, from before Power → Switch to Desktop worked.
+rm -f "$APP_DIR/cachy-console-exit.desktop"
 printf '  %s -> %s\n' "desktop entries" "$APP_DIR"
+
+ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+install -Dm644 "$SRC/share/icons/cachy-console.svg" "$ICON_DIR/cachy-console.svg"
+printf '  %s -> %s\n' "icon" "$ICON_DIR"
+# Menus notice new entries by themselves; these only make it immediate.
+have update-desktop-database && update-desktop-database -q "$APP_DIR" 2>/dev/null || true
+have gtk-update-icon-cache && [[ -f "${ICON_DIR%/scalable/apps}/index.theme" ]] \
+    && gtk-update-icon-cache -q "${ICON_DIR%/scalable/apps}" 2>/dev/null || true
 
 # Plasma often does not copy DISPLAY/XAUTHORITY into systemd --user. This
 # autostart does it on both GNOME and KDE after the session is up.
@@ -206,6 +215,34 @@ elif [[ ! -x "$USB_HELPER" ]] || ! grep -q "subject.user == \"$USER\"" "$USB_RUL
     else
         say "  skipped. Player one is still reordered; the others stay connected."
         say "  Install later by running ./install.sh again."
+    fi
+fi
+
+# A USB-CEC adapter is a serial port only root and uucp may open, so without
+# this rule console mode can see the adapter but not use it to wake the TV.
+CEC_RULE=/etc/udev/rules.d/60-cachy-console-cec.rules
+# In place already: from the package, or this exact rule from an earlier run.
+cec_rule_current() {
+    [[ -e /usr/lib/udev/rules.d/60-cachy-console-cec.rules ]] \
+        || cmp -s "$SRC/share/root/60-cachy-console-cec.rules" "$CEC_RULE"
+}
+if ! cec_rule_current; then
+    say
+    say "== HDMI-CEC adapters =="
+    say "  With a USB-CEC adapter (Pulse-Eight), console mode turns the TV or"
+    say "  projector on and off over HDMI-CEC (HDMI Link, Anynet+, SimpLink)."
+    say "  Letting you use the adapter without being root needs one rule, once."
+    read -rp "  Install it with sudo? [Y/n] " reply
+    if [[ "${reply,,}" != n* ]]; then
+        if sudo install -D -m644 "$SRC/share/root/60-cachy-console-cec.rules" "$CEC_RULE" \
+                && sudo udevadm control --reload \
+                && sudo udevadm trigger --subsystem-match=tty --action=change; then
+            say "  installed. A Pulse-Eight adapter works as soon as it is plugged in."
+        else
+            warn "could not install the CEC rule; an adapter will need root to use."
+        fi
+    else
+        say "  skipped. Install later by running ./install.sh again."
     fi
 fi
 
