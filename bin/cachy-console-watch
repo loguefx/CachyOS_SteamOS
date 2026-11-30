@@ -530,6 +530,12 @@ class XlibProps:
                        for name in ("_NET_CLIENT_LIST", "_NET_ACTIVE_WINDOW",
                                     "_NET_WM_NAME", "WM_CLASS")}
 
+    def close(self):
+        """Drop the display connection (used while waiting for the session)."""
+        if self._dpy:
+            self._x.XCloseDisplay(self._c.c_void_p(self._dpy))
+            self._dpy = None
+
     def _get(self, window, atom):
         """(format, raw bytes, item count) of a property, or None."""
         c = self._c
@@ -1346,13 +1352,24 @@ def main():
         display = "" if (not raw or raw.lower() == "auto" or raw.isdigit()) else raw
 
     bpm_re = re.compile(args.bpm_pattern, re.I)
-    ensure_session_env()
-    xprop = window_source()
 
-    if xprop.active_window() is None and not xprop.client_list():
-        log("cannot read X11 windows. Is DISPLAY/XAUTHORITY set? "
-            "(a systemd --user service inherits them from the session)")
-        return 1
+    # At login the service can start a moment before Xwayland and the session
+    # environment are up. Failing straight away worked -- systemd restarted it
+    # 5s later -- but left a "Failed" unit in the journal on every boot, which
+    # reads like a real fault. Wait a little for the display first.
+    wait_until = time.monotonic() + float(os.environ.get("CACHY_X11_WAIT", "20"))
+    while True:
+        ensure_session_env()
+        xprop = window_source()
+        if xprop.active_window() is not None or xprop.client_list():
+            break
+        if hasattr(xprop, "close"):
+            xprop.close()
+        if time.monotonic() >= wait_until:
+            log("cannot read X11 windows. Is DISPLAY/XAUTHORITY set? "
+                "(a systemd --user service inherits them from the session)")
+            return 1
+        time.sleep(1)
 
     if args.discover:
         try:

@@ -843,6 +843,79 @@ check("and the controller is read all through the session, so nothing queues up"
       all(t in g.read_on for t in (3.0, 4.0, 5.0)), True)
 
 print()
+print("starting before the desktop is up:")
+# At login the service can start before Xwayland has any windows. It used to
+# exit at once and leave a "Failed" unit on every boot; it now waits.
+
+
+class LateXprop:
+    """No windows for the first `empty` openings of the display."""
+
+    opened = 0
+    closed = 0
+
+    def __init__(self, empty):
+        LateXprop.opened += 1
+        self.ready = LateXprop.opened > empty
+
+    def active_window(self):
+        return "1" if self.ready else None
+
+    def client_list(self):
+        return ["1"] if self.ready else []
+
+    def close(self):
+        LateXprop.closed += 1
+
+
+def startup(empty, wait):
+    """main()'s exit code, and how many displays were opened and closed.
+
+    --discover is stubbed to stop as soon as the display check is passed."""
+    LateXprop.opened = LateXprop.closed = 0
+    clock = [0.0]
+
+    def tick():
+        clock[0] += 1.0
+        return clock[0]
+
+    def stop(*_a, **_k):
+        raise SystemExit(0)
+
+    names = ("window_source", "ensure_session_env", "read_config", "discover")
+    saved = {n: getattr(pw, n) for n in names}
+    saved_time = (pw.time.sleep, pw.time.monotonic)
+    saved_argv, saved_env = sys.argv, os.environ.get("CACHY_X11_WAIT")
+    pw.window_source = lambda: LateXprop(empty)
+    pw.ensure_session_env = lambda: None
+    pw.read_config = lambda: {}
+    pw.discover = stop
+    pw.time.sleep, pw.time.monotonic = (lambda _s: None), tick
+    sys.argv = ["cachy-console-watch", "--discover"]
+    os.environ["CACHY_X11_WAIT"] = str(wait)
+    try:
+        try:
+            code = pw.main()
+        except SystemExit as e:
+            code = e.code
+        return code, LateXprop.opened, LateXprop.closed
+    finally:
+        for n, v in saved.items():
+            setattr(pw, n, v)
+        pw.time.sleep, pw.time.monotonic = saved_time
+        sys.argv = saved_argv
+        if saved_env is None:
+            os.environ.pop("CACHY_X11_WAIT", None)
+        else:
+            os.environ["CACHY_X11_WAIT"] = saved_env
+
+
+check("a desktop that shows up a few seconds late is waited for",
+      startup(empty=3, wait=20), (0, 4, 3))
+check("one that never does still fails, so systemd can restart it",
+      startup(empty=999, wait=5)[0], 1)
+
+print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")
     sys.exit(1)
