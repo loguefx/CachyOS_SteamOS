@@ -979,6 +979,10 @@ def keycap_has_bit(text, bit):
     return bool(words[-(idx + 1)] & (1 << off))
 
 
+# Seconds after a session ends in which a guide press is not a request for one.
+GUIDE_QUIET_AFTER_SESSION = 3.0
+
+
 class DoublePress:
     """Two edges inside `window` seconds, ignoring the same press seen twice."""
 
@@ -1431,6 +1435,7 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
     # Cachy Console. Wait until Big Picture has actually gone away, then treat
     # the next appearance as a real request.
     awaiting_bpm_clear = False
+    guide_quiet_until = 0.0
     # When the /proc scan for a gamescope started by hand is next due. Ours is
     # followed from STARTING, so the scan only finds sessions nothing is waiting
     # on, and at five polls a second it was the watcher's largest cost.
@@ -1453,9 +1458,20 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             # Console mode counts as busy as well as a game on the desktop: the
             # dialog would open on the desk, behind whatever is on the TV.
             kernel.check(now(), in_session=state != IDLE)
+        if state in (GAME, STARTING):
+            # Read and thrown away. Inside a session the Steam button opens the
+            # Steam menu and Quick Access, and unread presses queue up in the
+            # controller's event buffers; read all at once when the session
+            # ended, two of them were a "double press" -- and leaving console
+            # mode started it again, half a second later.
+            guide.double_pressed(now())
         if state == GAME:
             if not session.running():
                 log("console mode ended -> bringing the desktop Steam client back.")
+                # And a moment where no press counts at all: the controller is
+                # handed back to the desktop Steam starting up, and what it
+                # reports while that happens is not someone asking for a session.
+                guide_quiet_until = now() + GUIDE_QUIET_AFTER_SESSION
                 if hasattr(session, "restore_audio"):
                     session.restore_audio()
                 session.relaunch_desktop_steam()
@@ -1498,6 +1514,8 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             else:
                 kinds = present_kinds(xprop, bpm_re)
                 guide_hit = guide.double_pressed(now())
+                if now() < guide_quiet_until:
+                    guide_hit = False
                 if awaiting_bpm_clear:
                     if "bigpicture" in kinds:
                         stand_down("awaiting-clear",

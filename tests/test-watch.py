@@ -810,6 +810,39 @@ check("and called a PS5 controller", pw.friendly_name(list(_found.values())[0]),
       "PS5 controller")
 
 print()
+print("leaving console mode does not start it again:")
+
+
+class RecordingGuide(FakeGuide):
+    """Double presses on the given ticks, and a note of every tick it was read."""
+
+    def __init__(self, ticks):
+        super().__init__(ticks)
+        self.read_on = []
+
+    def double_pressed(self, now):
+        self.read_on.append(now)
+        return super().double_pressed(now)
+
+
+# Pressed at tick 2, up at 3, gone at 6. The press at 7 is what the controller
+# had queued from presses inside the session (the Steam menu, Quick Access); the
+# one at 12 is someone asking for console mode again.
+g = RecordingGuide({2, 7, 12})
+started_at = []
+_real_start = FakeSession.start
+FakeSession.start = lambda self: (started_at.append(self.clock), _real_start(self))[1]
+try:
+    s = run_session([DESKTOP] * 16, guide=g, lifetime=3)
+finally:
+    FakeSession.start = _real_start
+check("a press read the moment a session ends is not a request for another, and "
+      "one a few seconds later still is",
+      started_at, [2, 12])
+check("and the controller is read all through the session, so nothing queues up",
+      all(t in g.read_on for t in (3.0, 4.0, 5.0)), True)
+
+print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")
     sys.exit(1)

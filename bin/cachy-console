@@ -1073,7 +1073,30 @@ def exit_status(returncode):
 
 # gamescope's child. Starts Big Picture inside the session once the desktop
 # client has gone, which start_console is asking it to do at the same time.
+# The first thing on the television, before anything below has happened: a
+# "Starting Steam" screen that closes itself when Big Picture appears. Without
+# it the screen sat black for the whole of the desktop client quitting and the
+# new one starting, which looked like the press had done nothing.
+def start_splash():
+    splash = sibling(f"{NAME}-splash")
+    if not splash:
+        return None
+    name = CFG.get("DISPLAY_MODEL") or CFG["DISPLAY"]
+    # The model as KDE names it is the maker twice over ("Optoma Corporation
+    # Optoma UHD"); the last part is what is printed on the front of it.
+    if " " in name:
+        words = name.split()
+        half = len(words) // 2
+        if half and words[half:half * 2] and words[0] == words[half]:
+            name = " ".join(words[half:])
+        elif len(words) > 2 and words[1] in ("Corporation", "Electronics", "Inc.", "Co.,"):
+            name = " ".join(words[2:])
+    return spawn([splash, "--name", name], stdin=DEVNULL, stdout=DEVNULL,
+                 stderr=sys.stderr)
+
+
 def steam_in_session():
+    start_splash()
     # A second client started while the first still owns the IPC socket never
     # becomes one: it hands its arguments to the running client and exits, which
     # here would end the session and open Big Picture on the desktop instead.
