@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""`cachy-console version` and `cachy-console report`.
+
+The version has to be right in three places that do not share code: a checkout
+(VERSION plus git), an install (the file install.sh or the package writes) and
+the release PKGBUILD. The report has to leave secrets and the home folder out,
+since its whole purpose is to be posted in a public issue.
+
+Runs against a throwaway HOME, so no real config is read and nothing starts.
+"""
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+WRAPPER = os.path.join(ROOT, "bin", "cachy-console")
+
+FAILURES = []
+
+
+def check(label, got, want):
+    ok = got == want
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
+    if not ok:
+        print(f"        got  = {got!r}")
+        print(f"        want = {want!r}")
+        FAILURES.append(label)
+
+
+def cli(home, *args, wrapper=WRAPPER, env_extra=None):
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("XDG_CONFIG", "CACHY_CONSOLE"))}
+    env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"))
+    env.update(env_extra or {})
+    return subprocess.run([sys.executable, wrapper, *args], env=env,
+                          stdin=subprocess.DEVNULL, capture_output=True,
+                          text=True, timeout=300)
+
+
+with open(os.path.join(ROOT, "VERSION")) as fh:
+    VERSION = fh.read().strip()
+
+print("version:")
+check("VERSION is a plain x.y.z", bool(re.fullmatch(r"\d+\.\d+\.\d+", VERSION)), True)
+with open(os.path.join(ROOT, "packaging", "cachyos", "PKGBUILD")) as fh:
+    pkgver = re.search(r"(?m)^pkgver=(\S+)", fh.read()).group(1)
+check("the release PKGBUILD builds the version VERSION names", pkgver, VERSION)
+
+with tempfile.TemporaryDirectory() as home:
+    for flag in ("--version", "-V", "version"):
+        res = cli(home, flag)
+        check(f"`{flag}` names the checkout's version and exits 0",
+              (res.returncode, res.stdout.startswith(f"cachy-console {VERSION}")),
+              (0, True))
+
+    # An install has no VERSION or .git next to it; it reads the lib file.
+    inst = os.path.join(home, "inst")
+    os.makedirs(os.path.join(inst, "bin"))
+    os.makedirs(os.path.join(inst, "lib"))
+    copy = os.path.join(inst, "bin", "cachy-console")
+    shutil.copy(WRAPPER, copy)
+    with open(os.path.join(inst, "lib", "version"), "w") as fh:
+        fh.write("9.8.7+r42.abc1234\n")
+    res = cli(home, "version", wrapper=copy,
+              env_extra={"CACHY_CONSOLE_LIB": os.path.join(inst, "lib")})
+    check("an install reports the version file it was given",
+          res.stdout.strip(), "cachy-console 9.8.7+r42.abc1234")
+
+print()
+print("report:")
+with tempfile.TemporaryDirectory() as home:
+    conf = os.path.join(home, ".config", "cachy-console")
+    os.makedirs(conf)
+    with open(os.path.join(conf, "config"), "w") as fh:
+        fh.write("DISPLAY=HDMI-A-1\n"
+                 "SCREEN_PJLINK=192.0.2.10\n"
+                 "SCREEN_PJLINK_PASSWORD=hunter2\n"
+                 f"SOME_PATH={home}/games\n")
+    out = os.path.join(home, "report.txt")
+    res = cli(home, "report", out)
+    check("report exits 0 and says where it saved",
+          (res.returncode, f"Saved {out}" in res.stdout), (0, True))
+    text = open(out).read() if os.path.exists(out) else ""
+    check("a password never reaches the file", "hunter2" in text, False)
+    check("and its line says it was removed",
+          "SCREEN_PJLINK_PASSWORD=<removed>" in text, True)
+    check("ordinary settings are kept", "DISPLAY=HDMI-A-1" in text, True)
+    check("the home folder is written as ~", home in text, False)
+    check("every section is there",
+          [s for s in ("version", "system", "packages", "config", "status",
+                       "services", "journal (this boot)")
+           if f"===== {s} =====" not in text], [])
+
+print()
+if FAILURES:
+    print(f"{len(FAILURES)} failure(s)")
+    sys.exit(1)
+print("all version and report tests passed")

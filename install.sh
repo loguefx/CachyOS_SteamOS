@@ -117,6 +117,12 @@ install -m755 "$SRC/bin/steamos-session-select" \
 printf '  %s -> %s\n' "steamos-session-select" "$EXTEST_INIT_DIR"
 # Programs only console mode's gamescope finds first on its PATH.
 install -Dm755 "$SRC/share/session-bin/mangoapp" "$EXTEST_INIT_DIR/session-bin/mangoapp"
+# What `cachy-console version` reports once installed, where no .git is near.
+ver="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
+if git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+    ver+="+r$(git -C "$SRC" rev-list --count HEAD).$(git -C "$SRC" rev-parse --short HEAD)"
+fi
+printf '%s\n' "$ver" > "$EXTEST_INIT_DIR/version"
 
 if (( extest_built )); then
     printf '  %s -> %s\n' "extest guard" "$EXTEST_INIT_DIR"

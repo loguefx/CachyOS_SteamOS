@@ -18,6 +18,7 @@ import atexit
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -47,6 +48,8 @@ back out of, not a different way to boot the machine.
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    enable services, pick a display, queue couch tiles
   cachy-console restart-steam  bring the desktop Steam client back
+  cachy-console report       save a bug report (status, versions, recent logs) to a file
+  cachy-console version      which version is installed (also --version)
   cachy-console help
 
 Options:
@@ -2320,6 +2323,7 @@ def status():
     problems = warnings = 0
 
     say("== system ==")
+    row("version", version())
     row("session", os.environ.get("XDG_SESSION_TYPE") or "unknown")
     row("desktop", os.environ.get("XDG_CURRENT_DESKTOP") or "unknown")
     row("config", CONFIG_FILE if os.access(CONFIG_FILE, os.R_OK)
@@ -2632,10 +2636,143 @@ def hide_controllers():
 
 # ---- main ---------------------------------------------------------------
 
+# ---- version and bug reports ----------------------------------------------
+
+
+def version():
+    """Like 0.1.0+r71.b9d4578: the release, then the commit it was built from.
+
+    A checkout answers for itself, so running bin/ from the repo never reports
+    whatever happens to be installed. An install reads the file install.sh or
+    the package wrote, since there is no .git next to it.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.realpath(SELF)))
+    try:
+        with open(os.path.join(root, "VERSION")) as fh:
+            base = fh.read().strip()
+    except OSError:
+        base = ""
+    if base:
+        git = run(["git", "-C", root, "rev-list", "--count", "HEAD"],
+                  stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
+        short = run(["git", "-C", root, "rev-parse", "--short", "HEAD"],
+                    stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
+        if git and git.returncode == 0 and short and short.returncode == 0:
+            return f"{base}+r{git.stdout.strip()}.{short.stdout.strip()}"
+        return base
+    for d in (os.environ.get("CACHY_CONSOLE_LIB")
+              or os.path.expanduser("~/.local/lib/cachy-console"),
+              "/usr/lib/cachy-console"):
+        try:
+            with open(os.path.join(d, "version")) as fh:
+                found = fh.read().strip()
+        except OSError:
+            continue
+        if found:
+            return found
+    return "unknown"
+
+
+# Settings whose values never belong in a file someone posts in an issue.
+SECRET_WORDS = ("PASSWORD", "TOKEN", "SECRET", "KEY")
+
+
+def report(args):
+    """Everything a bug report needs, in one text file, with secrets removed."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = next((a for a in args if not a.startswith("-")), "")
+    path = os.path.abspath(os.path.expanduser(
+        target or f"~/cachy-console-report-{stamp}.txt"))
+    home = os.path.expanduser("~")
+    host = os.uname().nodename
+    parts = []
+
+    def section(title, text):
+        parts.append(f"===== {title} =====\n{(text or '').rstrip()}\n")
+
+    def capture(argv, timeout=30):
+        try:
+            res = subprocess.run(argv, stdin=DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 timeout=timeout)
+            return res.stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"(could not run {argv[0]}: {e})"
+
+    say(f"Collecting a report into {path} ...")
+    section("version", version())
+    os_name = ""
+    try:
+        with open("/etc/os-release") as fh:
+            for line in fh:
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    section("system", f"{os_name}\nkernel {os.uname().release}\n"
+            f"session {os.environ.get('XDG_SESSION_TYPE', '?')} / "
+            f"{os.environ.get('XDG_CURRENT_DESKTOP', '?')}")
+    pkgs = ("gamescope", "steam", "mangohud", "kwin", "plasma-workspace",
+            "libkscreen", "mesa", "vulkan-radeon", "vulkan-intel",
+            "nvidia-utils", "libcec", "python", "python-gobject", "gtk3")
+    installed = [l for l in capture(["pacman", "-Q", *pkgs]).splitlines()
+                 if "was not found" not in l]
+    section("packages", "\n".join(installed))
+    gpus = [l for l in capture(["lspci"]).splitlines()
+            if any(k in l for k in ("VGA", "3D controller", "Display controller"))]
+    section("gpu", "\n".join(gpus) or "(lspci gave nothing)")
+
+    config = []
+    try:
+        with open(CONFIG_FILE) as fh:
+            for line in fh:
+                key = line.split("=", 1)[0].strip().upper()
+                if "=" in line and any(w in key for w in SECRET_WORDS):
+                    line = line.split("=", 1)[0] + "=<removed>\n"
+                config.append(line.rstrip("\n"))
+    except OSError:
+        config.append("(no config file)")
+    section("config", "\n".join(config))
+
+    me = [sys.executable, SELF]
+    section("status", capture([*me, "status"]))
+    section("displays", capture([HELPER_DISPLAY, "list"]))
+    section("controllers", capture([HELPER_DISPLAY, "controllers"]))
+    section("services", capture(
+        ["systemctl", "--user", "status", "--no-pager", "-n", "0",
+         f"{NAME}-watch.service", f"{NAME}-audio.service"]))
+    # gamescope and Steam inherit the watcher's output, so a session started
+    # from the controller is in this journal too.
+    section("journal (this boot)", capture(
+        ["journalctl", "--user", "-b", "--no-pager", "-n", "600",
+         "-u", f"{NAME}-watch.service", "-u", f"{NAME}-audio.service"]))
+    section("journal (previous boot)", capture(
+        ["journalctl", "--user", "-b", "-1", "--no-pager", "-n", "200",
+         "-u", f"{NAME}-watch.service"]))
+
+    text = "\n".join(parts).replace(home, "~")
+    if host:
+        # Only the journal's host column: a computer called "steam" or "tv"
+        # must not take every other mention of the word with it.
+        text = re.sub(r"(?m)^(\w{3} [ \d]\d [\d:]{8}) " + re.escape(host) + " ",
+                      r"\1 <host> ", text)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+    except OSError as e:
+        warn(f"could not write {path}: {e}")
+        return 1
+    say(f"Saved {path}")
+    say("Passwords in the config are removed and your home folder and computer")
+    say("name are replaced, but read it before posting it anywhere.")
+    return 0
+
+
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky", "screen"))
+                      "decky", "screen", "version", "report"))
 
 
 def exec_helper(name, args=()):
@@ -2654,6 +2791,9 @@ def main(argv):
         if a in ("-h", "--help", "help") and not chosen:
             print(USAGE)
             return 0
+        if a in ("-V", "--version") and not chosen:
+            print(f"{NAME} {version()}")
+            return 0
         # The first command word is the command; any later one is its argument
         # (`screen status` is the screen command, not the status report).
         if a in COMMANDS and not chosen:
@@ -2670,6 +2810,12 @@ def main(argv):
         else:
             args.append(a)
         i += 1
+
+    # Before looking for the helpers: a broken install is exactly when someone
+    # needs to say which version they have.
+    if command == "version":
+        print(f"{NAME} {version()}")
+        return 0
 
     load_config()
     HELPER_DISPLAY = find_helper(f"{NAME}-display")
@@ -2707,6 +2853,8 @@ def main(argv):
     if command == "restart-steam":
         restart_desktop_steam()
         return 0
+    if command == "report":
+        return report(args)
     # gamescope's child during a start; not something to run by hand.
     if command == "steam-in-session":
         steam_in_session()

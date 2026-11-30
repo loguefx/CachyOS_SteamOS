@@ -1,0 +1,53 @@
+# Configuration
+
+[← Back to the README](../README.md)
+
+Every setting in `~/.config/cachy-console/config`. Most of them are also in the **Cachy Console** window (search the app menu), which is the easier way to change them.
+
+`~/.config/cachy-console/config`, written by `cachy-console settings` and safe to
+edit by hand. `cachy-console setup` and `./install.sh` only update the display,
+VRR and HDR; they leave `AUDIO_NEVER_MUTE` and the rest as you set them.
+
+Every setting below is also in the **Cachy Console** window, in tabs:
+**Video** (the display, backend, HDR, VRR), **Audio** (output, microphone, which
+games are heard), **Controllers** (player one and the rest of input),
+**Performance**, **TV power**, and **Steam** (the Steam button, Decky, library
+tiles, extra gamescope arguments). Saving writes only what you changed, and restarts the Steam-button
+or audio service when you change a setting it reads, unless console mode is
+running, in which case that waits until you leave it.
+
+| Setting | Default | Meaning |
+| --- | --- | --- |
+| `DISPLAY` | *(required)* | Connector to use, e.g. `HDMI-1`. Never `auto` and never an index: if this display is off, console mode waits instead of using another screen |
+| `RESOLUTION` | `auto` | Follow the display's current setting, or force e.g. `1920x1080` |
+| `REFRESH` | `auto` | Follow the display's current setting, or force e.g. `120` |
+| `BACKEND` | `auto` | `auto` is gamescope's Wayland backend on KDE Plasma, placed on `DISPLAY` by a KWin script, and the SDL backend anywhere else. `sdl` forces the older nested X11 window. `wayland` asks for Wayland and says why when it cannot have it |
+| `VRR` | `on` | FreeSync / G-Sync inside console mode |
+| `HDR` | `auto` | `auto` follows the TV: HDR when it is on for that screen in Display Settings. `on` also switches it on for the screen while console mode runs, and back off after. `off` is always SDR. Needs the Wayland backend. Configs written before this have `HDR=off`; change it to `auto` |
+| `TRACKPAD_FIX` | `off` | Preload libextest so the trackpad is also a mouse on the desk. Off (the default) keeps the session cursor and the desktop cursor as two pointers. On only for a gamescope built without libeis |
+| `MOUSE_LAYOUT_APPS` | `Discord, Spotify` | Non-Steam shortcuts, by name or appid, that get a trackpad mouse layout on the Steam Controller unless you picked one. Empty turns it off |
+| `GRAB_CURSOR` | `on` | Hold gamescope in relative mouse mode, which is what makes a nested gamescope draw its own cursor and keeps the pointer in the session. Off hands the cursor back to the desktop, which draws one only while the desktop's pointer is over the session's window |
+| `SHARE_DESK` | `on` | Console mode's window never takes focus on the desktop, so someone at the desk keeps their mouse and keyboard while the controller drives the session. Off lets a desk keyboard and mouse into the session. KDE only |
+| `STEAM_BUTTON` | `on` | Let the Steam button open console mode |
+| `GUIDE_PRIMARY_ONLY` | `on` | Only the `PRIMARY_CONTROLLER` kind of pad starts console mode with a double guide press, so someone playing at the desk with their own gamepad cannot put it on the TV. Off lets any controller do it |
+| `RESTART_STEAM` | `on` | Start the desktop Steam client again when console mode ends, minimised to the tray, so the Steam button has a client to open Big Picture in next time |
+| `AUDIO_FOCUS` | `on` | Mute games you are not looking at |
+| `AUDIO_DEVICE` | *(follows display)* | HDMI monitor name (`Optoma UHD`) or device (`RODECaster Duo`). Kept until you change it in **Cachy Console** settings |
+| `AUDIO_NEVER_MUTE` | `Discord, Spotify` | Left audible even though Steam started it. Comma-separated names or appids. Read by the audio service, so restart it after editing |
+| `AUDIO_PIN_VOICE` | `on` | Hold those streams on `AUDIO_DEVICE` / `AUDIO_INPUT_DEVICE`, moving them back if the app sends them elsewhere. Only while a session is running, and only copies started inside it |
+| `AUDIO_INPUT_DEVICE` | *(session default)* | Microphone for console mode, e.g. `HyperX Cloud III S Wireless`. Empty leaves input alone |
+| `IGNORE_CONTROLLERS` | empty | Devices console mode should not treat as gamepads, as `0x31e3/0x1400`, comma separated. List them with `cachy-console controllers`. Hides them from Steam only; `cachy-console hide-controllers` hides them from games too |
+| `PRIMARY_CONTROLLER` | `steam` | Which controller is player one when several are connected: `steam`, `playstation`, `xbox`, `switch`, or `off` for Steam's own order. Also in Cachy Console |
+| `PRIMARY_ONLY` | `on` | Hide every other controller while that one is connected, so Big Picture and games only see player one. Off for local multiplayer. Needs the USB helper `./install.sh` can grant |
+| `STEAM_PAD_AS_XBOX` | `on` | Show games Steam's controller as an Xbox 360 pad (`045e:028e`) instead of Steam's own virtual pad (`28de:11ff`), which older games that only accept pads they know refuse — Dead Rising 2 among them. Off only for a game that needs to see the real Steam pad |
+| `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch). See them with `cachy-console compat` |
+| `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
+| `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
+| `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |
+| `SCREEN_WAKE` | `auto` | Wake the saved screen when console mode starts: switch its output on, then PJLink or HDMI-CEC if set up. `off` never touches it. See *Turning the TV on* below |
+| `SCREEN_PJLINK` | empty | A networked projector's address (`192.168.1.50`, or with `:port`), powered on and off with PJLink. `SCREEN_PJLINK_PASSWORD` if it has one |
+| `SCREEN_CEC` | `auto` | Use a USB-CEC adapter when one is plugged in (HDMI Link, Anynet+, SimpLink…). `off` never does |
+| `SCREEN_OFF_AFTER` | `on` | Afterwards, put back what console mode turned on. `off` switches the output off but leaves the screen's power alone |
+| `SCREEN_WAKE_WAIT` | `60` | Seconds to wait for a screen powered on over PJLink or CEC to appear |
+| `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
+| `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |

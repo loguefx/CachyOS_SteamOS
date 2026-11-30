@@ -62,6 +62,13 @@ install -Dm644 "$SRC/share/root/50-cachy-console-usb-system.rules" \
 
 install -Dm644 "$SRC/share/extest-init/cachy-extest-init.c" \
     "$ROOT/share/cachy-console/cachy-extest-init.c"
+# What `cachy-console version` reports once installed, where no .git is near.
+ver="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
+if git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
+    ver+="+r$(git -C "$SRC" rev-list --count HEAD).$(git -C "$SRC" rev-parse --short HEAD)"
+fi
+mkdir -p "$ROOT/lib/cachy-console"
+printf '%s\n' "$ver" > "$ROOT/lib/cachy-console/version"
 # Under the package's own name: cachy-console-git from the AUR, cachy-console
 # from a release build.
 install -Dm644 "$SRC/LICENSE" "$DESTDIR/usr/share/licenses/${PKGNAME:-cachy-console-git}/LICENSE"
