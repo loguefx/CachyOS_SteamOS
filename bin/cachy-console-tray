@@ -1,0 +1,173 @@
+#!/usr/bin/env python3
+"""A tray icon on the desk while console mode is running on the TV.
+
+With two people using the PC, the one at the desk otherwise has no way to tell
+that the TV is in console mode, or to get the TV back without a controller.
+The icon says which screen it is on and for how long, and its menu leaves
+console mode (after asking, since that closes the game on the TV), opens the
+Cachy Console window or saves a bug report.
+
+    cachy-console-tray --screen "Optoma UHD" --owner PID
+
+Started by `cachy-console` once the session is up, and gone when PID (that
+start) exits, however it ends. It never takes focus or moves the pointer: an
+icon in the tray does neither until it is clicked.
+
+Needs python-gobject, gtk3 and libayatana-appindicator. Without them it says
+so once and exits, and console mode carries on without an icon.
+"""
+
+import argparse
+import os
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ICON = "cachy-console"
+FALLBACK_ICON = "input-gaming"
+
+
+def log(msg):
+    print(f"[cachy-console-tray] {msg}", file=sys.stderr, flush=True)
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def running_for(started):
+    minutes = int((time.monotonic() - started) // 60)
+    if minutes < 1:
+        return "Started just now"
+    if minutes < 60:
+        return f"Running for {minutes} min"
+    return f"Running for {minutes // 60} h {minutes % 60:02d} min"
+
+
+def cli(*args):
+    return [os.path.join(HERE, "cachy-console"), *args]
+
+
+def detached(argv):
+    try:
+        subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as e:
+        log(f"could not run {argv[0]}: {e}")
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--screen", default="the TV", help="the screen's name, for the menu")
+    ap.add_argument("--owner", type=int, default=0,
+                    help="exit when this process does (the console-mode start)")
+    args = ap.parse_args()
+
+    try:
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("AyatanaAppIndicator3", "0.1")
+        from gi.repository import AyatanaAppIndicator3 as AI, GLib, Gtk
+    except (ImportError, ValueError) as e:
+        log(f"no tray icon: {e} (install python-gobject and libayatana-appindicator)")
+        return 0
+
+    ok, _argv = Gtk.init_check(sys.argv)
+    if not ok:
+        log("no tray icon: cannot open the desktop's display")
+        return 0
+
+    started = time.monotonic()
+    icon = ICON if Gtk.IconTheme.get_default().has_icon(ICON) else FALLBACK_ICON
+    ind = AI.Indicator.new("cachy-console", icon,
+                           AI.IndicatorCategory.APPLICATION_STATUS)
+    ind.set_title(f"Console mode on {args.screen}")
+    ind.set_status(AI.IndicatorStatus.ACTIVE)
+
+    menu = Gtk.Menu()
+    header = Gtk.MenuItem(label=f"Console mode on {args.screen}")
+    header.set_sensitive(False)
+    elapsed = Gtk.MenuItem(label=running_for(started))
+    elapsed.set_sensitive(False)
+
+    def confirm_leave(_item):
+        dialog = Gtk.MessageDialog(
+            message_type=Gtk.MessageType.QUESTION,
+            buttons=Gtk.ButtonsType.NONE,
+            text=f"Leave console mode on {args.screen}?")
+        dialog.format_secondary_text(
+            "Whatever is being played on the TV closes, the same as Switch to "
+            "Desktop in the Steam menu.")
+        dialog.add_button("Keep playing", Gtk.ResponseType.CANCEL)
+        leave = dialog.add_button("Leave console mode", Gtk.ResponseType.OK)
+        leave.get_style_context().add_class("destructive-action")
+        dialog.set_default_response(Gtk.ResponseType.CANCEL)
+        dialog.set_title("Cachy Console")
+        answer = dialog.run()
+        dialog.destroy()
+        if answer == Gtk.ResponseType.OK:
+            detached(cli("exit"))
+
+    def save_report(item):
+        item.set_sensitive(False)
+        item.set_label("Saving a bug report…")
+
+        def done(pid, _status):
+            GLib.spawn_close_pid(pid)
+            item.set_label("Save a bug report")
+            item.set_sensitive(True)
+        try:
+            # report opens nothing itself; the window's button and this both
+            # open the file so it is read before it is posted.
+            pid, *_ = GLib.spawn_async(
+                ["/bin/sh", "-c",
+                 'out=$("$0" report) && f=$(printf "%s\\n" "$out" | sed -n "s/^Saved //p") '
+                 '&& [ -n "$f" ] && xdg-open "$f"', cli()[0]],
+                flags=GLib.SpawnFlags.DO_NOT_REAP_CHILD)
+            GLib.child_watch_add(GLib.PRIORITY_DEFAULT, pid, done)
+        except GLib.Error as e:
+            log(f"could not save a report: {e.message}")
+            done(0, 0)
+
+    items = [header, elapsed, Gtk.SeparatorMenuItem()]
+    for label, handler in (
+            ("Leave console mode…", confirm_leave),
+            ("Cachy Console settings", lambda _i: detached(cli("settings"))),
+            ("Save a bug report", save_report)):
+        item = Gtk.MenuItem(label=label)
+        item.connect("activate", handler)
+        items.append(item)
+    for item in items:
+        menu.append(item)
+    menu.show_all()
+    ind.set_menu(menu)
+
+    def tick():
+        if args.owner and not alive(args.owner):
+            Gtk.main_quit()
+            return False
+        elapsed.set_label(running_for(started))
+        return True
+
+    GLib.timeout_add_seconds(2, tick)
+    try:
+        gi.require_version("GLibUnix", "2.0")
+        from gi.repository import GLibUnix
+        signal_add = GLibUnix.signal_add
+    except (ImportError, ValueError):  # GLib older than 2.80
+        signal_add = GLib.unix_signal_add
+    for sig in (15, 1, 2):
+        signal_add(GLib.PRIORITY_DEFAULT, sig, Gtk.main_quit)
+    Gtk.main()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

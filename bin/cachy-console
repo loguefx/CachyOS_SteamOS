@@ -18,6 +18,7 @@ import atexit
 import fcntl
 import json
 import os
+import re
 import shlex
 import shutil
 import signal
@@ -47,6 +48,9 @@ back out of, not a different way to boot the machine.
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    enable services, pick a display, queue couch tiles
   cachy-console restart-steam  bring the desktop Steam client back
+  cachy-console report       save a bug report (status, versions, recent logs) to a file
+  cachy-console version      which version is installed (also --version)
+  cachy-console update       update to the latest release (--check only looks)
   cachy-console help
 
 Options:
@@ -85,6 +89,7 @@ CFG = {
     "PRIMARY_ONLY": "on",
     "STEAM_PAD_AS_XBOX": "on",
     "SHARE_DESK": "on",
+    "TRAY_ICON": "on",
     "GAME_FIXES": "on",
     "PERF_OVERLAY": "auto",
     "DECKY": "auto",
@@ -98,7 +103,9 @@ SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
                           "AUDIO_NEVER_MUTE", "AUDIO_PIN_VOICE", "MOUSE_LAYOUT_APPS",
                           # Waking the TV: read by cachy-console-display.
                           "SCREEN_WAKE", "SCREEN_PJLINK", "SCREEN_PJLINK_PASSWORD",
-                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT"))
+                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT",
+                          # Read by the Cachy Console window.
+                          "UPDATE_CHECK"))
 
 DRY_RUN = False
 DISPLAY_OVERRIDE = ""
@@ -1122,6 +1129,28 @@ def start_splash(connector):
     return proc
 
 
+def start_tray():
+    """The desk's tray icon for this session, or None where there is none."""
+    if not is_on(CFG["TRAY_ICON"]):
+        return None
+    tray = sibling(f"{NAME}-tray")
+    if not tray:
+        return None
+    proc = spawn([tray, "--screen", screen_name(), "--owner", str(os.getpid())],
+                 stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr,
+                 start_new_session=True)
+    atexit.register(stop_tray, proc)
+    return proc
+
+
+def stop_tray(proc):
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
 def stop_splash(proc):
     if proc is None:
         return
@@ -1702,6 +1731,7 @@ class Session:
         self.armed = False
         self.placed = False
         self.splash = None
+        self.tray = None
 
     # Whatever happens next -- a session that ran for hours, a gamescope that
     # never came up, or the desktop client refusing to quit -- the two things
@@ -1723,6 +1753,7 @@ class Session:
             except OSError:
                 pass
         stop_splash(self.splash)
+        stop_tray(self.tray)
         if self.placed:
             kwin_unplace()
         unshare_desk()
@@ -1918,6 +1949,7 @@ def start_console():
         for _ in range(250):
             if ok([helper_exit, "--running"], stdout=None):
                 run([HELPER_DISPLAY, "audio-route"], stdout=DEVNULL)
+                session.tray = start_tray()
                 break
             if session.gamescope.poll() is not None:
                 time.sleep(0.6)
@@ -2059,6 +2091,10 @@ STEAM_PAD_AS_XBOX={STEAM_PAD_AS_XBOX}
 # stay at the desk while the controller and its trackpad drive the session.
 # Off lets a keyboard and mouse at the desk be used in the session. KDE only.
 SHARE_DESK={SHARE_DESK}
+
+# A tray icon on the desk while console mode runs: which screen, for how long,
+# and a menu to leave console mode, open settings or save a bug report.
+TRAY_ICON={TRAY_ICON}
 
 # Apply known per-game controller fixes when console mode starts, to installed
 # games whose own input code ignores a controller console mode hands them
@@ -2320,6 +2356,7 @@ def status():
     problems = warnings = 0
 
     say("== system ==")
+    row("version", version())
     row("session", os.environ.get("XDG_SESSION_TYPE") or "unknown")
     row("desktop", os.environ.get("XDG_CURRENT_DESKTOP") or "unknown")
     row("config", CONFIG_FILE if os.access(CONFIG_FILE, os.R_OK)
@@ -2632,10 +2669,292 @@ def hide_controllers():
 
 # ---- main ---------------------------------------------------------------
 
+# ---- version and bug reports ----------------------------------------------
+
+
+def version():
+    """Like 0.1.0+r71.b9d4578: the release, then the commit it was built from.
+
+    A checkout answers for itself, so running bin/ from the repo never reports
+    whatever happens to be installed. An install reads the file install.sh or
+    the package wrote, since there is no .git next to it.
+    """
+    root = os.path.dirname(os.path.dirname(os.path.realpath(SELF)))
+    try:
+        with open(os.path.join(root, "VERSION")) as fh:
+            base = fh.read().strip()
+    except OSError:
+        base = ""
+    if base:
+        git = run(["git", "-C", root, "rev-list", "--count", "HEAD"],
+                  stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
+        short = run(["git", "-C", root, "rev-parse", "--short", "HEAD"],
+                    stdout=subprocess.PIPE, stderr=DEVNULL, text=True)
+        if git and git.returncode == 0 and short and short.returncode == 0:
+            return f"{base}+r{git.stdout.strip()}.{short.stdout.strip()}"
+        return base
+    for d in (os.environ.get("CACHY_CONSOLE_LIB")
+              or os.path.expanduser("~/.local/lib/cachy-console"),
+              "/usr/lib/cachy-console"):
+        try:
+            with open(os.path.join(d, "version")) as fh:
+                found = fh.read().strip()
+        except OSError:
+            continue
+        if found:
+            return found
+    return "unknown"
+
+
+# ---- updates --------------------------------------------------------------
+#
+# Releases are git tags (v0.1.0) with a GitHub release on them. The check asks
+# GitHub's API for the latest one and nothing else: no identifiers are sent,
+# and it only runs when asked, or once a day from the Cachy Console window
+# when UPDATE_CHECK is on.
+
+RELEASES_URL = "https://api.github.com/repos/loguefx/CachyOS_SteamOS/releases/latest"
+
+
+def parse_version(text):
+    """(0, 1, 0) from 0.1.0, v0.1.0 or 0.1.0+r82.0c247d7; None if not one."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (text or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def latest_release():
+    """The newest release's version string, or "" when none is published.
+
+    Raises OSError when GitHub cannot be reached, so "no release" and "no
+    network" are never confused."""
+    import urllib.error
+    import urllib.request
+    url = os.environ.get("CACHY_CONSOLE_RELEASES_URL") or RELEASES_URL
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return ""
+        raise OSError(f"GitHub answered {e.code}") from e
+    except (urllib.error.URLError, ValueError) as e:
+        raise OSError(str(getattr(e, "reason", e))) from e
+    tag = str(data.get("tag_name") or "")
+    return tag[1:] if tag.startswith("v") else tag
+
+
+def install_source():
+    """("package" | "checkout" | "home" | "unknown", source folder or "")."""
+    here = os.path.realpath(SELF)
+    if here.startswith("/usr/"):
+        return "package", ""
+    root = os.path.dirname(os.path.dirname(here))
+    if os.path.isfile(os.path.join(root, "VERSION")):
+        return "checkout", root
+    for d in (os.environ.get("CACHY_CONSOLE_LIB")
+              or os.path.expanduser("~/.local/lib/cachy-console"),):
+        try:
+            with open(os.path.join(d, "source")) as fh:
+                src = fh.read().strip()
+        except OSError:
+            continue
+        if src and os.path.isdir(src):
+            return "home", src
+    return "unknown", ""
+
+
+def update_check():
+    """What the check found, as a dict the settings window can read too."""
+    current = version()
+    result = {"current": current, "latest": "", "newer": False, "error": ""}
+    try:
+        latest = latest_release()
+    except OSError as e:
+        result["error"] = f"could not reach GitHub: {e}"
+        return result
+    result["latest"] = latest
+    have, new = parse_version(current), parse_version(latest)
+    result["newer"] = bool(have and new and new > have)
+    return result
+
+
+def update_command(args):
+    check = update_check()
+    if "--json" in args:
+        print(json.dumps(check))
+        return 0
+    if check["error"]:
+        warn(check["error"])
+        return 1
+    if not check["latest"]:
+        say(f"{NAME} {check['current']}: no release has been published yet.")
+        return 0
+    if not check["newer"]:
+        say(f"{NAME} {check['current']} is up to date (latest release {check['latest']}).")
+        return 0
+    say(f"Version {check['latest']} is available (you have {check['current']}).")
+    if "--check" in args:
+        return 0
+
+    kind, src = install_source()
+    if kind == "package":
+        say("This copy came from a package, so update it with the rest of the system:")
+        say("  paru -Syu      (or: sudo pacman -Syu)")
+        return 1
+    if kind == "unknown":
+        say("Cannot tell where this copy was installed from. Install it again with:")
+        say("  bash <(curl -fsSL https://raw.githubusercontent.com/loguefx/"
+            "CachyOS_SteamOS/main/get.sh)")
+        return 1
+    if session_running():
+        say("Leave console mode first: updating restarts the Steam-button service.")
+        return 1
+
+    def git(*a):
+        return run(["git", "-C", src, *a], stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, text=True)
+
+    # Only a plain copy of main moves. A checkout on another branch, or with
+    # changes of its own, is someone's working copy, and is theirs to update.
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != "main":
+        say(f"{src} is on branch {branch or '?'}, not main, so it is left alone.")
+        say("Update it with git yourself, then run ./install.sh.")
+        return 1
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        say(f"{src} has changes of its own, so it is left alone.")
+        return 1
+    tag = f"v{check['latest']}"
+    say(f"Fetching {tag} into {src} ...")
+    for step in (("fetch", "--quiet", "--tags", "origin"),
+                 ("merge", "--ff-only", "--quiet", tag)):
+        res = git(*step)
+        if res.returncode != 0:
+            warn(f"git {step[0]} failed: {res.stdout.strip()}")
+            return 1
+    say("Installing ...")
+    res = run([os.path.join(src, "install.sh"), "--update"], stdin=DEVNULL)
+    if res.returncode != 0:
+        warn("install.sh did not finish; run it in a terminal to see why: "
+             f"{src}/install.sh")
+        return 1
+    say(f"Updated to {check['latest']}.")
+    return 0
+
+
+# Settings whose values never belong in a file someone posts in an issue.
+SECRET_WORDS = ("PASSWORD", "TOKEN", "SECRET", "KEY")
+
+
+def report(args):
+    """Everything a bug report needs, in one text file, with secrets removed."""
+    stamp = time.strftime("%Y%m%d-%H%M%S")
+    target = next((a for a in args if not a.startswith("-")), "")
+    path = os.path.abspath(os.path.expanduser(
+        target or f"~/cachy-console-report-{stamp}.txt"))
+    home = os.path.expanduser("~")
+    host = os.uname().nodename
+    parts = []
+
+    def section(title, text):
+        parts.append(f"===== {title} =====\n{(text or '').rstrip()}\n")
+
+    def capture(argv, timeout=30):
+        try:
+            res = subprocess.run(argv, stdin=DEVNULL, stdout=subprocess.PIPE,
+                                 stderr=subprocess.STDOUT, text=True,
+                                 timeout=timeout)
+            return res.stdout
+        except (OSError, subprocess.TimeoutExpired) as e:
+            return f"(could not run {argv[0]}: {e})"
+
+    say(f"Collecting a report into {path} ...")
+    section("version", version())
+    os_name = ""
+    try:
+        with open("/etc/os-release") as fh:
+            for line in fh:
+                if line.startswith("PRETTY_NAME="):
+                    os_name = line.split("=", 1)[1].strip().strip('"')
+    except OSError:
+        pass
+    section("system", f"{os_name}\nkernel {os.uname().release}\n"
+            f"session {os.environ.get('XDG_SESSION_TYPE', '?')} / "
+            f"{os.environ.get('XDG_CURRENT_DESKTOP', '?')}")
+    pkgs = ("gamescope", "steam", "mangohud", "kwin", "plasma-workspace",
+            "libkscreen", "mesa", "vulkan-radeon", "vulkan-intel",
+            "nvidia-utils", "libcec", "python", "python-gobject", "gtk3")
+    installed = [l for l in capture(["pacman", "-Q", *pkgs]).splitlines()
+                 if "was not found" not in l]
+    section("packages", "\n".join(installed))
+    gpus = [l for l in capture(["lspci"]).splitlines()
+            if any(k in l for k in ("VGA", "3D controller", "Display controller"))]
+    section("gpu", "\n".join(gpus) or "(lspci gave nothing)")
+
+    config = []
+    try:
+        with open(CONFIG_FILE) as fh:
+            for line in fh:
+                key = line.split("=", 1)[0].strip().upper()
+                if "=" in line and any(w in key for w in SECRET_WORDS):
+                    line = line.split("=", 1)[0] + "=<removed>\n"
+                config.append(line.rstrip("\n"))
+    except OSError:
+        config.append("(no config file)")
+    section("config", "\n".join(config))
+
+    me = [sys.executable, SELF]
+    section("status", capture([*me, "status"]))
+    section("displays", capture([HELPER_DISPLAY, "list"]))
+    section("controllers", capture([HELPER_DISPLAY, "controllers"]))
+    section("services", capture(
+        ["systemctl", "--user", "status", "--no-pager", "-n", "0",
+         f"{NAME}-watch.service", f"{NAME}-audio.service"]))
+    # A session started from the controller writes gamescope's and Steam's
+    # output here rather than to the journal; it is the first place to look.
+    session_log = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                               "cachy-console-session.log")
+    try:
+        with open(session_log, errors="replace") as fh:
+            lines = fh.read().splitlines()[-400:]
+        # gamescope colours its log; escape codes only get in the way in a file.
+        log_text = re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(lines))
+    except OSError:
+        log_text = "(no session log: console mode has not run since the last login)"
+    section("session log (last console mode run)", log_text)
+    section("journal (this boot)", capture(
+        ["journalctl", "--user", "-b", "--no-pager", "-n", "600",
+         "-u", f"{NAME}-watch.service", "-u", f"{NAME}-audio.service"]))
+    section("journal (previous boot)", capture(
+        ["journalctl", "--user", "-b", "-1", "--no-pager", "-n", "200",
+         "-u", f"{NAME}-watch.service"]))
+
+    text = "\n".join(parts).replace(home, "~")
+    if host:
+        # Only the journal's host column: a computer called "steam" or "tv"
+        # must not take every other mention of the word with it.
+        text = re.sub(r"(?m)^(\w{3} [ \d]\d [\d:]{8}) " + re.escape(host) + " ",
+                      r"\1 <host> ", text)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(text)
+    except OSError as e:
+        warn(f"could not write {path}: {e}")
+        return 1
+    say(f"Saved {path}")
+    say("Passwords in the config are removed and your home folder and computer")
+    say("name are replaced, but read it before posting it anywhere.")
+    return 0
+
+
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky", "screen"))
+                      "decky", "screen", "version", "report",
+                      "update"))
 
 
 def exec_helper(name, args=()):
@@ -2654,6 +2973,9 @@ def main(argv):
         if a in ("-h", "--help", "help") and not chosen:
             print(USAGE)
             return 0
+        if a in ("-V", "--version") and not chosen:
+            print(f"{NAME} {version()}")
+            return 0
         # The first command word is the command; any later one is its argument
         # (`screen status` is the screen command, not the status report).
         if a in COMMANDS and not chosen:
@@ -2670,6 +2992,12 @@ def main(argv):
         else:
             args.append(a)
         i += 1
+
+    # Before looking for the helpers: a broken install is exactly when someone
+    # needs to say which version they have.
+    if command == "version":
+        print(f"{NAME} {version()}")
+        return 0
 
     load_config()
     HELPER_DISPLAY = find_helper(f"{NAME}-display")
@@ -2707,6 +3035,10 @@ def main(argv):
     if command == "restart-steam":
         restart_desktop_steam()
         return 0
+    if command == "report":
+        return report(args)
+    if command == "update":
+        return update_command(args)
     # gamescope's child during a start; not something to run by hand.
     if command == "steam-in-session":
         steam_in_session()
