@@ -119,6 +119,7 @@ if command -v kreadconfig6 >/dev/null; then
 fi
 cat {state}/kscreen-hdr > {state}/hdr-during 2>/dev/null
 cat "$XDG_STATE_HOME/cachy-console/hdr-switched-on" > {state}/hdr-note-during 2>/dev/null
+cat {state}/kscreen-sdr > {state}/sdr-during 2>/dev/null || echo 200 > {state}/sdr-during
 if [[ -n "${{MANGOHUD_CONFIGFILE:-}}" ]]; then
     cat "$MANGOHUD_CONFIGFILE" > {state}/mangohud-during
 fi
@@ -158,6 +159,7 @@ state="$CACHY_TEST_STATE"
 if [[ "$1" == -j ]]; then
     hdr="$(cat "$state/kscreen-hdr" 2>/dev/null || echo off)"
     case "$hdr" in none) key="" ;; on) key='"hdr": true,' ;; *) key='"hdr": false,' ;; esac
+    key="$key \"sdr-brightness\": $(cat "$state/kscreen-sdr" 2>/dev/null || echo 200),"
     cat <<EOF
 {"outputs": [
  {"name": "DP-1", "connected": true, "enabled": true, "currentModeId": "1",
@@ -174,6 +176,7 @@ echo "kscreen-doctor $*" >> "$state/sequence"
 case "$1" in
     *.hdr.enable)  echo on > "$state/kscreen-hdr" ;;
     *.hdr.disable) echo off > "$state/kscreen-hdr" ;;
+    *.sdr-brightness.*) echo "${1##*.}" > "$state/kscreen-sdr" ;;
 esac
 """
 
@@ -848,6 +851,42 @@ res = subprocess.run([os.path.join(w.bin, "cachy-console"), "restore-hdr"],
 check("with no note it touches nothing",
       [c for c in w.read("sequence") if "hdr." in c],
       ["kscreen-doctor output.HDMI-A-1.hdr.disable"])
+w.clean()
+
+print()
+print("SDR brightness while console mode is HDR")
+w = World("DISPLAY=HDMI-A-1\nHDR=on\nSDR_BRIGHTNESS=150\n", wayland=True, hdr="off")
+w.started()
+check("the chosen brightness is used during an HDR session",
+      w.read("sdr-during"), ["150"])
+check("and the desktop's own value comes back afterwards, with no note left",
+      (w.read("kscreen-sdr"),
+       os.path.exists(os.path.join(w.dir, "xdgstate", "cachy-console",
+                                   "sdr-brightness-previous"))),
+      (["200"], False))
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=off\nSDR_BRIGHTNESS=150\n", wayland=True, hdr="on")
+w.started()
+check("an SDR session never touches it",
+      [c for c in w.read("sequence") if "sdr-brightness" in c], [])
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nHDR=on\n", wayland=True, hdr="off")
+w.started()
+check("auto leaves Plasma's value alone",
+      [c for c in w.read("sequence") if "sdr-brightness" in c], [])
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\n", wayland=True, hdr="off")
+w.write(os.path.join(w.state, "kscreen-sdr"), "150")
+note = os.path.join(w.dir, "xdgstate", "cachy-console", "sdr-brightness-previous")
+os.makedirs(os.path.dirname(note))
+w.write(note, "HDMI-A-1 200")
+subprocess.run([os.path.join(w.bin, "cachy-console"), "restore-hdr"],
+               capture_output=True, text=True, timeout=60, env=w.env())
+check("a dead session's brightness is put back by the cleanup",
+      (w.read("kscreen-sdr"), os.path.exists(note)), (["200"], False))
 w.clean()
 
 # HDR the user turned on in Plasma is theirs: no note, so nothing is undone.

@@ -681,6 +681,27 @@ def in_own_scope(argv):
             "--", *argv]
 
 
+class ResumeDetector:
+    """Notices the PC waking from sleep, once per wake.
+
+    CLOCK_MONOTONIC stops while the machine is suspended and CLOCK_BOOTTIME
+    does not, so the gap between them grows by exactly the time spent asleep.
+    No D-Bus subscription to keep alive, and nothing missed if a poll is late.
+    """
+
+    def __init__(self, mono=time.monotonic,
+                 boot=lambda: time.clock_gettime(time.CLOCK_BOOTTIME),
+                 threshold=5.0):
+        self.mono, self.boot, self.threshold = mono, boot, threshold
+        self.gap = boot() - mono()
+
+    def resumed(self):
+        gap = self.boot() - self.mono()
+        woke = gap - self.gap > self.threshold
+        self.gap = gap
+        return woke
+
+
 class Session:
     """Starts and tracks the console-mode gamescope session."""
 
@@ -757,6 +778,23 @@ class Session:
                 break
         return False
 
+    def wake_screen(self):
+        """Wake the TV again after the PC slept in console mode.
+
+        The TV or projector saw no signal while the PC was asleep and went to
+        standby; nothing else would bring it back, since console mode only
+        wakes it when a session starts."""
+        # The screen this session was started on (start() refreshed it then).
+        display = self.display
+        if self.dry_run or not self.helper or not display:
+            return
+        try:
+            subprocess.Popen([self.helper, "screen-wake", display],
+                             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        except OSError as exc:
+            log(f"could not run {self.helper}: {exc}")
+
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a
         # dead session cannot pin us in GAME forever.
@@ -788,9 +826,12 @@ class Session:
             argv = [self.console]
             if self.display_locked:
                 argv.extend(["--display", self.display])
+            # The moment the start was asked for, so the session log's
+            # [timing] lines count from the button press.
             self._proc = subprocess.Popen(
                 in_own_scope(argv),
                 stdin=subprocess.DEVNULL,
+                env=dict(os.environ, CACHY_CONSOLE_T0=str(time.time())),
                 stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
         except OSError as exc:
             log(f"could not run {self.console}: {exc}")
@@ -1481,7 +1522,14 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                 announce(headline, message)
             last_standdown = reason
 
+    resume = ResumeDetector()
     while not stopping["now"]:
+        if resume.resumed():
+            if state == GAME and session.running():
+                log("the PC woke from sleep in console mode -> waking the TV again.")
+                session.wake_screen()
+            else:
+                log("the PC woke from sleep.")
         if kernel:
             # Console mode counts as busy as well as a game on the desktop: the
             # dialog would open on the desk, behind whatever is on the TV.

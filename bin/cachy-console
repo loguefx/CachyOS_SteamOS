@@ -52,6 +52,7 @@ back out of, not a different way to boot the machine.
   cachy-console version      which version is installed (also --version)
   cachy-console update       update to the latest release (--check only looks)
   cachy-console cpu-power on|off|status  CPU watts in the performance overlay
+  cachy-console realtime on|off|status   realtime scheduling for gamescope
   cachy-console help
 
 Options:
@@ -79,6 +80,7 @@ CFG = {
     "REFRESH": "auto",
     "BACKEND": "auto",
     "HDR": "auto",
+    "SDR_BRIGHTNESS": "auto",
     "VRR": "on",
     "TRACKPAD_FIX": "off",
     "GRAB_CURSOR": "on",
@@ -526,6 +528,22 @@ def refuse_if_game_running():
             "Quit the game first, or set CACHY_CONSOLE_FORCE=1 to override.")
 
 
+# ---- start-up timing ------------------------------------------------------
+#
+# Each step of a start prints how long after the button press it happened, to
+# the session log, so a slow start can be taken apart instead of guessed at:
+# "grep timing $XDG_RUNTIME_DIR/cachy-console-session.log". The watcher stamps
+# the press; a start from the menu or a terminal stamps itself.
+
+def mark(event):
+    try:
+        t0 = float(os.environ.get("CACHY_CONSOLE_T0", ""))
+    except ValueError:
+        t0 = time.time()
+        os.environ["CACHY_CONSOLE_T0"] = str(t0)
+    print(f"[timing] +{time.time() - t0:5.2f}s  {event}", file=sys.stderr, flush=True)
+
+
 def stop_steam():
     if not steam_running():
         return
@@ -533,12 +551,14 @@ def stop_steam():
     leave_big_picture()
 
     say("Closing the running Steam client…")
+    mark("asking the desktop Steam client to quit")
     if not ok(["steam", "-shutdown"]):
         ok(["pkill", "-x", "steam"])
     # Polled finely because Big Picture cannot start until this returns, and a
     # one-second poll was up to a second of the start spent on nothing.
     for _ in range(300):
         if not steam_running():
+            mark("desktop Steam client gone")
             return
         time.sleep(0.1)
     warn("Steam ignored the shutdown request; killing it.")
@@ -877,8 +897,76 @@ def prepare_hdr():
         restore_hdr()
 
 
+# ---- SDR brightness while console mode is HDR ------------------------------
+#
+# In HDR, everything that is not HDR -- Big Picture's menus, most games -- is
+# shown at Plasma's "SDR brightness" for that screen. SDR_BRIGHTNESS (100 to
+# 1000 nits) sets it for console mode alone: the desktop's value is noted, in
+# the same crash-safe way as HDR itself, and put back when the session ends.
+
+SDR_NOTE = os.path.join(os.path.dirname(HDR_NOTE), "sdr-brightness-previous")
+
+
+def sdr_wanted():
+    raw = (CFG.get("SDR_BRIGHTNESS") or "auto").strip().lower()
+    return int(raw) if raw.isdigit() and 100 <= int(raw) <= 1000 else 0
+
+
+def kscreen_sdr(connector):
+    """The screen's SDR brightness in nits, or 0 when KWin does not say."""
+    _, text = output(["kscreen-doctor", "-j"])
+    try:
+        for o in json.loads(text).get("outputs", []):
+            if o.get("name") == connector:
+                return int(o.get("sdr-brightness") or 0)
+    except (ValueError, TypeError):
+        pass
+    return 0
+
+
+def set_kscreen_sdr(connector, nits):
+    return ok(["kscreen-doctor", f"output.{connector}.sdr-brightness.{nits}"])
+
+
+def prepare_sdr_brightness():
+    want = sdr_wanted()
+    if not want or BACKEND != "wayland" or not hdr_active():
+        return
+    connector = SCREEN.connector
+    before = kscreen_sdr(connector)
+    if not before or before == want:
+        return
+    # Noted first, so a session that dies still gets it put back.
+    try:
+        os.makedirs(os.path.dirname(SDR_NOTE), exist_ok=True)
+        with open(SDR_NOTE, "w") as fh:
+            fh.write(f"{connector} {before}\n")
+    except OSError:
+        return
+    if set_kscreen_sdr(connector, want):
+        say(f"SDR brightness {want} nits on {connector} while console mode runs "
+            f"(desktop: {before}).")
+    else:
+        restore_sdr_brightness()
+
+
+def restore_sdr_brightness():
+    """Put back the desktop's SDR brightness, if console mode changed it."""
+    try:
+        with open(SDR_NOTE) as fh:
+            connector, nits = fh.read().split()
+    except (OSError, ValueError):
+        return
+    if have("kscreen-doctor") and set_kscreen_sdr(connector, int(nits)):
+        try:
+            os.remove(SDR_NOTE)
+        except OSError:
+            pass
+
+
 def restore_hdr():
     global HDR_TURNED_ON
+    restore_sdr_brightness()
     if HDR_TURNED_ON:
         if kscreen_hdr(SCREEN.connector, False):
             say(f"HDR back off for {SCREEN.connector}.")
@@ -890,9 +978,12 @@ def restore_hdr():
 
 
 def restore_leftover_hdr():
-    """Switch off HDR a session that is no longer running left on."""
+    """Undo HDR and SDR brightness a session that is no longer running left."""
+    if session_running():
+        return
+    restore_sdr_brightness()
     connector = hdr_note()
-    if not connector or session_running():
+    if not connector:
         return
     if have("kscreen-doctor") and kscreen_hdr(connector, False):
         say(f"HDR back off for {connector}: the last console mode session did "
@@ -1240,6 +1331,7 @@ def steam_in_session():
     if steam_running():
         warn("the desktop Steam client never exited; not starting a second one")
         raise SystemExit(1)
+    mark("inside gamescope: desktop client gone")
     # The web helper outlives the client by a moment, holding the browser cache
     # the new client's helper is about to open. Waited on, briefly: an orphaned
     # helper that never exits must not keep console mode from starting.
@@ -1271,6 +1363,7 @@ def steam_in_session():
     preload = env.pop("CACHY_CONSOLE_PRELOAD", "")
     if preload:
         env["LD_PRELOAD"] = preload + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+    mark("starting Steam inside gamescope")
     status = exit_status(run(["steam", "-steamos3", "-gamepadui"], env=env).returncode)
     for helper in (pads, decky):
         if helper is not None:
@@ -1892,6 +1985,7 @@ def on_signal(signum, _frame):
 
 
 def start_console():
+    mark("console mode starting")
     if not have("steam"):
         die("Steam is not installed")
     if not have("gamescope"):
@@ -1987,11 +2081,13 @@ def start_console():
         if BACKEND == "wayland" and is_on(CFG["HDR"]):
             prepare_hdr()
             argv = gamescope_argv()
+        prepare_sdr_brightness()
         # gamescope first and the desktop client second, so the screen changes as
         # soon as the button is pressed instead of after Steam has finished
         # quitting -- measured here, that wait was 3.3s of the 10 it took Big
         # Picture to appear. Its child, steam-in-session, starts Big Picture once
         # the desktop client is gone.
+        mark("starting gamescope")
         session.gamescope = spawn(argv, stdin=DEVNULL, env=gamescope_env())
         if session.gamescope is None:
             die("could not start gamescope")
@@ -2056,6 +2152,11 @@ VRR={VRR}
 # Plasma's own HDR setting for that screen (System Settings → Display), which
 # the projector or TV's menu does not change. Needs the Wayland backend.
 HDR={HDR}
+
+# How bright everything that is not HDR (Steam's menus, most games) looks while
+# console mode is HDR, in nits (100-1000). "auto" leaves Plasma's own value for
+# that screen; a number is used for console mode only, then put back.
+SDR_BRIGHTNESS={SDR_BRIGHTNESS}
 
 # Preload extest so Steam's trackpad becomes a real mouse on the desk. Off,
 # because this gamescope already turns those XTEST calls into its own cursor,
@@ -2446,8 +2547,8 @@ def status():
         else:
             row("gamescope --rt", "unavailable")
             say("     gamescope cannot use realtime scheduling without CAP_SYS_NICE,")
-            say("     which costs you frame pacing under load. Grant it with:")
-            say(f"       sudo setcap CAP_SYS_NICE=eip {gamescope_path()}")
+            say("     which costs you frame pacing under load. Grant it, and keep it")
+            say(f"     across gamescope updates, with: {NAME} realtime on")
             warnings += 1
 
     if not modules_layout_changed():
@@ -2844,6 +2945,79 @@ def cpu_power_command(args):
     return 0 if (state == "on") == (want == "on") else 1
 
 
+# ---- realtime scheduling for gamescope -----------------------------------
+#
+# gamescope asks for realtime priority (--rt) so a busy CPU cannot delay a
+# frame. That needs CAP_SYS_NICE on its binary, which only root can grant, and
+# which every gamescope package update wipes. "on" grants it and adds a pacman
+# hook that grants it again after each update; "off" removes both.
+
+RT_HOOK = os.environ.get("CACHY_CONSOLE_RT_HOOK",
+                         "/etc/pacman.d/hooks/cachy-console-gamescope-rt.hook")
+
+# Root, with the binary as $1, the hook as $2 and its text as $3 (empty: off).
+RT_SCRIPT = r"""
+set -e
+if [ -n "$3" ]; then
+    setcap CAP_SYS_NICE=eip "$1"
+    mkdir -p "$(dirname "$2")"
+    printf '%s' "$3" > "$2"
+    chmod 644 "$2"
+else
+    setcap -r "$1" 2>/dev/null || true
+    rm -f "$2"
+fi
+"""
+
+
+def realtime_command(args):
+    want = next((a for a in args if a in ("on", "off", "status")), "status")
+    path = gamescope_path()
+    if not path:
+        die("gamescope is not installed")
+    path = os.path.realpath(path)
+    has = gamescope_has_rt()
+    hook = os.path.exists(RT_HOOK)
+    if want == "status":
+        say(f"gamescope realtime scheduling: {'on' if has else 'off'}"
+            + (" (re-granted after gamescope updates)" if has and hook else
+               " (an update to gamescope will remove it)" if has else ""))
+        if not has:
+            say(f"  {NAME} realtime on   grants it (asks for your password)")
+        return 0
+    if (want == "on") == has and (want == "on") == hook:
+        say("Already " + want + ".")
+        return 0
+    hook_text = ""
+    if want == "on":
+        hook_text = (
+            "# Written by `cachy-console realtime on`; removed by `... realtime off`.\n"
+            "# A gamescope update replaces its binary and drops CAP_SYS_NICE with\n"
+            "# it; this grants it again so console mode keeps realtime scheduling.\n"
+            "[Trigger]\nOperation = Install\nOperation = Upgrade\nType = Package\n"
+            "Target = gamescope*\n\n[Action]\n"
+            "Description = Letting gamescope use realtime scheduling (cachy-console)\n"
+            "When = PostTransaction\n"
+            f"Exec = /usr/bin/setcap CAP_SYS_NICE=eip {path}\n")
+    if DRY_RUN:
+        say(f"Would run setcap {'CAP_SYS_NICE=eip' if want == 'on' else '-r'} {path}"
+            f" and {'write' if want == 'on' else 'remove'} {RT_HOOK}")
+        if hook_text:
+            indent(hook_text, "  ")
+        return 0
+    if not have("pkexec"):
+        die("needs pkexec (polkit) to change gamescope's capabilities")
+    rc = run(["pkexec", "/bin/sh", "-c", RT_SCRIPT, "sh", path, RT_HOOK,
+              hook_text]).returncode
+    if rc != 0:
+        die(f"not changed (pkexec exited {rc})")
+    has = gamescope_has_rt()
+    say(f"gamescope realtime scheduling: {'on' if has else 'off'}.")
+    if has:
+        say("Console mode uses it from the next session.")
+    return 0 if has == (want == "on") else 1
+
+
 # ---- main ---------------------------------------------------------------
 
 # ---- version and bug reports ----------------------------------------------
@@ -3131,7 +3305,7 @@ COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
                       "decky", "screen", "version", "report",
-                      "update", "restore-hdr", "cpu-power"))
+                      "update", "restore-hdr", "cpu-power", "realtime"))
 
 
 def exec_helper(name, args=()):
@@ -3218,6 +3392,8 @@ def main(argv):
         return update_command(args)
     if command == "cpu-power":
         return cpu_power_command(args)
+    if command == "realtime":
+        return realtime_command(args)
     # The watcher runs this at login, for a session that died with HDR on.
     if command == "restore-hdr":
         restore_leftover_hdr()

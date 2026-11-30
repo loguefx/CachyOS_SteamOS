@@ -307,14 +307,14 @@ if have gamescope && ! getcap "$(command -v gamescope)" 2>/dev/null | grep -q ca
     say
     say "== realtime scheduling =="
     say "  gamescope can hold its frame pacing under load only with CAP_SYS_NICE."
-    say "  This needs root, and is the only part of the install that does."
-    ask "  Grant it now with sudo? [Y/n] "
+    say "  This needs root once; a pacman hook keeps it across gamescope updates."
+    ask "  Grant it now? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
-        sudo setcap CAP_SYS_NICE=eip "$(command -v gamescope)" &&
-            say "  granted." || warn "could not set the capability; carrying on without it."
+        "$BIN_DIR/cachy-console" realtime on ||
+            warn "could not set the capability; carrying on without it."
     else
-        say "  skipped. Grant it later with:"
-        say "    sudo setcap CAP_SYS_NICE=eip $(command -v gamescope)"
+        say "  skipped. Grant it later with:  cachy-console realtime on"
+        say "  (or Cachy Console → Performance)"
     fi
 fi
 

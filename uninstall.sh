@@ -83,6 +83,16 @@ else
 fi
 
 say
+if [[ -e /etc/pacman.d/hooks/cachy-console-gamescope-rt.hook ||
+      -e /etc/udev/rules.d/61-cachy-console-cpu-power.rules ]]; then
+    say
+    say "Realtime scheduling for gamescope or CPU power in the overlay is still on."
+    say "To take those out too:"
+    say "  sudo rm -f /etc/pacman.d/hooks/cachy-console-gamescope-rt.hook"
+    say "  sudo rm -f /etc/udev/rules.d/61-cachy-console-cpu-power.rules"
+    say "  sudo setcap -r /usr/bin/gamescope"
+fi
+
 say "Five things this cannot undo for you:"
 say "  - the USB helper that hides other controllers during a session. The"
 say "    AUR package removes its copy; a home install leaves:"

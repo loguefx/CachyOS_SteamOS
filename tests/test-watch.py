@@ -916,6 +916,23 @@ check("one that never does still fails, so systemd can restart it",
       startup(empty=999, wait=5)[0], 1)
 
 print()
+print("waking from sleep:")
+clock = {"mono": 100.0, "boot": 150.0}
+rd = pw.ResumeDetector(mono=lambda: clock["mono"], boot=lambda: clock["boot"])
+clock["mono"] += 1
+clock["boot"] += 1
+check("an ordinary poll is not a wake", rd.resumed(), False)
+clock["mono"] += 1
+clock["boot"] += 1 + 600  # ten minutes asleep: boottime ran, monotonic did not
+check("time asleep is noticed", rd.resumed(), True)
+clock["mono"] += 1
+clock["boot"] += 1
+check("once, not on every poll after it", rd.resumed(), False)
+clock["mono"] += 1
+clock["boot"] += 3
+check("a hiccup of a couple of seconds is not a wake", rd.resumed(), False)
+
+print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")
     sys.exit(1)

@@ -254,3 +254,22 @@ run `sudo ldconfig`, or check that `/dev/uinput` is writable.
 | --- | --- | --- |
 | `GRAB_CURSOR=off` | gamescope cursor, drawn only while the desktop pointer is over the window | one pointer: the desktop's |
 | `GRAB_CURSOR=on` | two pointers: trackpad in the session, mouse on the desk | one pointer: the trackpad moves the desk mouse |
+
+**Console mode takes a long time to start.** Every start writes how long each
+step took, counted from the button press, to the session log:
+
+```bash
+grep timing "$XDG_RUNTIME_DIR/cachy-console-session.log"
+```
+
+The desktop Steam client quitting and the new one starting inside gamescope
+are usually most of it. Attach those lines to an issue if one step looks
+wrong.
+
+**The TV stays dark after the PC wakes from sleep.** Steam's Power → Sleep
+works from console mode, and when the PC wakes the watcher turns the TV on
+again the way a start does (its output, PJLink or HDMI-CEC). A TV or projector
+in an Eco standby cannot be seen by the PC at all; set its standby to Active
+or Network. To wake the PC with a controller, its USB receiver has to be
+allowed to: `cat /sys/bus/usb/devices/*/power/wakeup` lists which are.
+

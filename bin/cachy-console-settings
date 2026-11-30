@@ -156,6 +156,15 @@ ALL_SETTINGS = (
                      "own HDR menu cannot turn it on. \"On in console mode only\" "
                      "switches HDR on for this screen when console mode starts and back "
                      "off when you leave. Needs the Wayland backend."),
+        Setting("SDR_BRIGHTNESS", "choice", "Menus and non-HDR games in HDR", "auto",
+                (("auto", "Plasma's brightness for this screen"),
+                 ("100", "100 nits (dim)"), ("150", "150 nits"),
+                 ("200", "200 nits"), ("250", "250 nits"), ("300", "300 nits"),
+                 ("400", "400 nits"), ("500", "500 nits (bright)")),
+                hint="Under HDR, Steam's menus and every game without HDR are shown "
+                     "at this brightness. Too dim or washed out? Change it here; it "
+                     "is used only while console mode is HDR, and the desktop keeps "
+                     "its own value. Projectors usually want 100-200."),
         Setting("VRR", "bool", "Variable refresh rate (FreeSync / G-Sync)", "on"),
         Setting("RESOLUTION", "text", "Resolution", "auto",
                 hint="auto follows the TV's current mode, or e.g. 1920x1080."),
@@ -465,24 +474,23 @@ def save_report():
                   "read it before posting it, then attach it to an issue.")
 
 
-def cpu_power():
-    """("on" | "off" | "none", sentence) from `cachy-console cpu-power status`."""
+def privilege_state(command):
+    """"on" | "off" | "none" from `cachy-console COMMAND status`, whose first
+    line reads "...: on (why)" or "...: off ..."."""
     try:
-        res = subprocess.run([os.path.join(HERE, "cachy-console"), "cpu-power", "status"],
+        res = subprocess.run([os.path.join(HERE, "cachy-console"), command, "status"],
                              capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
-        return "none", ""
+        return "none"
     first = res.stdout.splitlines()[0] if res.stdout else ""
-    # "CPU power in the overlay: off (why)"
-    state = first.split(":", 1)[1].split()[0] if ":" in first else "none"
-    why = first[first.find("(") + 1:first.rfind(")")] if "(" in first else ""
-    return state, why
+    words = first.split(":", 1)[1].split() if ":" in first else []
+    return words[0] if words and words[0] in ("on", "off", "none") else "none"
 
 
-def set_cpu_power(on):
+def set_privilege(command, on):
     """(ok, sentence). pkexec asks for the password in its own dialog."""
     try:
-        res = subprocess.run([os.path.join(HERE, "cachy-console"), "cpu-power",
+        res = subprocess.run([os.path.join(HERE, "cachy-console"), command,
                               "on" if on else "off"],
                              capture_output=True, text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
@@ -491,11 +499,26 @@ def set_cpu_power(on):
     return res.returncode == 0, " ".join(lines[-2:])
 
 
-CPU_POWER_HINT = (
-    "MangoHud shows CPU watts from the CPU's energy counter, which Linux lets "
-    "only root read: measuring power closely enough can reveal what a CPU is "
-    "working on. Allowing it lets your own user group read it. Worth it on a "
-    "PC that only you use; leave it off on a shared one.")
+# (command, heading, hint, {state: sentence}, button when on, button when off)
+PRIVILEGES = (
+    ("realtime", "Realtime scheduling for gamescope",
+     "Lets gamescope run at realtime priority, so a busy CPU cannot hold back a "
+     "frame: smoother frame pacing under load. Needs your password once; it is "
+     "kept across gamescope updates.",
+     {"on": "On: gamescope runs at realtime priority.",
+      "off": "Off: frames can be held back when the CPU is busy.",
+      "none": "gamescope is not installed."},
+     "Turn off", "Turn on…"),
+    ("cpu-power", "CPU power in the overlay",
+     "MangoHud shows CPU watts from the CPU's energy counter, which Linux lets "
+     "only root read: measuring power closely enough can reveal what a CPU is "
+     "working on. Allowing it lets your own user group read it. Worth it on a "
+     "PC that only you use; leave it off on a shared one.",
+     {"on": "Shown: the overlay reads CPU power.",
+      "off": "Not shown: the overlay says 0 W.",
+      "none": "This CPU has no energy counter to show."},
+     "Stop showing it", "Show CPU power…"),
+)
 
 
 UPDATE_CACHE = os.path.join(
@@ -684,18 +707,8 @@ def run_gtk():
             self._row(page, "Upscaling", self.filter_combo)
             self.overlay_check = Gtk.CheckButton(label=OVERLAY_LABEL)
             page.pack_start(self.overlay_check, False, False, 0)
-            self._heading(page, "CPU power in the overlay")
-            self._hint(page, CPU_POWER_HINT)
-            cpu_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-            self.cpu_label = Gtk.Label()
-            self.cpu_label.set_xalign(0)
-            self.cpu_label.set_line_wrap(True)
-            self.cpu_button = Gtk.Button()
-            self.cpu_button.connect("clicked", self.on_cpu_power)
-            cpu_row.pack_start(self.cpu_label, True, True, 0)
-            cpu_row.pack_end(self.cpu_button, False, False, 0)
-            page.pack_start(cpu_row, False, False, 0)
-            self.update_cpu_power()
+            for spec in PRIVILEGES:
+                self._privilege_row(page, *spec)
 
             self._settings(pages["tv"], "tv")
 
@@ -757,32 +770,41 @@ def run_gtk():
             self.update_hdr_label()
             self.check_for_update()
 
-        def update_cpu_power(self, message=""):
-            state, why = cpu_power()
-            self.cpu_state = state
-            text = {"on": "Shown: the overlay reads CPU power.",
-                    "off": "Not shown: the overlay says 0 W.",
-                    "none": "This CPU has no energy counter to show."}.get(state, why)
-            self.cpu_label.set_text((message + " " if message else "") + text)
-            self.cpu_button.set_label("Stop showing it" if state == "on"
-                                      else "Show CPU power…")
-            self.cpu_button.set_sensitive(state in ("on", "off"))
-
-        def on_cpu_power(self, _button):
+        def _privilege_row(self, page, command, title, hint, texts, when_on,
+                           when_off):
             import threading
-            self.cpu_button.set_sensitive(False)
-            self.cpu_label.set_text("Waiting for your password…")
-            want_on = self.cpu_state != "on"
+            self._heading(page, title)
+            self._hint(page, hint)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            label = Gtk.Label()
+            label.set_xalign(0)
+            label.set_line_wrap(True)
+            button = Gtk.Button()
+            row.pack_start(label, True, True, 0)
+            row.pack_end(button, False, False, 0)
+            page.pack_start(row, False, False, 0)
+            now = {"state": "none"}
 
-            def work():
-                ok, text = set_cpu_power(want_on)
-                GLib.idle_add(done, ok, text)
+            def refresh(message=""):
+                now["state"] = privilege_state(command)
+                label.set_text((message + " " if message else "")
+                               + texts.get(now["state"], ""))
+                button.set_label(when_on if now["state"] == "on" else when_off)
+                button.set_sensitive(now["state"] in ("on", "off"))
 
-            def done(ok, text):
-                self.update_cpu_power("" if ok else f"Not changed ({text}).")
-                return False
+            def clicked(_button):
+                button.set_sensitive(False)
+                label.set_text("Waiting for your password…")
+                want_on = now["state"] != "on"
 
-            threading.Thread(target=work, daemon=True).start()
+                def work():
+                    ok, text = set_privilege(command, want_on)
+                    GLib.idle_add(lambda: (refresh("" if ok else f"Not changed ({text})."),
+                                           False)[1])
+                threading.Thread(target=work, daemon=True).start()
+
+            button.connect("clicked", clicked)
+            refresh()
 
         def update_hdr_label(self):
             combo = self.setting_widgets["HDR"][1]
@@ -1210,40 +1232,39 @@ def run_tk():
     row(page, "Upscaling", lambda parent: ttk.Combobox(
         parent, textvariable=filter_var, state="readonly", values=[t for _, t in FILTER_CHOICES]))
     ttk.Checkbutton(page, text=OVERLAY_LABEL, variable=overlay_var).pack(anchor="w", pady=(6, 0))
-    heading(page, "CPU power in the overlay")
-    hint(page, CPU_POWER_HINT)
-    cpu_row = ttk.Frame(page)
-    cpu_row.pack(fill="x")
-    cpu_text = tk.StringVar()
-    ttk.Label(cpu_row, textvariable=cpu_text, wraplength=380, justify="left").pack(
-        side="left", fill="x", expand=True)
-    cpu_state = {"now": "none"}
-
-    def refresh_cpu(message=""):
-        state, why = cpu_power()
-        cpu_state["now"] = state
-        cpu_text.set((message + " " if message else "") + {
-            "on": "Shown: the overlay reads CPU power.",
-            "off": "Not shown: the overlay says 0 W.",
-            "none": "This CPU has no energy counter to show."}.get(state, why))
-        cpu_btn.config(text="Stop showing it" if state == "on" else "Show CPU power…")
-        cpu_btn.state(["!disabled"] if state in ("on", "off") else ["disabled"])
-
-    def on_cpu():
+    def privilege_row(command, title, hint_text, texts, when_on, when_off):
         import threading
-        cpu_btn.state(["disabled"])
-        cpu_text.set("Waiting for your password…")
-        want_on = cpu_state["now"] != "on"
+        heading(page, title)
+        hint(page, hint_text)
+        row_frame = ttk.Frame(page)
+        row_frame.pack(fill="x")
+        text = tk.StringVar()
+        ttk.Label(row_frame, textvariable=text, wraplength=380, justify="left").pack(
+            side="left", fill="x", expand=True)
+        now = {"state": "none"}
 
-        def work():
-            ok, text = set_cpu_power(want_on)
-            root.after(0, lambda: refresh_cpu("" if ok else f"Not changed ({text})."))
+        def refresh(message=""):
+            now["state"] = privilege_state(command)
+            text.set((message + " " if message else "") + texts.get(now["state"], ""))
+            button.config(text=when_on if now["state"] == "on" else when_off)
+            button.state(["!disabled"] if now["state"] in ("on", "off") else ["disabled"])
 
-        threading.Thread(target=work, daemon=True).start()
+        def clicked():
+            button.state(["disabled"])
+            text.set("Waiting for your password…")
+            want_on = now["state"] != "on"
 
-    cpu_btn = ttk.Button(cpu_row, text="Show CPU power…", command=on_cpu)
-    cpu_btn.pack(side="right")
-    refresh_cpu()
+            def work():
+                ok, said = set_privilege(command, want_on)
+                root.after(0, lambda: refresh("" if ok else f"Not changed ({said})."))
+            threading.Thread(target=work, daemon=True).start()
+
+        button = ttk.Button(row_frame, command=clicked)
+        button.pack(side="right")
+        refresh()
+
+    for spec in PRIVILEGES:
+        privilege_row(*spec)
 
     settings(pages["tv"], "tv")
 
