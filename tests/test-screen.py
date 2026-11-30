@@ -290,16 +290,45 @@ check("a projector that does not answer is a clear failure, not a hang",
 
 print()
 print("a TV through HDMI-CEC")
+
+# A pretend /sys and /dev holding one Pulse-Eight adapter (USB vendor 2548),
+# whose serial port this user may or may not be allowed to open.
+SYS = os.path.join(ROOT, "sys")
+DEV = os.path.join(ROOT, "dev")
+usb = os.path.join(SYS, "devices", "usb1", "1-1")
+os.makedirs(os.path.join(usb, "1-1:1.0"))
+with open(os.path.join(usb, "idVendor"), "w") as fh:
+    fh.write("2548\n")
+os.makedirs(os.path.join(SYS, "class", "tty", "ttyACM0"))
+os.symlink(os.path.join(usb, "1-1:1.0"), os.path.join(SYS, "class", "tty", "ttyACM0", "device"))
+os.makedirs(DEV)
+NODE = os.path.join(DEV, "ttyACM0")
+open(NODE, "w").close()
+os.environ.update(CACHY_CONSOLE_SYSFS=SYS, CACHY_CONSOLE_DEV=DEV)
+
+os.chmod(NODE, 0o000)
+configure("")
+set_tv("gone")
+rc, why = wake()
+check("an adapter with no libcec to drive it says to install it",
+      (rc, "sudo pacman -S libcec" in why), (2, True))
+
 install_fake("cec-client", CEC_CLIENT)
+rc, why = wake()
+check("an adapter this user cannot open is said as such, with the fix",
+      (rc, "cannot open it" in why and "install.sh" in why, log()), (2, True, []))
+os.chmod(NODE, 0o600)
+
 configure("")
 set_tv("gone")
 rc, _ = wake()
-check("libcec's client powers it on", [l for l in log() if l.startswith("cec-client")],
-      ["cec-client -s -d 1 <<< on 0"])
+check("once it can be opened, libcec's client powers the TV on, as a playback device",
+      [l for l in log() if l.startswith("cec-client")], ["cec-client -t p -s -d 1 <<< on 0"])
 check("and once it appears its output is switched on", (rc, tv()), (0, "on"))
 sleep()
 check("leaving puts it in standby the same way",
-      [l for l in log() if l.startswith("cec-client")][-1], "cec-client -s -d 1 <<< standby 0")
+      [l for l in log() if l.startswith("cec-client")][-1],
+      "cec-client -t p -s -d 1 <<< standby 0")
 
 configure("SCREEN_CEC=off\n")
 set_tv("gone")

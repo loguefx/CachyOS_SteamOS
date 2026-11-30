@@ -1,0 +1,9 @@
+# cachy-console: USB-CEC adapters, which turn a TV or projector on and off over
+# HDMI-CEC (HDMI Link, Anynet+, SimpLink) for console mode.
+#
+# A Pulse-Eight adapter is a USB serial port, and Arch gives those to the uucp
+# group, which a desktop user is not in: cec-client could see the adapter but not
+# open it. uaccess hands it to whoever is sitting at the computer instead, the way
+# game controllers are handled. ModemManager is told to leave it alone, since it
+# probes new serial ports and an adapter it is holding cannot answer anyone else.
+SUBSYSTEM=="tty", ATTRS{idVendor}=="2548", ATTRS{idProduct}=="1001|1002", TAG+="uaccess", ENV{ID_MM_DEVICE_IGNORE}="1"

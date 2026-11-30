@@ -216,6 +216,34 @@ elif [[ ! -x "$USB_HELPER" ]] || ! grep -q "subject.user == \"$USER\"" "$USB_RUL
     fi
 fi
 
+# A USB-CEC adapter is a serial port only root and uucp may open, so without
+# this rule console mode can see the adapter but not use it to wake the TV.
+CEC_RULE=/etc/udev/rules.d/60-cachy-console-cec.rules
+# In place already: from the package, or this exact rule from an earlier run.
+cec_rule_current() {
+    [[ -e /usr/lib/udev/rules.d/60-cachy-console-cec.rules ]] \
+        || cmp -s "$SRC/share/root/60-cachy-console-cec.rules" "$CEC_RULE"
+}
+if ! cec_rule_current; then
+    say
+    say "== HDMI-CEC adapters =="
+    say "  With a USB-CEC adapter (Pulse-Eight), console mode turns the TV or"
+    say "  projector on and off over HDMI-CEC (HDMI Link, Anynet+, SimpLink)."
+    say "  Letting you use the adapter without being root needs one rule, once."
+    read -rp "  Install it with sudo? [Y/n] " reply
+    if [[ "${reply,,}" != n* ]]; then
+        if sudo install -D -m644 "$SRC/share/root/60-cachy-console-cec.rules" "$CEC_RULE" \
+                && sudo udevadm control --reload \
+                && sudo udevadm trigger --subsystem-match=tty --action=change; then
+            say "  installed. A Pulse-Eight adapter works as soon as it is plugged in."
+        else
+            warn "could not install the CEC rule; an adapter will need root to use."
+        fi
+    else
+        say "  skipped. Install later by running ./install.sh again."
+    fi
+fi
+
 # A kernel update deletes the running kernel's modules, so until the next
 # restart a controller plugged in can get no driver: a DualSense comes up as
 # audio only and no game sees it, with nothing saying why. kernel-modules-hook

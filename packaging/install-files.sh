@@ -40,6 +40,8 @@ install -Dm644 "$SRC/share/applications/cachy-console.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console.desktop"
 install -Dm644 "$SRC/share/applications/cachy-console-settings.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console-settings.desktop"
+install -Dm644 "$SRC/share/root/60-cachy-console-cec.rules" \
+    "$DESTDIR/usr/lib/udev/rules.d/60-cachy-console-cec.rules"
 install -Dm644 "$SRC/share/icons/cachy-console.svg" \
     "$DESTDIR/usr/share/icons/hicolor/scalable/apps/cachy-console.svg"
 install -Dm644 "$SRC/share/autostart/cachy-console-session-env.desktop" \

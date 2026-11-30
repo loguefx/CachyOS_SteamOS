@@ -588,7 +588,12 @@ it, using whichever of these the screen supports:
    Sony's *Bravia Sync*. PC graphics cards do not carry CEC on their HDMI
    ports, so this needs a USB-CEC adapter (Pulse-Eight's, driven by
    `cec-client` from `libcec`, or a kernel `/dev/cec*` device with `cec-ctl`
-   from `v4l-utils`). Used automatically when one is plugged in.
+   from `v4l-utils`). Used automatically when one is plugged in. A Pulse-Eight
+   is a USB serial port that Arch gives only to root and the `uucp` group, so
+   the package (or `./install.sh`, once, with sudo) adds a udev rule giving it
+   to whoever is at the computer and keeping ModemManager off it.
+   `cachy-console screen status` says if the adapter is there but `libcec` is
+   missing or the rule is not in yet.
 
 Leaving console mode puts back exactly what it did, and nothing else: the
 output is switched back off, and with `SCREEN_OFF_AFTER=on` a screen it

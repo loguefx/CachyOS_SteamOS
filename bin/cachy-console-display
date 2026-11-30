@@ -664,12 +664,57 @@ def cec_devices():
     return sorted(glob.glob("/dev/cec[0-9]*"))
 
 
+# Pulse-Eight's USB vendor id. Its adapters are USB serial ports (ttyACM) that
+# libcec opens directly.
+PULSE_EIGHT_VENDOR = "2548"
+
+
+def cec_serial_adapters():
+    """[(device node, usable)] for each Pulse-Eight adapter plugged in."""
+    sysfs = os.environ.get("CACHY_CONSOLE_SYSFS") or "/sys"
+    dev = os.environ.get("CACHY_CONSOLE_DEV") or "/dev"
+    found = []
+    for tty in sorted(glob.glob(os.path.join(sysfs, "class", "tty", "ttyACM*"))):
+        here = os.path.realpath(os.path.join(tty, "device"))
+        vendor = None
+        for _ in range(4):
+            try:
+                with open(os.path.join(here, "idVendor")) as fh:
+                    vendor = fh.read().strip()
+                break
+            except OSError:
+                here = os.path.dirname(here)
+        if vendor == PULSE_EIGHT_VENDOR:
+            node = os.path.join(dev, os.path.basename(tty))
+            found.append((node, os.access(node, os.R_OK | os.W_OK)))
+    return found
+
+
+def cec_problem(config):
+    """Why an adapter that is plugged in cannot be used, or "" when it can."""
+    if _setting(config, "SCREEN_CEC", "auto").lower() in OFF_WORDS:
+        return ""
+    adapters = cec_serial_adapters()
+    if not adapters:
+        return ""
+    if not shutil.which("cec-client") and not (cec_devices() and shutil.which("cec-ctl")):
+        return ("a USB-CEC adapter is plugged in, but libcec is not installed: "
+                "sudo pacman -S libcec")
+    if not any(usable for _, usable in adapters):
+        return (f"a USB-CEC adapter is plugged in ({adapters[0][0]}), but this user cannot "
+                "open it. Run ./install.sh again to add its rule (or install the "
+                "package), then unplug it and plug it back in.")
+    return ""
+
+
 def cec_method(config):
     """'cec-ctl', 'cec-client', or None when there is no adapter to talk through."""
     if _setting(config, "SCREEN_CEC", "auto").lower() in OFF_WORDS:
         return None
     if cec_devices() and shutil.which("cec-ctl"):
         return "cec-ctl"
+    if cec_problem(config):
+        return None
     if shutil.which("cec-client"):
         try:
             res = subprocess.run(["cec-client", "-l"], capture_output=True, text=True, timeout=15)
@@ -694,7 +739,8 @@ def cec_power(config, on):
             return False
     if method == "cec-client":
         try:
-            return subprocess.run(["cec-client", "-s", "-d", "1"],
+            # -t p: announce as a playback device, as a games machine is to a TV.
+            return subprocess.run(["cec-client", "-t", "p", "-s", "-d", "1"],
                                   input=f"{'on' if on else 'standby'} 0\n",
                                   capture_output=True, text=True, timeout=30).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
@@ -756,6 +802,11 @@ def cmd_screen_wake(args):
             done["cec"] = True
             powered.append("HDMI-CEC")
         write_screen_state(done)
+        # An adapter that is there but cannot be used is the thing to fix, so it
+        # is what is said, rather than the general advice.
+        problem = cec_problem(config)
+        if not powered and problem:
+            raise DisplayError(f"Could not turn {connector} on: {problem}")
         if not powered:
             raise DisplayError(
                 f"The PC cannot see {connector} while it is in standby, so there is "
@@ -833,7 +884,8 @@ def cmd_screen_status(args):
     else:
         print("  PJLink: not set (SCREEN_PJLINK=projector address)")
     method = cec_method(config)
-    print(f"  HDMI-CEC: {method or 'no adapter found'}")
+    problem = cec_problem(config)
+    print(f"  HDMI-CEC: {method or problem or 'no adapter found'}")
     off_after = _setting(config, "SCREEN_OFF_AFTER", "on").lower() not in OFF_WORDS
     print(f"  afterwards: {'switched back off' if off_after else 'output switched off, power left on'}"
           " (only what console mode turned on)")
