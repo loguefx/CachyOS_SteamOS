@@ -14,6 +14,7 @@ and the order things happen in are unchanged; tests/test-gamescope-args.py and
 tests/test-steam-restart.py drive it exactly as they drove the old one.
 """
 
+import atexit
 import fcntl
 import json
 import os
@@ -1073,30 +1074,76 @@ def exit_status(returncode):
 
 # gamescope's child. Starts Big Picture inside the session once the desktop
 # client has gone, which start_console is asking it to do at the same time.
-# The first thing on the television, before anything below has happened: a
-# "Starting Steam" screen that closes itself when Big Picture appears. Without
-# it the screen sat black for the whole of the desktop client quitting and the
-# new one starting, which looked like the press had done nothing.
-def start_splash():
+# ---- Starting Steam ------------------------------------------------------
+#
+# gamescope's own window only appears once Steam inside it has drawn Big Picture
+# -- seven seconds after the button, measured -- and until then the TV went on
+# showing the desktop's wallpaper. So the Starting Steam screen is a window of
+# the desktop's: started the moment the TV is known, put over it by a KWin
+# script, and closed from inside the session once Big Picture's window exists.
+
+def splash_pidfile():
+    return os.path.join(runtime_dir(), "splash.pid")
+
+
+def screen_name():
+    """The TV as its owner knows it: Optoma UHD, not Optoma Corporation Optoma UHD."""
+    name = CFG.get("DISPLAY_MODEL") or CFG["DISPLAY"]
+    words = name.split()
+    if len(words) > 2 and words[1] in ("Corporation", "Electronics", "Inc.", "Co.,"):
+        return " ".join(words[2:])
+    return name
+
+
+def start_splash(connector):
+    """The Starting Steam screen over the TV. Wayland backend on KDE only: it is
+    KWin that puts it there."""
+    if BACKEND != "wayland":
+        return None
     splash = sibling(f"{NAME}-splash")
     if not splash:
         return None
-    name = CFG.get("DISPLAY_MODEL") or CFG["DISPLAY"]
-    # The model as KDE names it is the maker twice over ("Optoma Corporation
-    # Optoma UHD"); the last part is what is printed on the front of it.
-    if " " in name:
-        words = name.split()
-        half = len(words) // 2
-        if half and words[half:half * 2] and words[0] == words[half]:
-            name = " ".join(words[half:])
-        elif len(words) > 2 and words[1] in ("Corporation", "Electronics", "Inc.", "Co.,"):
-            name = " ".join(words[2:])
-    return spawn([splash, "--name", name], stdin=DEVNULL, stdout=DEVNULL,
-                 stderr=sys.stderr)
+    # It is a window of the desktop's, so KWin would hand it the desk's keyboard
+    # the moment it opened. A rule for its class, which is console mode's alone,
+    # says never; written once and left, since nothing else can match it.
+    if on_kde() and kwin_focus_rule(True, SPLASH_RULE_ID, SPLASH_WMCLASS, SPLASH_RULE_TEXT):
+        kwin_reload()
+    proc = spawn([splash, "--name", screen_name(), "--pidfile", splash_pidfile()],
+                 stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr, start_new_session=True)
+    if proc is None:
+        return None
+    if not kwin_place(proc.pid, connector, name=SPLASH_SCRIPT_NAME, cover=True,
+                      wmclass=f"{NAME}-splash"):
+        proc.terminate()
+        return None
+    # Gone whenever this process is, however it ends: a start that stops early
+    # must not leave "Starting Steam" over the TV.
+    atexit.register(stop_splash, proc)
+    return proc
+
+
+def stop_splash(proc):
+    if proc is None:
+        return
+    if proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+    kwin_unplace(SPLASH_SCRIPT_NAME)
+
+
+# Inside the session: close the desktop's Starting Steam screen once Big
+# Picture's window exists here, on gamescope's display.
+def close_splash_when_ready():
+    splash = sibling(f"{NAME}-splash")
+    if splash and os.path.exists(splash_pidfile()):
+        spawn([splash, "--close-when-ready", "--pidfile", splash_pidfile()],
+              stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr)
 
 
 def steam_in_session():
-    start_splash()
+    close_splash_when_ready()
     # A second client started while the first still owns the IPC socket never
     # becomes one: it hands its arguments to the running client and exits, which
     # here would end the session and open Big Picture on the desktop instead.
@@ -1120,6 +1167,10 @@ def steam_in_session():
     # ours to change in this gap between the two clients.
     if run([HELPER_DISPLAY, "pad-layouts"]).returncode != 0:
         warn("could not set the trackpad mouse layouts")
+    # Only once the desktop client has gone. Tried while it was still quitting,
+    # to save a third of a second: switching the card's audio profile under a
+    # quitting client made it ignore the shutdown for the full 30 seconds, until
+    # it was killed.
     route_audio()
     # -steamos3 is what makes Power → Switch to Desktop appear and call
     # steamos-session-select. That name is only put at the front of PATH for
@@ -1483,6 +1534,17 @@ PLACE_SCRIPT = """\
 // Written by cachy-console for one console session, and unloaded when it ends.
 const PID = %(pid)d;
 const OUTPUT = %(output)s;
+// Cover: kept above everything as well, out of the taskbar and switcher (the
+// Starting Steam screen, which must sit over the desktop's wallpaper on the TV).
+const COVER = %(cover)s;
+// An X11 window says nothing of its process to KWin, so the Starting Steam
+// screen is found by its window class, which is console mode's alone.
+const CLASS = %(wmclass)s;
+function ours(w) {
+    if (!w) return false;
+    if (CLASS) return String(w.resourceClass).toLowerCase() === CLASS;
+    return w.pid === PID;
+}
 let busy = false;
 function target() {
     const screens = workspace.screens;
@@ -1491,11 +1553,19 @@ function target() {
     return null;
 }
 function place(w) {
-    if (busy || !w || w.pid !== PID) return;
+    if (busy || !ours(w)) return;
     const o = target();
-    if (!o || (w.output === o && w.fullScreen)) return;
+    if (!o) return;
+    if (w.output === o && w.fullScreen) return;
     busy = true;
     try {
+        if (COVER) {
+            w.keepAbove = true;
+            w.skipTaskbar = true;
+            w.skipSwitcher = true;
+            w.skipPager = true;
+            w.noBorder = true;
+        }
         if (w.fullScreen) w.fullScreen = false;
         workspace.sendClientToScreen(w, o);
         w.fullScreen = true;
@@ -1504,10 +1574,11 @@ function place(w) {
     }
 }
 function watch(w) {
-    if (!w || w.pid !== PID) return;
+    if (!ours(w)) return;
     place(w);
     w.outputChanged.connect(function () { place(w); });
     w.fullScreenChanged.connect(function () { place(w); });
+    w.frameGeometryChanged.connect(function () { place(w); });
 }
 workspace.windowAdded.connect(watch);
 workspace.screensChanged.connect(function () { workspace.windowList().forEach(place); });
@@ -1519,24 +1590,33 @@ def runtime_dir():
     return os.path.join(os.environ.get("XDG_RUNTIME_DIR") or "/tmp", NAME)
 
 
-def kwin_unplace():
+SPLASH_SCRIPT_NAME = "cachy-console-splash-place"
+SPLASH_RULE_ID = "cachy-console-splash"
+# Tk capitalises the first letter of a window class, and KWin compares as given.
+SPLASH_WMCLASS = "Cachy-console-splash"
+SPLASH_RULE_TEXT = "Cachy Console: the Starting Steam screen never takes focus"
+
+
+def kwin_unplace(name=KWIN_SCRIPT_NAME):
     ok(["qdbus6", "org.kde.KWin", "/Scripting",
-        "org.kde.kwin.Scripting.unloadScript", KWIN_SCRIPT_NAME])
+        "org.kde.kwin.Scripting.unloadScript", name])
 
 
-def kwin_place(pid, connector):
-    """Load the placement script for this gamescope. False if KWin refused it."""
-    path = os.path.join(runtime_dir(), "place.js")
+def kwin_place(pid, connector, name=KWIN_SCRIPT_NAME, cover=False, wmclass=""):
+    """Load a placement script for this window's process. False if KWin refused it."""
+    path = os.path.join(runtime_dir(), f"{name}.js")
     try:
         os.makedirs(runtime_dir(), exist_ok=True)
         with open(path, "w") as fh:
-            fh.write(PLACE_SCRIPT % {"pid": pid, "output": json.dumps(connector)})
+            fh.write(PLACE_SCRIPT % {"pid": pid, "output": json.dumps(connector),
+                                     "cover": "true" if cover else "false",
+                                     "wmclass": json.dumps(wmclass.lower())})
     except OSError:
         return False
     # One at a time: a script left by a session that was killed is replaced.
-    kwin_unplace()
+    kwin_unplace(name)
     rc, script_id = output(["qdbus6", "org.kde.KWin", "/Scripting",
-                            "org.kde.kwin.Scripting.loadScript", path, KWIN_SCRIPT_NAME])
+                            "org.kde.kwin.Scripting.loadScript", path, name])
     script_id = script_id.strip()
     if rc != 0 or not script_id.isdigit():
         return False
@@ -1621,6 +1701,7 @@ class Session:
         self.gamescope = None
         self.armed = False
         self.placed = False
+        self.splash = None
 
     # Whatever happens next -- a session that ran for hours, a gamescope that
     # never came up, or the desktop client refusing to quit -- the two things
@@ -1641,6 +1722,7 @@ class Session:
                 gs.wait()
             except OSError:
                 pass
+        stop_splash(self.splash)
         if self.placed:
             kwin_unplace()
         unshare_desk()
@@ -1741,6 +1823,16 @@ def start_console():
         if rc == 0 and woke and "already on" not in woke:
             say(woke.splitlines()[-1])
 
+    # The Starting Steam screen goes up first, before the wait for the screens
+    # to settle below: a single KWin lookup is enough to know what to cover.
+    # After the refusal, which would otherwise leave it over the TV.
+    splash = None
+    if not DRY_RUN and BACKEND == "wayland":
+        refuse_if_game_running()
+        rc, quick = display_helper("kwin-resolve", wanted_display())
+        if rc == 0 and len(quick.split()) >= 4:
+            splash = start_splash(quick.split()[3])
+
     if not resolve_screen():
         die(RESOLVE_ERROR)
     argv = gamescope_argv()
@@ -1760,6 +1852,11 @@ def start_console():
     # Checked here, before gamescope takes over a screen: stop_steam refuses too,
     # but by then the session would already be on the television.
     refuse_if_game_running()
+    # On the TV within a second of the button, rather than its wallpaper until
+    # Big Picture has drawn; on the SDL backend, or if the quick lookup above
+    # could not name the TV, now.
+    if splash is None:
+        splash = start_splash(s.connector)
     # Before the wait below, not after it. This is the window sitting on the wrong
     # monitor, and clearing it is independent of Steam's lifetime -- so it should
     # never be queued behind a lock. stop_steam asks again, which costs nothing.
@@ -1792,6 +1889,7 @@ def start_console():
 
     helper_exit = find_helper(f"{NAME}-exit")
     session = Session()
+    session.splash = splash
     for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGINT):
         signal.signal(sig, on_signal)
     session.armed = True

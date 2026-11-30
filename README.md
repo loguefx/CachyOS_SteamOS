@@ -569,6 +569,20 @@ The overlay is mangoapp, started by gamescope with `--mangoapp`; Steam writes
 the chosen level to `MANGOHUD_CONFIGFILE`, which console mode creates first
 saying `no_display`, so the overlay opens hidden rather than at full detail.
 
+**Starting Steam.** From the Steam button to Big Picture takes about eight
+seconds, measured: half a second for the watcher to act, about one for console
+mode to find the TV and start gamescope, three or four for the desktop Steam
+client to quit (it has to, before another can start), and three for the new one
+to draw Big Picture. gamescope's own window only appears once that has happened,
+so the TV used to go on showing the desktop's wallpaper for all of it, which
+looked like nothing had happened. Now a *Starting Steam* screen covers the TV
+within about half a second of console mode starting: a window of the desktop's
+(`cachy-console-splash`), made fullscreen on the TV by a KWin script, kept
+above, and refused focus by a KWin rule for its own class so the desk keeps its
+keyboard. Inside the session, a watcher closes it as soon as Big Picture's
+window exists. On the SDL backend, or outside KDE, there is no KWin to put it
+there, so it is not shown.
+
 **Turning the TV on.** Console mode can only use a screen the desktop can see,
 so when the Steam button is pressed and the saved screen is not there, it wakes
 it, using whichever of these the screen supports:
