@@ -115,6 +115,8 @@ done
 install -m755 "$SRC/bin/steamos-session-select" \
     "$EXTEST_INIT_DIR/steamos-session-select"
 printf '  %s -> %s\n' "steamos-session-select" "$EXTEST_INIT_DIR"
+# Programs only console mode's gamescope finds first on its PATH.
+install -Dm755 "$SRC/share/session-bin/mangoapp" "$EXTEST_INIT_DIR/session-bin/mangoapp"
 
 if (( extest_built )); then
     printf '  %s -> %s\n' "extest guard" "$EXTEST_INIT_DIR"

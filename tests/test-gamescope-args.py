@@ -109,7 +109,7 @@ def gamescope_recorder(state):
     return GAMESCOPE + f"""printf "%s\\n" "$@" > {state}/gamescope-argv
 printf "%s\\n" "${{SDL_APP_ID:-}}" "${{SDL_VIDEO_X11_WMCLASS:-}}" > {state}/gamescope-class
 echo $$ > {state}/gamescope-pid
-echo "${{XDG_SESSION_TYPE:-}}" > {state}/session-type
+echo "${{PATH%%:*}}" > {state}/first-path
 echo "$*" >> {state}/gamescope-runs
 echo gamescope >> {state}/sequence
 # What the desk's KWin holds while the session runs, read from inside it.
@@ -860,16 +860,27 @@ check("no frame limit or filter is imposed unless asked for",
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\n", mangoapp=True)
-env = w.env()
-env["XDG_SESSION_TYPE"] = "wayland"
-subprocess.run([os.path.join(w.bin, "cachy-console"), "start"],
-               capture_output=True, text=True, timeout=120, env=env)
+wrapper = os.path.join(w.lib, "session-bin", "mangoapp")
+os.makedirs(os.path.dirname(wrapper))
+shutil.copy(os.path.join(HERE, "..", "share", "session-bin", "mangoapp"), wrapper)
+os.chmod(wrapper, 0o755)
+w.started()
 check("the overlay starts hidden: its settings file says so before mangoapp reads it",
       w.read("mangohud-during"), ["no_display"])
-# On the desktop's "wayland", mangoapp's GLFW picked Wayland inside the session,
-# failed, and segfaulted dozens of times a minute while gamescope restarted it.
-check("gamescope, and so mangoapp, is told the session is X11, not the desktop's wayland",
-      w.read("session-type"), ["x11"])
+# gamescope hands mangoapp XDG_SESSION_TYPE=wayland, and mangoapp then segfaulted
+# dozens of times a minute while gamescope restarted it. The wrapper says x11.
+check("gamescope finds the session's own mangoapp first, the one that says x11",
+      w.read("first-path"), [os.path.dirname(wrapper)])
+fake_real = os.path.join(w.dir, "real")
+os.makedirs(fake_real)
+with open(os.path.join(fake_real, "mangoapp"), "w") as fh:
+    fh.write('#!/bin/sh\necho "$XDG_SESSION_TYPE $*"\n')
+os.chmod(os.path.join(fake_real, "mangoapp"), 0o755)
+res = subprocess.run([wrapper, "--a"], capture_output=True, text=True, timeout=10,
+                     env=dict(os.environ, XDG_SESSION_TYPE="wayland",
+                              PATH=f"{os.path.dirname(wrapper)}:{fake_real}:/usr/bin:/bin"))
+check("which starts the real one, told x11, with its arguments, and not itself",
+      res.stdout.strip(), "x11 --a")
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\nPERF_OVERLAY=off\n", mangoapp=True)

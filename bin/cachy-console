@@ -1655,17 +1655,29 @@ def fall_back_to_sdl(gamescope):
 
 # What gamescope itself, and so everything it starts, is given on top of ours.
 #
-# Everything inside the session is an X11 client of gamescope's own Xwayland,
-# but the desktop's XDG_SESSION_TYPE=wayland followed them in. mangoapp, the
-# performance overlay gamescope starts for --mangoapp, takes that as an
-# instruction: its GLFW picks Wayland, connects to gamescope's own socket, fails
-# to set up window decorations, and segfaults -- and gamescope starts it again,
-# dozens of times a minute, for the whole session. Steam's interface and the
-# games are X11 regardless, so the session says so. Only for gamescope: the
-# desktop client brought back afterwards keeps the desktop's own value.
+# mangoapp, the performance overlay gamescope starts for --mangoapp, segfaulted
+# dozens of times a minute in every session: gamescope hands the programs it
+# starts XDG_SESSION_TYPE=wayland, mangoapp's GLFW takes that as the platform to
+# use, and it cannot set itself up on gamescope's own Wayland socket. Setting
+# the variable on gamescope does nothing -- gamescope sets its own -- but it
+# starts mangoapp by name, so a session-bin folder first on gamescope's PATH
+# holds a mangoapp that says x11 and starts the real one. Only for gamescope:
+# the desktop client brought back afterwards never sees that folder.
+def session_bin():
+    for d in (os.environ.get("CACHY_CONSOLE_LIB") or os.path.expanduser("~/.local/lib/cachy-console"),
+              "/usr/lib/cachy-console"):
+        if os.access(os.path.join(d, "session-bin", "mangoapp"), os.X_OK):
+            return os.path.join(d, "session-bin")
+    # A checkout, run from bin/.
+    here = os.path.join(os.path.dirname(os.path.dirname(SELF)), "share", "session-bin")
+    return here if os.access(os.path.join(here, "mangoapp"), os.X_OK) else None
+
+
 def gamescope_env():
     env = dict(os.environ)
-    env["XDG_SESSION_TYPE"] = "x11"
+    found = session_bin()
+    if found:
+        env["PATH"] = f"{found}:{env.get('PATH', '')}"
     return env
 
 
