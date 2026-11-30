@@ -20,6 +20,7 @@ pkgbase = cachy-console-git
 	optdepends = python-pillow: artwork for Discord, Spotify and Exit library tiles
 	optdepends = python-gobject: Steam-button prompt to close running games (with gtk3)
 	optdepends = gtk3: Steam-button prompt to close running games
+	optdepends = libayatana-appindicator: tray icon on the desk while console mode runs (with python-gobject, gtk3)
 	optdepends = libextest-git: trackpad mouse on a gamescope built without libeis
 	optdepends = discord: couch voice-chat tile
 	optdepends = spotify-launcher: couch music tile

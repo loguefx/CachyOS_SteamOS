@@ -191,6 +191,9 @@ ALL_SETTINGS = (
                 "on", hint="Without it, the Steam button has nothing to open next time."),
         Setting("DECKY", "bool", "Run Decky Loader with console mode (when installed)",
                 "auto", on="auto", off="off"),
+        Setting("TRAY_ICON", "bool", "Show a tray icon on the desk while it runs", "on",
+                hint="Says which screen console mode is on, and lets someone at the "
+                     "desk leave it, open these settings or save a bug report."),
     )),
     ("controllers", "More controller options", (
         Setting("STEAM_PAD_AS_XBOX", "bool", "Show games the Steam pad as an Xbox 360 pad",

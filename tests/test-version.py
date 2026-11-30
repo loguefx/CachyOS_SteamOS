@@ -93,8 +93,32 @@ with tempfile.TemporaryDirectory() as home:
     check("the home folder is written as ~", home in text, False)
     check("every section is there",
           [s for s in ("version", "system", "packages", "config", "status",
-                       "services", "journal (this boot)")
+                       "services", "session log (last console mode run)",
+                       "journal (this boot)")
            if f"===== {s} =====" not in text], [])
+
+print()
+print("tray icon:")
+TRAY = os.path.join(ROOT, "bin", "cachy-console-tray")
+dead = subprocess.Popen(["true"])
+dead.wait()
+# With the start it belongs to already gone, it must leave at once -- with or
+# without a desktop and the GTK libraries, which CI has neither of.
+t0 = __import__("time").monotonic()
+res = subprocess.run([sys.executable, TRAY, "--screen", "TV", "--owner", str(dead.pid)],
+                     capture_output=True, text=True, timeout=30,
+                     env={**os.environ, "DISPLAY": "", "WAYLAND_DISPLAY": ""})
+check("the tray leaves by itself when its session has ended",
+      (res.returncode, __import__("time").monotonic() - t0 < 10), (0, True))
+with open(WRAPPER) as fh:
+    wrapper = fh.read()
+check("TRAY_ICON has a default and a line in the config template",
+      ('"TRAY_ICON": "on"' in wrapper, "TRAY_ICON={TRAY_ICON}" in wrapper),
+      (True, True))
+for path in ("install.sh", "uninstall.sh", "packaging/install-files.sh"):
+    with open(os.path.join(ROOT, path)) as fh:
+        check(f"{path} knows about cachy-console-tray",
+              "cachy-console-tray" in fh.read(), True)
 
 print()
 if FAILURES:

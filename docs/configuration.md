@@ -50,4 +50,5 @@ running, in which case that waits until you leave it.
 | `SCREEN_OFF_AFTER` | `on` | Afterwards, put back what console mode turned on. `off` switches the output off but leaves the screen's power alone |
 | `SCREEN_WAKE_WAIT` | `60` | Seconds to wait for a screen powered on over PJLink or CEC to appear |
 | `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
+| `TRAY_ICON` | `on` | A tray icon on the desk while console mode runs: which screen and for how long, and a menu to leave console mode (it asks first), open the settings or save a bug report. Needs `libayatana-appindicator` |
 | `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |

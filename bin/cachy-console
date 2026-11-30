@@ -88,6 +88,7 @@ CFG = {
     "PRIMARY_ONLY": "on",
     "STEAM_PAD_AS_XBOX": "on",
     "SHARE_DESK": "on",
+    "TRAY_ICON": "on",
     "GAME_FIXES": "on",
     "PERF_OVERLAY": "auto",
     "DECKY": "auto",
@@ -1125,6 +1126,28 @@ def start_splash(connector):
     return proc
 
 
+def start_tray():
+    """The desk's tray icon for this session, or None where there is none."""
+    if not is_on(CFG["TRAY_ICON"]):
+        return None
+    tray = sibling(f"{NAME}-tray")
+    if not tray:
+        return None
+    proc = spawn([tray, "--screen", screen_name(), "--owner", str(os.getpid())],
+                 stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr,
+                 start_new_session=True)
+    atexit.register(stop_tray, proc)
+    return proc
+
+
+def stop_tray(proc):
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except OSError:
+            pass
+
+
 def stop_splash(proc):
     if proc is None:
         return
@@ -1705,6 +1728,7 @@ class Session:
         self.armed = False
         self.placed = False
         self.splash = None
+        self.tray = None
 
     # Whatever happens next -- a session that ran for hours, a gamescope that
     # never came up, or the desktop client refusing to quit -- the two things
@@ -1726,6 +1750,7 @@ class Session:
             except OSError:
                 pass
         stop_splash(self.splash)
+        stop_tray(self.tray)
         if self.placed:
             kwin_unplace()
         unshare_desk()
@@ -1921,6 +1946,7 @@ def start_console():
         for _ in range(250):
             if ok([helper_exit, "--running"], stdout=None):
                 run([HELPER_DISPLAY, "audio-route"], stdout=DEVNULL)
+                session.tray = start_tray()
                 break
             if session.gamescope.poll() is not None:
                 time.sleep(0.6)
@@ -2062,6 +2088,10 @@ STEAM_PAD_AS_XBOX={STEAM_PAD_AS_XBOX}
 # stay at the desk while the controller and its trackpad drive the session.
 # Off lets a keyboard and mouse at the desk be used in the session. KDE only.
 SHARE_DESK={SHARE_DESK}
+
+# A tray icon on the desk while console mode runs: which screen, for how long,
+# and a menu to leave console mode, open settings or save a bug report.
+TRAY_ICON={TRAY_ICON}
 
 # Apply known per-game controller fixes when console mode starts, to installed
 # games whose own input code ignores a controller console mode hands them
@@ -2741,8 +2771,18 @@ def report(args):
     section("services", capture(
         ["systemctl", "--user", "status", "--no-pager", "-n", "0",
          f"{NAME}-watch.service", f"{NAME}-audio.service"]))
-    # gamescope and Steam inherit the watcher's output, so a session started
-    # from the controller is in this journal too.
+    # A session started from the controller writes gamescope's and Steam's
+    # output here rather than to the journal; it is the first place to look.
+    session_log = os.path.join(os.environ.get("XDG_RUNTIME_DIR", "/tmp"),
+                               "cachy-console-session.log")
+    try:
+        with open(session_log, errors="replace") as fh:
+            lines = fh.read().splitlines()[-400:]
+        # gamescope colours its log; escape codes only get in the way in a file.
+        log_text = re.sub(r"\x1b\[[0-9;]*m", "", "\n".join(lines))
+    except OSError:
+        log_text = "(no session log: console mode has not run since the last login)"
+    section("session log (last console mode run)", log_text)
     section("journal (this boot)", capture(
         ["journalctl", "--user", "-b", "--no-pager", "-n", "600",
          "-u", f"{NAME}-watch.service", "-u", f"{NAME}-audio.service"]))
