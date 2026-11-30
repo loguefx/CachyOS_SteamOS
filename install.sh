@@ -9,6 +9,8 @@
 #   ./install.sh                 install, enable the services, run setup
 #   ./install.sh --no-services   install the commands only
 #   ./install.sh --no-setup      skip the interactive display picker
+#   ./install.sh --update        what `cachy-console update` runs: no questions,
+#                                nothing needing sudo, services restarted
 set -euo pipefail
 
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -18,15 +20,30 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 
 WITH_SERVICES=1
 WITH_SETUP=1
+UPDATING=0
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'install: %s\n' "$*" >&2; }
 have() { command -v "$1" >/dev/null 2>&1; }
 
+# Every question goes through here. An update runs from the Cachy Console
+# window with no terminal to answer in, and `read` at end of input would end
+# the script under set -e; so there each one is answered no, and anything that
+# needed sudo is left for a later ./install.sh in a terminal.
+ask() {
+    if (( UPDATING )) || [[ ! -t 0 ]]; then
+        reply=n
+        say "$1n (no terminal to ask in; run ./install.sh to change this)"
+        return 0
+    fi
+    read -rp "$1" reply
+}
+
 while (( $# )); do
     case "$1" in
         --no-services) WITH_SERVICES=0 ;;
         --no-setup)    WITH_SETUP=0 ;;
+        --update)      UPDATING=1; WITH_SETUP=0 ;;
         -h|--help)     sed -n '2,10p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *)             warn "unknown option: $1"; exit 1 ;;
     esac
@@ -69,7 +86,7 @@ if (( ${#missing[@]} )); then
     say "  Steam comes from the same place if you do not have it:"
     say "    sudo pacman -S steam"
     say
-    read -rp "Carry on anyway? [y/N] " reply
+    ask "Carry on anyway? [y/N] "
     [[ "${reply,,}" == y* ]] || exit 1
 fi
 
@@ -124,6 +141,8 @@ if git -C "$SRC" rev-parse --git-dir >/dev/null 2>&1; then
     ver+="+r$(git -C "$SRC" rev-list --count HEAD).$(git -C "$SRC" rev-parse --short HEAD)"
 fi
 printf '%s\n' "$ver" > "$EXTEST_INIT_DIR/version"
+# Where this install came from, so `cachy-console update` knows what to update.
+printf '%s\n' "$SRC" > "$EXTEST_INIT_DIR/source"
 
 if (( extest_built )); then
     printf '  %s -> %s\n' "extest guard" "$EXTEST_INIT_DIR"
@@ -186,6 +205,10 @@ if (( WITH_SERVICES )); then
     systemctl --user daemon-reload
     systemctl --user enable --now cachy-console-watch.service
     systemctl --user enable --now cachy-console-audio.service
+    # enable --now leaves a running service on the old code.
+    if (( UPDATING )); then
+        systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service
+    fi
     say "  enabled: the Steam button opens console mode, and only the game you"
     say "           are looking at is audible."
 fi
@@ -206,7 +229,7 @@ elif [[ ! -x "$USB_HELPER" ]] || ! grep -q "subject.user == \"$USER\"" "$USB_RUL
     say "  Console mode can switch every pad but player one off, so Big Picture"
     say "  and games only see the one you picked. That writes a USB sysfs file"
     say "  and needs root once."
-    read -rp "  Install the USB helper with sudo? [Y/n] " reply
+    ask "  Install the USB helper with sudo? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
         tmp_rule="$(mktemp)"
         sed "s/__USER__/$USER/" "$SRC/share/root/50-cachy-console-usb.rules" >"$tmp_rule"
@@ -239,7 +262,7 @@ if ! cec_rule_current; then
     say "  With a USB-CEC adapter (Pulse-Eight), console mode turns the TV or"
     say "  projector on and off over HDMI-CEC (HDMI Link, Anynet+, SimpLink)."
     say "  Letting you use the adapter without being root needs one rule, once."
-    read -rp "  Install it with sudo? [Y/n] " reply
+    ask "  Install it with sudo? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
         if sudo install -D -m644 "$SRC/share/root/60-cachy-console-cec.rules" "$CEC_RULE" \
                 && sudo udevadm control --reload \
@@ -264,7 +287,7 @@ if have pacman && ! pacman -Q kernel-modules-hook >/dev/null 2>&1; then
     say "  afterwards (a PS5 controller, for one) stop being detected until you"
     say "  restart. kernel-modules-hook, from Arch's own repository, keeps them"
     say "  working until you get round to restarting."
-    read -rp "  Install it with sudo? [Y/n] " reply
+    ask "  Install it with sudo? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
         if sudo pacman -S --needed --noconfirm kernel-modules-hook \
                 && sudo systemctl enable linux-modules-cleanup.service; then
@@ -285,7 +308,7 @@ if have gamescope && ! getcap "$(command -v gamescope)" 2>/dev/null | grep -q ca
     say "== realtime scheduling =="
     say "  gamescope can hold its frame pacing under load only with CAP_SYS_NICE."
     say "  This needs root, and is the only part of the install that does."
-    read -rp "  Grant it now with sudo? [Y/n] " reply
+    ask "  Grant it now with sudo? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
         sudo setcap CAP_SYS_NICE=eip "$(command -v gamescope)" &&
             say "  granted." || warn "could not set the capability; carrying on without it."

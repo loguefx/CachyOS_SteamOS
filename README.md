@@ -197,6 +197,7 @@ cachy-console exit       # back to the desktop
 cachy-console settings   # the Cachy Console window: display, audio, controllers, TV
 cachy-console status     # check everything, and show what would run
 cachy-console report     # save a bug report to a file
+cachy-console update     # update to the latest release (--check only looks)
 cachy-console help       # every other command
 ```
 

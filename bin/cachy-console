@@ -50,6 +50,7 @@ back out of, not a different way to boot the machine.
   cachy-console restart-steam  bring the desktop Steam client back
   cachy-console report       save a bug report (status, versions, recent logs) to a file
   cachy-console version      which version is installed (also --version)
+  cachy-console update       update to the latest release (--check only looks)
   cachy-console help
 
 Options:
@@ -102,7 +103,9 @@ SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
                           "AUDIO_NEVER_MUTE", "AUDIO_PIN_VOICE", "MOUSE_LAYOUT_APPS",
                           # Waking the TV: read by cachy-console-display.
                           "SCREEN_WAKE", "SCREEN_PJLINK", "SCREEN_PJLINK_PASSWORD",
-                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT"))
+                          "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT",
+                          # Read by the Cachy Console window.
+                          "UPDATE_CHECK"))
 
 DRY_RUN = False
 DISPLAY_OVERRIDE = ""
@@ -2703,6 +2706,144 @@ def version():
     return "unknown"
 
 
+# ---- updates --------------------------------------------------------------
+#
+# Releases are git tags (v0.1.0) with a GitHub release on them. The check asks
+# GitHub's API for the latest one and nothing else: no identifiers are sent,
+# and it only runs when asked, or once a day from the Cachy Console window
+# when UPDATE_CHECK is on.
+
+RELEASES_URL = "https://api.github.com/repos/loguefx/CachyOS_SteamOS/releases/latest"
+
+
+def parse_version(text):
+    """(0, 1, 0) from 0.1.0, v0.1.0 or 0.1.0+r82.0c247d7; None if not one."""
+    m = re.match(r"v?(\d+)\.(\d+)\.(\d+)", (text or "").strip())
+    return tuple(int(x) for x in m.groups()) if m else None
+
+
+def latest_release():
+    """The newest release's version string, or "" when none is published.
+
+    Raises OSError when GitHub cannot be reached, so "no release" and "no
+    network" are never confused."""
+    import urllib.error
+    import urllib.request
+    url = os.environ.get("CACHY_CONSOLE_RELEASES_URL") or RELEASES_URL
+    req = urllib.request.Request(url, headers={
+        "Accept": "application/vnd.github+json", "User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return ""
+        raise OSError(f"GitHub answered {e.code}") from e
+    except (urllib.error.URLError, ValueError) as e:
+        raise OSError(str(getattr(e, "reason", e))) from e
+    tag = str(data.get("tag_name") or "")
+    return tag[1:] if tag.startswith("v") else tag
+
+
+def install_source():
+    """("package" | "checkout" | "home" | "unknown", source folder or "")."""
+    here = os.path.realpath(SELF)
+    if here.startswith("/usr/"):
+        return "package", ""
+    root = os.path.dirname(os.path.dirname(here))
+    if os.path.isfile(os.path.join(root, "VERSION")):
+        return "checkout", root
+    for d in (os.environ.get("CACHY_CONSOLE_LIB")
+              or os.path.expanduser("~/.local/lib/cachy-console"),):
+        try:
+            with open(os.path.join(d, "source")) as fh:
+                src = fh.read().strip()
+        except OSError:
+            continue
+        if src and os.path.isdir(src):
+            return "home", src
+    return "unknown", ""
+
+
+def update_check():
+    """What the check found, as a dict the settings window can read too."""
+    current = version()
+    result = {"current": current, "latest": "", "newer": False, "error": ""}
+    try:
+        latest = latest_release()
+    except OSError as e:
+        result["error"] = f"could not reach GitHub: {e}"
+        return result
+    result["latest"] = latest
+    have, new = parse_version(current), parse_version(latest)
+    result["newer"] = bool(have and new and new > have)
+    return result
+
+
+def update_command(args):
+    check = update_check()
+    if "--json" in args:
+        print(json.dumps(check))
+        return 0
+    if check["error"]:
+        warn(check["error"])
+        return 1
+    if not check["latest"]:
+        say(f"{NAME} {check['current']}: no release has been published yet.")
+        return 0
+    if not check["newer"]:
+        say(f"{NAME} {check['current']} is up to date (latest release {check['latest']}).")
+        return 0
+    say(f"Version {check['latest']} is available (you have {check['current']}).")
+    if "--check" in args:
+        return 0
+
+    kind, src = install_source()
+    if kind == "package":
+        say("This copy came from a package, so update it with the rest of the system:")
+        say("  paru -Syu      (or: sudo pacman -Syu)")
+        return 1
+    if kind == "unknown":
+        say("Cannot tell where this copy was installed from. Install it again with:")
+        say("  bash <(curl -fsSL https://raw.githubusercontent.com/loguefx/"
+            "CachyOS_SteamOS/main/get.sh)")
+        return 1
+    if session_running():
+        say("Leave console mode first: updating restarts the Steam-button service.")
+        return 1
+
+    def git(*a):
+        return run(["git", "-C", src, *a], stdout=subprocess.PIPE,
+                   stderr=subprocess.STDOUT, text=True)
+
+    # Only a plain copy of main moves. A checkout on another branch, or with
+    # changes of its own, is someone's working copy, and is theirs to update.
+    branch = git("rev-parse", "--abbrev-ref", "HEAD").stdout.strip()
+    if branch != "main":
+        say(f"{src} is on branch {branch or '?'}, not main, so it is left alone.")
+        say("Update it with git yourself, then run ./install.sh.")
+        return 1
+    if git("status", "--porcelain", "--untracked-files=no").stdout.strip():
+        say(f"{src} has changes of its own, so it is left alone.")
+        return 1
+    tag = f"v{check['latest']}"
+    say(f"Fetching {tag} into {src} ...")
+    for step in (("fetch", "--quiet", "--tags", "origin"),
+                 ("merge", "--ff-only", "--quiet", tag)):
+        res = git(*step)
+        if res.returncode != 0:
+            warn(f"git {step[0]} failed: {res.stdout.strip()}")
+            return 1
+    say("Installing ...")
+    res = run([os.path.join(src, "install.sh"), "--update"], stdin=DEVNULL)
+    if res.returncode != 0:
+        warn("install.sh did not finish; run it in a terminal to see why: "
+             f"{src}/install.sh")
+        return 1
+    say(f"Updated to {check['latest']}.")
+    return 0
+
+
 # Settings whose values never belong in a file someone posts in an issue.
 SECRET_WORDS = ("PASSWORD", "TOKEN", "SECRET", "KEY")
 
@@ -2812,7 +2953,8 @@ def report(args):
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky", "screen", "version", "report"))
+                      "decky", "screen", "version", "report",
+                      "update"))
 
 
 def exec_helper(name, args=()):
@@ -2895,6 +3037,8 @@ def main(argv):
         return 0
     if command == "report":
         return report(args)
+    if command == "update":
+        return update_command(args)
     # gamescope's child during a start; not something to run by hand.
     if command == "steam-in-session":
         steam_in_session()

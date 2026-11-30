@@ -51,4 +51,5 @@ running, in which case that waits until you leave it.
 | `SCREEN_WAKE_WAIT` | `60` | Seconds to wait for a screen powered on over PJLink or CEC to appear |
 | `DECKY` | `auto` | Decky Loader's Quick Access plugins. With Decky installed and its own `plugin_loader` service stopped, console mode runs it for the session only. With the service running it is already everywhere, and is left alone. `off` never starts it. See `cachy-console decky` |
 | `TRAY_ICON` | `on` | A tray icon on the desk while console mode runs: which screen and for how long, and a menu to leave console mode (it asks first), open the settings or save a bug report. Needs `libayatana-appindicator` |
+| `UPDATE_CHECK` | `on` | The Cachy Console window asks GitHub for the latest release when it opens, at most once a day, and offers **Update now** when there is a newer one. Nothing about you or the PC is sent. `cachy-console update` does the same from a terminal; it only moves a clean copy of `main`, never a checkout on another branch or with changes, and not while console mode is running |
 | `EXTRA_GAMESCOPE_ARGS` | empty | Passed straight through, quotes honoured, e.g. `--hdr-itm-enabled` |
