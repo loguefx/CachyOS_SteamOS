@@ -141,7 +141,10 @@ files into `/usr`. To build it from a release tag yourself:
 cd packaging/cachyos && makepkg -si
 ```
 
-`first-run` enables the Steam-button and audio services, picks a display, and
+`first-run` opens the **setup guide**: a short window that asks which screen
+is the TV, plays a test sound on the output you pick, asks which controller is
+player one, and offers HDR and the extras. It then enables the Steam-button and
+audio services, saves the display, and
 queues Discord / Spotify library tiles. Steam rewrites its shortcut file
 from memory when it quits, so those tiles are written the next time Steam is
 not running — you do not have to close it first.
@@ -198,6 +201,7 @@ cachy-console settings   # the Cachy Console window: display, audio, controllers
 cachy-console status     # check everything, and show what would run
 cachy-console report     # save a bug report to a file
 cachy-console update     # update to the latest release (--check only looks)
+cachy-console cpu-power on  # show CPU watts in the performance overlay
 cachy-console help       # every other command
 ```
 

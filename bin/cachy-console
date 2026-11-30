@@ -46,11 +46,12 @@ back out of, not a different way to boot the machine.
   cachy-console decky        Decky Loader in console mode: whether it is in, and how
   cachy-console screen on|off|status  wake the TV the way console mode does, or put it back
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
-  cachy-console first-run    enable services, pick a display, queue couch tiles
+  cachy-console first-run    the setup guide (--terminal asks here instead)
   cachy-console restart-steam  bring the desktop Steam client back
   cachy-console report       save a bug report (status, versions, recent logs) to a file
   cachy-console version      which version is installed (also --version)
   cachy-console update       update to the latest release (--check only looks)
+  cachy-console cpu-power on|off|status  CPU watts in the performance overlay
   cachy-console help
 
 Options:
@@ -2292,7 +2293,16 @@ def retire_home_install():
         say("  removed leftover home-install copies so /usr is what runs")
 
 
-def first_run():
+def first_run(args=()):
+    # In a desktop session the setup guide asks the same questions in a window,
+    # and calls back here with --terminal to do the rest.
+    guide = sibling(f"{NAME}-guide")
+    graphical = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
+    if "--terminal" not in args and guide and graphical and not DRY_RUN:
+        say("Opening the setup guide… (`first-run --terminal` asks here instead)")
+        if run([guide]).returncode == 0:
+            return 0
+        say("The guide could not open; asking here instead.")
     say(f"== {NAME} first-run ==")
     retire_home_install()
     ok(["systemctl", "--user", "import-environment", "DISPLAY", "WAYLAND_DISPLAY",
@@ -2308,7 +2318,9 @@ def first_run():
         setup()
     else:
         say(f"  display already saved: {CFG['DISPLAY']}")
-    run([find_helper(f"{NAME}-shortcut"), "--queue-defaults"])
+    if "--no-tiles" not in args:
+        run([find_helper(f"{NAME}-shortcut"), "--queue-defaults"])
+    return 0
 
 
 # ---- status -------------------------------------------------------------
@@ -2725,6 +2737,113 @@ def hide_controllers():
     return 0
 
 
+# ---- CPU power in the performance overlay ---------------------------------
+#
+# MangoHud reads CPU watts from the RAPL energy counter, which the kernel has
+# made root-only since 2020: watching a CPU's power use closely enough can leak
+# what it is computing (the PLATYPUS attack). On a PC one person games on that
+# risk is small, so this lets that person's group -- not everyone -- read it,
+# and only when asked. Off again removes the rule and puts the files back.
+
+POWERCAP = os.environ.get("CACHY_CONSOLE_POWERCAP", "/sys/class/powercap")
+CPU_POWER_RULE = "/etc/udev/rules.d/61-cachy-console-cpu-power.rules"
+
+# Run as root, with the rule as $1 and its destination as $2 (on), or no rule
+# (off). The counters change mode right away; the rule keeps it at boot.
+CPU_POWER_SCRIPT = r"""
+set -e
+if [ -n "$1" ]; then
+    install -Dm644 "$1" "$2"
+    udevadm control --reload
+    udevadm trigger --subsystem-match=powercap --action=change
+else
+    rm -f "$2"
+    for f in /sys/class/powercap/intel-rapl:*/energy_uj; do
+        [ -e "$f" ] || continue
+        chgrp root "$f"; chmod 0400 "$f"
+    done
+fi
+"""
+
+
+def cpu_power_counters():
+    import glob
+    return sorted(glob.glob(os.path.join(POWERCAP, "intel-rapl:*", "energy_uj")))
+
+
+def cpu_power_state():
+    """("on" | "off" | "none", sentence)."""
+    counters = cpu_power_counters()
+    if not counters:
+        return "none", "this CPU has no RAPL energy counter the overlay can read"
+    if all(os.access(f, os.R_OK) for f in counters):
+        return "on", "the overlay can read CPU power"
+    return "off", ("CPU power reads 0 W: the kernel lets only root read the "
+                   "energy counter")
+
+
+def cpu_power_command(args):
+    import grp
+    import tempfile
+    want = next((a for a in args if a in ("on", "off", "status")), "status")
+    state, why = cpu_power_state()
+    if want == "status":
+        say(f"CPU power in the overlay: {state} ({why})")
+        if state == "off":
+            say(f"  {NAME} cpu-power on   lets your group read it (asks for your password)")
+        return 0
+    if state == "none":
+        say(f"Nothing to do: {why}.")
+        return 0
+    if want == "on" and state == "on" and os.path.exists(CPU_POWER_RULE):
+        say("Already on.")
+        return 0
+    if want == "off" and state == "off" and not os.path.exists(CPU_POWER_RULE):
+        say("Already off.")
+        return 0
+    group = grp.getgrgid(os.getgid()).gr_name
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]*", group):
+        die(f"cannot write a rule for the group name {group!r}")
+    rule = (f"# Written by `{NAME} cpu-power on`; removed by `{NAME} cpu-power off`.\n"
+            f"# Lets the group {group} read the CPU energy counter, so MangoHud can\n"
+            "# show CPU watts. The kernel keeps it root-only by default (PLATYPUS).\n"
+            'SUBSYSTEM=="powercap", KERNEL=="intel-rapl:*", ACTION=="add|change", '
+            f'RUN+="/usr/bin/chgrp {group} /sys%p/energy_uj", '
+            'RUN+="/usr/bin/chmod 0440 /sys%p/energy_uj"\n')
+    if DRY_RUN:
+        say(f"Would write {CPU_POWER_RULE}:" if want == "on" else
+            f"Would remove {CPU_POWER_RULE} and make the counters root-only again")
+        if want == "on":
+            indent(rule, "  ")
+        return 0
+    if not have("pkexec"):
+        die("needs pkexec (polkit) to change who can read the counter")
+    if want == "on":
+        with tempfile.NamedTemporaryFile("w", delete=False) as fh:
+            fh.write(rule)
+            tmp = fh.name
+        try:
+            rc = run(["pkexec", "/bin/sh", "-c", CPU_POWER_SCRIPT, "sh", tmp,
+                      CPU_POWER_RULE]).returncode
+        finally:
+            os.unlink(tmp)
+    else:
+        rc = run(["pkexec", "/bin/sh", "-c", CPU_POWER_SCRIPT, "sh", "",
+                  CPU_POWER_RULE]).returncode
+    if rc != 0:
+        die(f"not changed (pkexec exited {rc})")
+    # udev applies the change a moment after trigger returns.
+    for _ in range(20):
+        state, why = cpu_power_state()
+        if (state == "on") == (want == "on"):
+            break
+        time.sleep(0.1)
+    say(f"CPU power in the overlay: {state} ({why}).")
+    if want == "on" and state == "on":
+        say("It shows from the next console mode session.")
+    return 0 if (state == "on") == (want == "on") else 1
+
+
 # ---- main ---------------------------------------------------------------
 
 # ---- version and bug reports ----------------------------------------------
@@ -3012,7 +3131,7 @@ COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
                       "decky", "screen", "version", "report",
-                      "update", "restore-hdr"))
+                      "update", "restore-hdr", "cpu-power"))
 
 
 def exec_helper(name, args=()):
@@ -3083,7 +3202,7 @@ def main(argv):
     if command == "shortcut":
         exec_helper(f"{NAME}-shortcut", args)
     if command == "first-run":
-        return first_run()
+        return first_run(args)
     if command == "decky":
         return decky_command()
     if command == "screen":
@@ -3097,6 +3216,8 @@ def main(argv):
         return report(args)
     if command == "update":
         return update_command(args)
+    if command == "cpu-power":
+        return cpu_power_command(args)
     # The watcher runs this at login, for a session that died with HDR on.
     if command == "restore-hdr":
         restore_leftover_hdr()

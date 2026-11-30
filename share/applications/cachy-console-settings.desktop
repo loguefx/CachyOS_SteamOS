@@ -18,7 +18,7 @@ X-GNOME-Keywords=cachy;console;steam;display;gamescope;projector;
 X-KDE-Keywords=cachy,console,steam,display,gamescope,projector
 # Right-click the entry (KDE, GNOME and most others): the same as the Steam
 # button and as Power → Switch to Desktop.
-Actions=start;leave;
+Actions=start;leave;setup;
 
 [Desktop Action start]
 Name=Start console mode
@@ -29,3 +29,8 @@ Icon=cachy-console
 Name=Leave console mode
 Exec=cachy-console exit
 Icon=application-exit
+
+[Desktop Action setup]
+Name=Setup guide
+Exec=cachy-console-settings --setup
+Icon=cachy-console

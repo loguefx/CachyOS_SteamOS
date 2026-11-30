@@ -121,6 +121,65 @@ for path in ("install.sh", "uninstall.sh", "packaging/install-files.sh"):
               "cachy-console-tray" in fh.read(), True)
 
 print()
+print("CPU power in the overlay:")
+with tempfile.TemporaryDirectory() as home:
+    cap = os.path.join(home, "powercap")
+
+    def cpu(*args, mode=None):
+        if mode is not None:
+            os.makedirs(os.path.join(cap, "intel-rapl:0"), exist_ok=True)
+            counter = os.path.join(cap, "intel-rapl:0", "energy_uj")
+            if os.path.exists(counter):
+                os.remove(counter)
+            with open(counter, "w") as fh:
+                fh.write("123\n")
+            os.chmod(counter, mode)
+        return cli(home, "cpu-power", *args, env_extra={"CACHY_CONSOLE_POWERCAP": cap})
+
+    res = cli(home, "cpu-power", "status",
+              env_extra={"CACHY_CONSOLE_POWERCAP": os.path.join(home, "none")})
+    check("no RAPL counter is reported, not an error",
+          (res.returncode, "none" in res.stdout), (0, True))
+    # The real counter is root's; ours is the test's own, so "unreadable" is
+    # mode 000 here. Root reads anything, so these need an ordinary user.
+    if os.geteuid() != 0:
+        res = cpu("status", mode=0o000)
+        check("a root-only counter is off, with the command that turns it on",
+              ("overlay: off" in res.stdout, "cpu-power on" in res.stdout), (True, True))
+    res = cpu("status", mode=0o440)
+    check("a readable counter is on", "overlay: on" in res.stdout, True)
+    if os.geteuid() != 0:
+        res = cpu("on", "--dry-run", mode=0o000)
+        rule = res.stdout
+        check("the rule only lets this user's group read it, never everyone",
+              ("chmod 0440" in rule, "o+r" not in rule, "chgrp " in rule), (True, True, True))
+
+print()
+print("first-run:")
+with tempfile.TemporaryDirectory() as home:
+    # --terminal must never open the guide, whatever session it is in, and
+    # --no-tiles must leave Steam's shortcuts alone. No services exist here, so
+    # it only gets as far as saying so -- the point is what it did not run.
+    conf = os.path.join(home, ".config", "cachy-console")
+    os.makedirs(conf)
+    with open(os.path.join(conf, "config"), "w") as fh:
+        fh.write("DISPLAY=HDMI-A-1\n")
+    res = cli(home, "first-run", "--terminal", "--no-tiles",
+              env_extra={"WAYLAND_DISPLAY": "wayland-test",
+                         "PATH": os.path.join(home, "nothing") + ":/usr/bin:/bin"})
+    check("--terminal stays in the terminal",
+          ("setup guide" in res.stdout, "display already saved: HDMI-A-1" in res.stdout),
+          (False, True))
+with open(os.path.join(ROOT, "share", "applications",
+                       "cachy-console-settings.desktop")) as fh:
+    check("the app-menu entry offers the setup guide",
+          "Exec=cachy-console-settings --setup" in fh.read(), True)
+for path in ("install.sh", "uninstall.sh", "packaging/install-files.sh"):
+    with open(os.path.join(ROOT, path)) as fh:
+        check(f"{path} knows about cachy-console-guide",
+              "cachy-console-guide" in fh.read(), True)
+
+print()
 if FAILURES:
     print(f"{len(FAILURES)} failure(s)")
     sys.exit(1)
