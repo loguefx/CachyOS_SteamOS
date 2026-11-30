@@ -109,6 +109,7 @@ def gamescope_recorder(state):
     return GAMESCOPE + f"""printf "%s\\n" "$@" > {state}/gamescope-argv
 printf "%s\\n" "${{SDL_APP_ID:-}}" "${{SDL_VIDEO_X11_WMCLASS:-}}" > {state}/gamescope-class
 echo $$ > {state}/gamescope-pid
+echo "${{XDG_SESSION_TYPE:-}}" > {state}/session-type
 echo "$*" >> {state}/gamescope-runs
 echo gamescope >> {state}/sequence
 # What the desk's KWin holds while the session runs, read from inside it.
@@ -859,9 +860,16 @@ check("no frame limit or filter is imposed unless asked for",
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\n", mangoapp=True)
-w.started()
+env = w.env()
+env["XDG_SESSION_TYPE"] = "wayland"
+subprocess.run([os.path.join(w.bin, "cachy-console"), "start"],
+               capture_output=True, text=True, timeout=120, env=env)
 check("the overlay starts hidden: its settings file says so before mangoapp reads it",
       w.read("mangohud-during"), ["no_display"])
+# On the desktop's "wayland", mangoapp's GLFW picked Wayland inside the session,
+# failed, and segfaulted dozens of times a minute while gamescope restarted it.
+check("gamescope, and so mangoapp, is told the session is X11, not the desktop's wayland",
+      w.read("session-type"), ["x11"])
 w.clean()
 
 w = World("DISPLAY=HDMI-A-1\nPERF_OVERLAY=off\n", mangoapp=True)

@@ -1647,10 +1647,26 @@ def fall_back_to_sdl(gamescope):
     share_desk()
     if not resolve_display():
         die(RESOLVE_ERROR)
-    replacement = spawn(gamescope_argv(), stdin=DEVNULL)
+    replacement = spawn(gamescope_argv(), stdin=DEVNULL, env=gamescope_env())
     if replacement is None:
         die("could not start gamescope")
     return replacement
+
+
+# What gamescope itself, and so everything it starts, is given on top of ours.
+#
+# Everything inside the session is an X11 client of gamescope's own Xwayland,
+# but the desktop's XDG_SESSION_TYPE=wayland followed them in. mangoapp, the
+# performance overlay gamescope starts for --mangoapp, takes that as an
+# instruction: its GLFW picks Wayland, connects to gamescope's own socket, fails
+# to set up window decorations, and segfaults -- and gamescope starts it again,
+# dozens of times a minute, for the whole session. Steam's interface and the
+# games are X11 regardless, so the session says so. Only for gamescope: the
+# desktop client brought back afterwards keeps the desktop's own value.
+def gamescope_env():
+    env = dict(os.environ)
+    env["XDG_SESSION_TYPE"] = "x11"
+    return env
 
 
 def kill_tree(pid):
@@ -1754,7 +1770,7 @@ def start_console():
         # quitting -- measured here, that wait was 3.3s of the 10 it took Big
         # Picture to appear. Its child, steam-in-session, starts Big Picture once
         # the desktop client is gone.
-        session.gamescope = spawn(argv, stdin=DEVNULL)
+        session.gamescope = spawn(argv, stdin=DEVNULL, env=gamescope_env())
         if session.gamescope is None:
             die("could not start gamescope")
         if BACKEND == "wayland":
