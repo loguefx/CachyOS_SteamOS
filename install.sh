@@ -203,14 +203,17 @@ if (( WITH_SERVICES )); then
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
     systemctl --user daemon-reload
-    systemctl --user enable --now cachy-console-watch.service
-    systemctl --user enable --now cachy-console-audio.service
-    # enable --now leaves a running service on the old code.
     if (( UPDATING )); then
+        # An update keeps whatever was chosen: a service someone switched off
+        # stays off. Running ones are restarted onto the new code.
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service
+        say "  updated; services left as they were, running ones restarted."
+    else
+        systemctl --user enable --now cachy-console-watch.service
+        systemctl --user enable --now cachy-console-audio.service
+        say "  enabled: the Steam button opens console mode, and only the game you"
+        say "           are looking at is audible."
     fi
-    say "  enabled: the Steam button opens console mode, and only the game you"
-    say "           are looking at is audible."
 fi
 
 # Hiding other controllers during a session writes USB `authorized`, which
@@ -323,11 +326,15 @@ if (( WITH_SETUP )); then
     "$BIN_DIR/cachy-console" setup
 fi
 
-say
-say "== library tiles =="
-# Steam rewrites shortcuts.vdf from memory on exit, so these are queued when
-# it is running and written the next time it is not.
-"$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
+# Not on an update: tiles someone removed, or declined in the setup guide,
+# must not come back every time a new version is installed.
+if (( ! UPDATING )); then
+    say
+    say "== library tiles =="
+    # Steam rewrites shortcuts.vdf from memory on exit, so these are queued when
+    # it is running and written the next time it is not.
+    "$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
+fi
 
 say
 say "Installed. Useful commands:"

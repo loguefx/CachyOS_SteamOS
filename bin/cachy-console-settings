@@ -474,6 +474,20 @@ def save_report():
                   "read it before posting it, then attach it to an issue.")
 
 
+def in_background(work, deliver, schedule):
+    """work() off the main thread, then deliver(result) back on it.
+
+    schedule is the toolkit's way onto its main loop: GLib.idle_add for GTK,
+    root.after(0, ...) for Tk. Everything here that starts a program or asks
+    KWin goes through this, so opening the window never waits on one."""
+    import threading
+
+    def run():
+        result = work()
+        schedule(lambda: (deliver(result), False)[1])
+    threading.Thread(target=run, daemon=True).start()
+
+
 def privilege_state(command):
     """"on" | "off" | "none" from `cachy-console COMMAND status`, whose first
     line reads "...: on (why)" or "...: off ..."."""
@@ -539,7 +553,10 @@ def update_info():
     try:
         with open(UPDATE_CACHE) as fh:
             cached = json.load(fh)
-        if time.time() - cached.get("checked", 0) < DAY:
+        # Fresh, and about the version installed now: an update from a
+        # terminal or pacman since then makes it stale however new it is.
+        if (time.time() - cached.get("checked", 0) < DAY
+                and cached.get("current") == installed_version()):
             return cached
     except (OSError, ValueError):
         pass
@@ -752,12 +769,13 @@ def run_gtk():
             self.report_button.set_tooltip_text(REPORT_HINT)
             self.report_button.connect("clicked", self.on_report)
             buttons.pack_start(self.report_button, False, False, 0)
-            ver = installed_version()
-            if ver:
-                version_label = Gtk.Label(label=f"Version {ver}")
-                version_label.get_style_context().add_class("dim-label")
-                version_label.set_selectable(True)
-                buttons.pack_start(version_label, False, False, 0)
+            version_label = Gtk.Label()
+            version_label.get_style_context().add_class("dim-label")
+            version_label.set_selectable(True)
+            buttons.pack_start(version_label, False, False, 0)
+            in_background(installed_version,
+                          lambda v: version_label.set_text(f"Version {v}" if v else ""),
+                          GLib.idle_add)
             refresh = Gtk.Button(label="Refresh")
             refresh.connect("clicked", lambda *_: self.reload())
             save = Gtk.Button(label="Save")
@@ -785,12 +803,17 @@ def run_gtk():
             page.pack_start(row, False, False, 0)
             now = {"state": "none"}
 
-            def refresh(message=""):
-                now["state"] = privilege_state(command)
+            def show(state, message=""):
+                now["state"] = state
                 label.set_text((message + " " if message else "")
-                               + texts.get(now["state"], ""))
-                button.set_label(when_on if now["state"] == "on" else when_off)
-                button.set_sensitive(now["state"] in ("on", "off"))
+                               + texts.get(state, ""))
+                button.set_label(when_on if state == "on" else when_off)
+                button.set_sensitive(state in ("on", "off"))
+
+            def refresh(message=""):
+                button.set_sensitive(False)
+                in_background(lambda: privilege_state(command),
+                              lambda state: show(state, message), GLib.idle_add)
 
             def clicked(_button):
                 button.set_sensitive(False)
@@ -808,7 +831,13 @@ def run_gtk():
 
         def update_hdr_label(self):
             combo = self.setting_widgets["HDR"][1]
-            self.hdr_label.set_text(hdr_explanation(combo.get_active_id()))
+            mode = combo.get_active_id()
+            self.hdr_asked = mode
+
+            def deliver(text, mode=mode):
+                if self.hdr_asked == mode:  # an answer for an older choice is dropped
+                    self.hdr_label.set_text(text)
+            in_background(lambda: hdr_explanation(mode), deliver, GLib.idle_add)
 
         def check_for_update(self):
             import threading
@@ -1201,8 +1230,9 @@ def run_tk():
     hdr_setting, hdr_var = variables["HDR"]
 
     def update_hdr_text(*_):
-        hdr_text.set(hdr_explanation(value_of(hdr_var.get(), hdr_setting.choices)
-                                     or hdr_setting.default))
+        mode = value_of(hdr_var.get(), hdr_setting.choices) or hdr_setting.default
+        in_background(lambda: hdr_explanation(mode), hdr_text.set,
+                      lambda f: root.after(0, f))
     hdr_var.trace_add("write", update_hdr_text)
 
     page = pages["audio"]
@@ -1243,11 +1273,16 @@ def run_tk():
             side="left", fill="x", expand=True)
         now = {"state": "none"}
 
+        def show(state, message=""):
+            now["state"] = state
+            text.set((message + " " if message else "") + texts.get(state, ""))
+            button.config(text=when_on if state == "on" else when_off)
+            button.state(["!disabled"] if state in ("on", "off") else ["disabled"])
+
         def refresh(message=""):
-            now["state"] = privilege_state(command)
-            text.set((message + " " if message else "") + texts.get(now["state"], ""))
-            button.config(text=when_on if now["state"] == "on" else when_off)
-            button.state(["!disabled"] if now["state"] in ("on", "off") else ["disabled"])
+            in_background(lambda: privilege_state(command),
+                          lambda state: show(state, message),
+                          lambda f: root.after(0, f))
 
         def clicked():
             button.state(["disabled"])
@@ -1424,10 +1459,12 @@ def run_tk():
 
     report_btn = ttk.Button(btns, text="Save a bug report", command=on_report)
     report_btn.pack(side="left")
-    ver = installed_version()
-    if ver:
-        ttk.Label(btns, text=f"Version {ver}", foreground="gray").pack(
-            side="left", padx=8)
+    version_text = tk.StringVar()
+    ttk.Label(btns, textvariable=version_text, foreground="gray").pack(
+        side="left", padx=8)
+    in_background(installed_version,
+                  lambda v: version_text.set(f"Version {v}" if v else ""),
+                  lambda f: root.after(0, f))
     reload()
     check_for_update()
     root.mainloop()

@@ -535,15 +535,27 @@ def refuse_if_game_running():
 # "grep timing $XDG_RUNTIME_DIR/cachy-console-session.log". The watcher stamps
 # the press; a start from the menu or a terminal stamps itself.
 
+_T0 = None
+
+
+def start_stamp():
+    """When this start was asked for: the watcher's stamp, else now. Read once
+    and taken out of the environment, so nothing this process starts later --
+    the tray, the desktop Steam client -- carries a stamp from an old start."""
+    global _T0
+    if _T0 is None:
+        try:
+            _T0 = float(os.environ.pop("CACHY_CONSOLE_T0", ""))
+        except ValueError:
+            _T0 = time.time()
+    return _T0
+
+
 def mark(event):
     if DRY_RUN:
         return
-    try:
-        t0 = float(os.environ.get("CACHY_CONSOLE_T0", ""))
-    except ValueError:
-        t0 = time.time()
-        os.environ["CACHY_CONSOLE_T0"] = str(t0)
-    print(f"[timing] +{time.time() - t0:5.2f}s  {event}", file=sys.stderr, flush=True)
+    print(f"[timing] +{time.time() - start_stamp():5.2f}s  {event}",
+          file=sys.stderr, flush=True)
 
 
 def stop_steam():
@@ -584,6 +596,7 @@ SESSION_ONLY_ENV = (
     "NODEVICE_SELECT", "DISABLE_LAYER_MESA_ANTI_LAG",
     "GDK_BACKEND", "QT_QPA_PLATFORM",
     "MANGOHUD_CONFIGFILE",
+    "CACHY_CONSOLE_T0",
 )
 
 
@@ -957,9 +970,19 @@ def restore_sdr_brightness():
     try:
         with open(SDR_NOTE) as fh:
             connector, nits = fh.read().split()
-    except (OSError, ValueError):
+        nits = int(nits)
+    except OSError:
         return
-    if have("kscreen-doctor") and set_kscreen_sdr(connector, int(nits)):
+    except ValueError:
+        # Unreadable, so there is nothing to put back; kept, it would be
+        # retried on every start and every login for ever.
+        warn(f"ignoring an unreadable {SDR_NOTE}")
+        try:
+            os.remove(SDR_NOTE)
+        except OSError:
+            pass
+        return
+    if have("kscreen-doctor") and set_kscreen_sdr(connector, nits):
         try:
             os.remove(SDR_NOTE)
         except OSError:
@@ -1317,7 +1340,8 @@ def close_splash_when_ready():
     splash = sibling(f"{NAME}-splash")
     if splash and os.path.exists(splash_pidfile()):
         spawn([splash, "--close-when-ready", "--pidfile", splash_pidfile()],
-              stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr)
+              stdin=DEVNULL, stdout=DEVNULL, stderr=sys.stderr,
+              env=dict(os.environ, CACHY_CONSOLE_T0=str(start_stamp())))
 
 
 def steam_in_session():
@@ -1964,6 +1988,9 @@ def session_bin():
 
 def gamescope_env():
     env = dict(os.environ)
+    # Only the session itself gets the start's stamp: steam-in-session and the
+    # splash helper time their steps against it.
+    env["CACHY_CONSOLE_T0"] = str(start_stamp())
     found = session_bin()
     if found:
         env["PATH"] = f"{found}:{env.get('PATH', '')}"
@@ -2381,8 +2408,18 @@ def retire_home_install():
     for tool in ("cachy-console", "cachy-console-display", "cachy-console-watch",
                  "cachy-console-audio", "cachy-console-exit", "cachy-console-shortcut",
                  "cachy-console-app", "cachy-console-art", "cachy-console-settings",
-                 "cachy-console-session", "cachy-console-pads", "projector-exit"):
+                 "cachy-console-session", "cachy-console-pads", "projector-exit",
+                 "cachy-console-prompt", "cachy-console-compat", "cachy-console-splash",
+                 "cachy-console-tray", "cachy-console-guide"):
         path = os.path.join(bin_dir, tool)
+        if os.path.lexists(path):
+            os.remove(path)
+            removed = True
+    # What only the home install's own lookups read. The rest of that folder
+    # (the extest guard, steamos-session-select) is left: a package has its own.
+    lib = os.path.expanduser("~/.local/lib/cachy-console")
+    for name in ("version", "source"):
+        path = os.path.join(lib, name)
         if os.path.lexists(path):
             os.remove(path)
             removed = True
@@ -2403,8 +2440,13 @@ def first_run(args=()):
     graphical = os.environ.get("WAYLAND_DISPLAY") or os.environ.get("DISPLAY")
     if "--terminal" not in args and guide and graphical and not DRY_RUN:
         say("Opening the setup guide… (`first-run --terminal` asks here instead)")
-        if run([guide]).returncode == 0:
+        rc = run([guide]).returncode
+        if rc == 0:
             return 0
+        if rc == 2:
+            say("The setup guide was closed before Apply, so nothing was changed.")
+            say(f"Run `{NAME} first-run` again to finish setting up.")
+            return 1
         say("The guide could not open; asking here instead.")
     say(f"== {NAME} first-run ==")
     retire_home_install()
@@ -2888,7 +2930,7 @@ def cpu_power_state():
 def cpu_power_command(args):
     import grp
     import tempfile
-    want = next((a for a in args if a in ("on", "off", "status")), "status")
+    want = on_off_status(args, "cpu-power")
     state, why = cpu_power_state()
     if want == "status":
         say(f"CPU power in the overlay: {state} ({why})")
@@ -2972,8 +3014,18 @@ fi
 """
 
 
+def on_off_status(args, command):
+    """on / off / status from the arguments, or exit naming the choices."""
+    words = [a for a in args if not a.startswith("-")]
+    if not words:
+        return "status"
+    if words[0] not in ("on", "off", "status"):
+        die(f"{command} takes on, off or status, not {words[0]!r}")
+    return words[0]
+
+
 def realtime_command(args):
-    want = next((a for a in args if a in ("on", "off", "status")), "status")
+    want = on_off_status(args, "realtime")
     path = gamescope_path()
     if not path:
         die("gamescope is not installed")
@@ -3046,9 +3098,15 @@ def version():
         if git and git.returncode == 0 and short and short.returncode == 0:
             return f"{base}+r{git.stdout.strip()}.{short.stdout.strip()}"
         return base
-    for d in (os.environ.get("CACHY_CONSOLE_LIB")
-              or os.path.expanduser("~/.local/lib/cachy-console"),
-              "/usr/lib/cachy-console"):
+    # The lib folder of the copy that is running: a package in /usr must not
+    # report what an old home install left in ~/.local/lib.
+    if os.environ.get("CACHY_CONSOLE_LIB"):
+        dirs = (os.environ["CACHY_CONSOLE_LIB"],)
+    elif os.path.realpath(SELF).startswith("/usr/"):
+        dirs = ("/usr/lib/cachy-console",)
+    else:
+        dirs = (os.path.expanduser("~/.local/lib/cachy-console"),)
+    for d in dirs:
         try:
             with open(os.path.join(d, "version")) as fh:
                 found = fh.read().strip()
@@ -3092,8 +3150,12 @@ def latest_release():
         if e.code == 404:
             return ""
         raise OSError(f"GitHub answered {e.code}") from e
-    except (urllib.error.URLError, ValueError) as e:
-        raise OSError(str(getattr(e, "reason", e))) from e
+    except urllib.error.URLError as e:
+        raise OSError(f"could not reach GitHub: {e.reason}") from e
+    except OSError as e:  # timeouts and resets come as plain OSError
+        raise OSError(f"could not reach GitHub: {e}") from e
+    except ValueError as e:
+        raise OSError(f"GitHub's answer could not be read: {e}") from e
     tag = str(data.get("tag_name") or "")
     return tag[1:] if tag.startswith("v") else tag
 
@@ -3125,7 +3187,7 @@ def update_check():
     try:
         latest = latest_release()
     except OSError as e:
-        result["error"] = f"could not reach GitHub: {e}"
+        result["error"] = str(e)
         return result
     result["latest"] = latest
     have, new = parse_version(current), parse_version(latest)

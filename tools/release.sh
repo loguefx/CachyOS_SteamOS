@@ -95,12 +95,17 @@ git push -q origin "$MAIN" "$tag"
 body="$(python3 -c 'import json,sys; print(json.dumps({"tag_name": sys.argv[1],
     "name": "Cachy Console " + sys.argv[2], "body": sys.stdin.read(),
     "draft": False, "prerelease": False}))' "$tag" "$version" <<<"$notes")"
-url="$(curl -fsS -X POST -H "Authorization: Bearer $token" \
-        -H "Accept: application/vnd.github+json" \
+# The token goes to curl in a file only this user can read, never on its
+# command line, where any process on the machine could see it in ps.
+headers="$(mktemp)"
+chmod 600 "$headers"
+trap 'rm -f "$headers"; git checkout -q "$branch"' EXIT
+printf 'Authorization: Bearer %s\nAccept: application/vnd.github+json\n' "$token" > "$headers"
+unset token
+url="$(curl -fsS -X POST -H @"$headers" \
         "$REPO_API/releases" --data-binary @- <<<"$body" |
        python3 -c 'import json,sys; print(json.load(sys.stdin)["html_url"])')" ||
     die "the tag is pushed, but GitHub did not create the release; make it by hand from $tag"
-unset token
 
 say "Released: $url"
 say "Everyone's Cachy Console window will offer $version within a day."
