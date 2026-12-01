@@ -536,6 +536,8 @@ def refuse_if_game_running():
 # the press; a start from the menu or a terminal stamps itself.
 
 def mark(event):
+    if DRY_RUN:
+        return
     try:
         t0 = float(os.environ.get("CACHY_CONSOLE_T0", ""))
     except ValueError:
