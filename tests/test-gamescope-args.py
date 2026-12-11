@@ -136,7 +136,7 @@ state="$CACHY_TEST_STATE"
 echo "steam $*" >> "$state/sequence"
 case "$1" in
   -shutdown)  rm -f "$state/desktop-steam" ;;
-  -steamos3|-gamepadui) env | grep -E '^(PULSE_SINK|PULSE_SOURCE|LD_PRELOAD|CACHY_CONSOLE_PRELOAD|PATH)=' \
+  -steamos3|-gamepadui) env | grep -E '^(PULSE_SINK|PULSE_SOURCE|PULSE_PROP|PIPEWIRE_PROPS|LD_PRELOAD|CACHY_CONSOLE_PRELOAD|PATH)=' \
                   | sort > "$state/steam-env" ;;
 esac
 exit 0
@@ -578,8 +578,16 @@ check("the trackpad mouse layouts are written between the two clients, the "
       True)
 got = w.read("steam-env")
 check("Steam in the session still plays and listens where the settings say",
-      [e for e in got if e.startswith("PULSE_")],
+      [e for e in got if e.startswith(("PULSE_SINK", "PULSE_SOURCE"))],
       ["PULSE_SINK=alsa_output.fake", "PULSE_SOURCE=alsa_input.fake"])
+# WirePlumber remembers a stream's move by application name, so moving the
+# session's Chromium or Firefox to the television sent the desk's copy there
+# too, long after Big Picture closed. Marked streams are moved but never
+# remembered.
+check("its streams are marked so moving them to the TV is not remembered",
+      [e for e in got if e.startswith(("PULSE_PROP", "PIPEWIRE_PROPS"))],
+      ["PIPEWIRE_PROPS={ state.restore-target=false }",
+       "PULSE_PROP=state.restore-target=false"])
 check("and does not turn the trackpad into a desktop mouse",
       [e for e in got if "PRELOAD" in e], [])
 path = next((e[5:] for e in got if e.startswith("PATH=")), "")

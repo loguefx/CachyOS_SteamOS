@@ -617,6 +617,58 @@ SESSION_ONLY_ENV = (
     "CACHY_CONSOLE_T0",
 )
 
+# Marks every audio stream console mode starts so WirePlumber never remembers
+# where it was moved. WirePlumber saves the output a stream is moved to under the
+# application's *name*, and plays every later stream with that name there. So
+# when the session moved Steam's browser ("Chromium"), a game, or Firefox onto
+# the television, the same program at the desk opened on the television too, for
+# good, with Big Picture long closed. A stream carrying state.restore-target=false
+# is moved but not remembered (and not restored to a desk choice either), so it
+# follows PULSE_SINK. libpulse clients read PULSE_PROP, PipeWire ones
+# PIPEWIRE_PROPS; Steam's games inherit both.
+NO_REMEMBER_TOKEN = "state.restore-target=false"
+NO_REMEMBER_ENV = {
+    "PULSE_PROP": NO_REMEMBER_TOKEN,
+    "PIPEWIRE_PROPS": "{ %s }" % NO_REMEMBER_TOKEN,
+}
+
+
+def mark_session_streams(environ=None):
+    """Add the no-remember mark, keeping whatever the user already had there."""
+    environ = os.environ if environ is None else environ
+    for key, ours in NO_REMEMBER_ENV.items():
+        have_ = environ.get(key, "").strip()
+        if not have_:
+            environ[key] = ours
+        elif NO_REMEMBER_TOKEN in have_:
+            continue
+        elif key == "PIPEWIRE_PROPS" and have_.endswith("}"):
+            environ[key] = have_[:-1].rstrip() + " " + NO_REMEMBER_TOKEN + " }"
+        else:
+            environ[key] = have_ + " " + NO_REMEMBER_TOKEN
+
+
+def unmark_env_args(environ=None):
+    """`env` arguments that take the mark back off for a client at the desk.
+
+    Only our part goes: a PULSE_PROP the user set themselves stays as it was.
+    """
+    environ = os.environ if environ is None else environ
+    unset, assign = [], []
+    for key in NO_REMEMBER_ENV:
+        val = environ.get(key)
+        if val is None or NO_REMEMBER_TOKEN not in val:
+            continue
+        rest = val.replace(NO_REMEMBER_TOKEN, " ")
+        bare = rest.replace("{", "").replace("}", "").strip()
+        if not bare:
+            unset += ["-u", key]
+        else:
+            assign.append(f"{key}={' '.join(rest.split())}")
+    # env reads options before assignments; an -u after one is taken for the
+    # command.
+    return unset + assign
+
 
 # Started detached, and in its own transient scope where the user manager can
 # make one: the client has to outlive whoever asked for it. This process is about
@@ -627,6 +679,8 @@ def launch_desktop_steam(plain=False):
     clean = ["env"]
     for key in SESSION_ONLY_ENV:
         clean += ["-u", key]
+    # The desk client's streams should be remembered like any other program's.
+    clean += unmark_env_args()
     # The extest preload is not one of them. A default is not a request: adding
     # it here would quietly change how the trackpad behaves in the client the user
     # runs at their desk, every time console mode ended. It belongs to the
@@ -1229,6 +1283,9 @@ def gamescope_argv():
 # Routes audio to the console display and exports what Steam should play through
 # and listen on. Run in the process that will start Steam, so Steam inherits it.
 def route_audio():
+    # First, and whether or not a device matches: the session moves its streams
+    # onto the console output either way, and no move may outlive the session.
+    mark_session_streams()
     route_log, sink = "", ""
     # A screen that has just woken brings its HDMI audio port up a moment after
     # the screen itself, and until it does the saved device cannot be matched:
