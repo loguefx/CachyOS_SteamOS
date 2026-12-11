@@ -726,7 +726,29 @@ def cec_method(config):
     return None
 
 
+class CECError(Exception):
+    """The adapter worked, but the TV did not answer on the CEC bus."""
+
+
+CEC_NO_ANSWER = ("the TV or projector did not answer on HDMI-CEC. Turn on its CEC "
+                 "setting (Optoma: HDMI Link; Samsung: Anynet+; LG: SimpLink) and set "
+                 "its standby to Active rather than Eco, so CEC stays awake while it "
+                 "is off. The USB-CEC adapter has to sit between the PC and the "
+                 "screen's HDMI input.")
+
+# libcec's debug log for the TV (logical address 0). It polls the TV as it
+# connects -- a TV in standby still acknowledges a poll if its CEC is awake --
+# and logs any frame the TV sends. cec-client -s exits 0 whether or not anyone
+# acknowledged, and quits straight after queueing the command, before its own
+# transmit result comes back, so these lines are the only acknowledgement there is.
+_CEC_TV_ANSWERED = re.compile(r"TV \(0\): device status changed into 'present'|>> TV \(0\) ->")
+
+
 def cec_power(config, on):
+    """Power the TV on or put it in standby over HDMI-CEC.
+
+    False when there is no adapter to send through, or it failed. Raises
+    CECError when the command went out but the TV never acknowledged it."""
     method = cec_method(config)
     if method == "cec-ctl":
         device = cec_devices()[0]
@@ -734,17 +756,27 @@ def cec_power(config, on):
         argv = ["cec-ctl", "-d", device, "--playback", "--to", "0",
                 "--image-view-on" if on else "--standby"]
         try:
-            return subprocess.run(argv, capture_output=True, timeout=15).returncode == 0
+            res = subprocess.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return False
+        # The kernel reports a transmit nobody acknowledged as "Not Acknowledged".
+        if "Not Acknowledged" in res.stdout + res.stderr:
+            raise CECError(CEC_NO_ANSWER)
+        return res.returncode == 0
     if method == "cec-client":
         try:
             # -t p: announce as a playback device, as a games machine is to a TV.
-            return subprocess.run(["cec-client", "-t", "p", "-s", "-d", "1"],
-                                  input=f"{'on' if on else 'standby'} 0\n",
-                                  capture_output=True, text=True, timeout=30).returncode == 0
+            # -d 17: errors, plus the debug lines that say whether the TV answered.
+            res = subprocess.run(["cec-client", "-t", "p", "-s", "-d", "17"],
+                                 input=f"{'on' if on else 'standby'} 0\n",
+                                 capture_output=True, text=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             return False
+        if res.returncode != 0:
+            return False
+        if not _CEC_TV_ANSWERED.search(res.stdout + res.stderr):
+            raise CECError(CEC_NO_ANSWER)
+        return True
     return False
 
 
@@ -798,13 +830,21 @@ def cmd_screen_wake(args):
                 powered.append("PJLink")
         except PJLinkError as exc:
             print(f"cachy-console-display: PJLink: {exc}", file=sys.stderr)
-        if cec_power(config, True):
-            done["cec"] = True
-            powered.append("HDMI-CEC")
+        cec_silent = ""
+        try:
+            if cec_power(config, True):
+                done["cec"] = True
+                powered.append("HDMI-CEC")
+        except CECError as exc:
+            cec_silent = str(exc)
+        if cec_silent and powered:
+            # PJLink went through, so this is only worth a mention.
+            print(f"cachy-console-display: HDMI-CEC: {cec_silent}", file=sys.stderr)
         write_screen_state(done)
-        # An adapter that is there but cannot be used is the thing to fix, so it
-        # is what is said, rather than the general advice.
-        problem = cec_problem(config)
+        # An adapter that is there but cannot be used, or a TV that does not
+        # answer it, is the thing to fix, so it is what is said, rather than the
+        # general advice.
+        problem = cec_problem(config) or cec_silent
         if not powered and problem:
             raise DisplayError(f"Could not turn {connector} on: {problem}")
         if not powered:
@@ -851,8 +891,11 @@ def cmd_screen_sleep(args):
         except PJLinkError as exc:
             print(f"cachy-console-display: PJLink: {exc}", file=sys.stderr)
     if switch_off and done.get("cec"):
-        if cec_power(config, False):
-            print(f"put {connector} in standby (HDMI-CEC)")
+        try:
+            if cec_power(config, False):
+                print(f"put {connector} in standby (HDMI-CEC)")
+        except CECError as exc:
+            print(f"cachy-console-display: HDMI-CEC: {exc}", file=sys.stderr)
     try:
         os.remove(SCREEN_STATE)
     except OSError:

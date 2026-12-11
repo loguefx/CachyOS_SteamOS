@@ -43,6 +43,13 @@ FAKES = os.path.join(ROOT, "bin")
 os.makedirs(FAKES)
 os.makedirs(os.path.join(ROOT, "config", "cachy-console"))
 os.makedirs(os.path.join(ROOT, "run"))
+# An empty /sys and /dev until the CEC cases make their own, so a real USB-CEC
+# adapter on the machine running the tests is never found -- or sent a real
+# power-on through the real cec-client.
+os.makedirs(os.path.join(ROOT, "nosys", "class", "tty"))
+os.makedirs(os.path.join(ROOT, "nodev"))
+os.environ.update(CACHY_CONSOLE_SYSFS=os.path.join(ROOT, "nosys"),
+                  CACHY_CONSOLE_DEV=os.path.join(ROOT, "nodev"))
 os.environ.update(XDG_CONFIG_HOME=os.path.join(ROOT, "config"),
                   XDG_RUNTIME_DIR=os.path.join(ROOT, "run"),
                   XDG_CURRENT_DESKTOP="KDE",
@@ -69,16 +76,29 @@ esac
 """
 
 # libcec's client: lists one adapter, and powers the TV on or off from stdin.
+# With CACHY_TEST_CEC_DEAF set the TV's CEC is asleep (Eco standby, HDMI Link
+# off): nothing acknowledges, and cec-client still exits 0, as the real one does.
 CEC_CLIENT = r"""#!/bin/bash
 if [[ "$1" == -l ]]; then echo "Found devices: 1"; exit 0; fi
 read -r line
 echo "cec-client $* <<< $line" >> "$CACHY_TEST_LOG"
+echo "DEBUG:   [  251]	<< Broadcast (F) -> TV (0): POLL"
+if [[ -n "$CACHY_TEST_CEC_DEAF" ]]; then
+    echo "DEBUG:   [  388]	CEC transmission - received response - TRANSMIT_FAILED_ACK"
+    echo "DEBUG:   [  471]	TV (0): device status changed into 'not present'"
+    exit 0
+fi
+echo "DEBUG:   [  390]	TV (0): device status changed into 'present'"
 [[ "$line" == "on 0" && "$(cat "$CACHY_TEST_TV")" == gone ]] && echo off > "$CACHY_TEST_TV"
 exit 0
 """
 
 CEC_CTL = r"""#!/bin/bash
 echo "cec-ctl $*" >> "$CACHY_TEST_LOG"
+if [[ -n "$CACHY_TEST_CEC_DEAF" ]]; then
+    echo "	Tx, Not Acknowledged (4), Max Retries"
+    exit 0
+fi
 [[ "$*" == *--image-view-on* && "$(cat "$CACHY_TEST_TV")" == gone ]] && echo off > "$CACHY_TEST_TV"
 exit 0
 """
@@ -188,6 +208,23 @@ spec = importlib.util.spec_from_loader("ccd", loader)
 ccd = importlib.util.module_from_spec(spec)
 loader.exec_module(ccd)
 ccd.cec_devices = lambda: []          # no kernel CEC device unless a case says so
+
+
+# Only the fake CEC tools exist, whether or not libcec is installed here.
+class _Shutil:
+    def __getattr__(self, name):
+        return getattr(shutil, name)
+
+    @staticmethod
+    def which(name, *a, **k):
+        found = shutil.which(name, *a, **k)
+        if name in ("cec-client", "cec-ctl") and found and \
+                os.path.dirname(found) != FAKES:
+            return None
+        return found
+
+
+ccd.shutil = _Shutil()
 
 
 class Args:
@@ -323,12 +360,23 @@ configure("")
 set_tv("gone")
 rc, _ = wake()
 check("once it can be opened, libcec's client powers the TV on, as a playback device",
-      [l for l in log() if l.startswith("cec-client")], ["cec-client -t p -s -d 1 <<< on 0"])
+      [l for l in log() if l.startswith("cec-client")], ["cec-client -t p -s -d 17 <<< on 0"])
 check("and once it appears its output is switched on", (rc, tv()), (0, "on"))
 sleep()
 check("leaving puts it in standby the same way",
       [l for l in log() if l.startswith("cec-client")][-1],
-      "cec-client -t p -s -d 1 <<< standby 0")
+      "cec-client -t p -s -d 17 <<< standby 0")
+
+# Eco standby, or HDMI Link off: cec-client exits 0 though nothing answered.
+configure("")
+set_tv("gone")
+os.environ["CACHY_TEST_CEC_DEAF"] = "1"
+rc, why = wake()
+del os.environ["CACHY_TEST_CEC_DEAF"]
+check("a TV that never acknowledges is a failure that says so, not a 60s wait",
+      (rc, "did not answer on HDMI-CEC" in why, "HDMI Link" in why, "Eco" in why,
+       record().get("cec")),
+      (2, True, True, True, None))
 
 configure("SCREEN_CEC=off\n")
 set_tv("gone")
@@ -348,6 +396,13 @@ sleep()
 check("and put in standby with it",
       [l for l in log() if l.startswith("cec-ctl")][-1],
       "cec-ctl -d /dev/cec0 --playback --to 0 --standby")
+configure("")
+set_tv("gone")
+os.environ["CACHY_TEST_CEC_DEAF"] = "1"
+rc, why = wake()
+del os.environ["CACHY_TEST_CEC_DEAF"]
+check("and a TV that does not acknowledge cec-ctl is said as such too",
+      (rc, "did not answer on HDMI-CEC" in why), (2, True))
 ccd.cec_devices = lambda: []
 remove_fake("cec-ctl")
 
