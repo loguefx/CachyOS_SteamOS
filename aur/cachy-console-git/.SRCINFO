@@ -1,6 +1,6 @@
 pkgbase = cachy-console-git
 	pkgdesc = Steam Big Picture in gamescope on one display, from the Steam button
-	pkgver = r105.7666035
+	pkgver = r109.c67489a
 	pkgrel = 1
 	url = https://github.com/loguefx/CachyOS_SteamOS
 	install = cachy-console-git.install
