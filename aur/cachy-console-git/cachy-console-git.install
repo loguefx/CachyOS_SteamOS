@@ -36,6 +36,10 @@ post_upgrade() {
     echo "  and can follow the TV's HDR setting. A config written before has HDR=off;"
     echo "  change it to HDR=auto in ~/.config/cachy-console/config to use it."
     echo
+    echo "  Guitars and drums (PS3, Wii, PS4/PS5 Rock Band 4, Riffmaster, Santroller)"
+    echo "  now work in every game in console mode. Unplug and replug one that was"
+    echo "  connected during the upgrade so the new udev rule applies to it."
+    echo
 }
 
 post_remove() {
