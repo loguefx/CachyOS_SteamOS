@@ -2296,6 +2296,12 @@ STEAM_BUTTON=on
 # any controller's guide button start it. Read by cachy-console-watch.service.
 GUIDE_PRIMARY_ONLY=on
 
+# When the PC wakes from sleep in console mode and something locks the screen
+# on wake (a remote desktop host whose viewer dropped, for one), unlock it again
+# if it was unlocked before the sleep, so the Steam button goes straight back
+# to Big Picture without a keyboard. Read by cachy-console-watch.service.
+UNLOCK_AFTER_WAKE=on
+
 # With two or more games running, mute every game except the one you are
 # looking at. Read by cachy-console-audio.service.
 AUDIO_FOCUS=on
