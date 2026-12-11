@@ -100,8 +100,8 @@ CONSOLE_ENV = {
     "GDK_BACKEND": "x11",
     "QT_QPA_PLATFORM": "xcb",
     "MANGOHUD_CONFIGFILE": "/run/user/1000/cachy-console/mangohud.conf",
-    "PULSE_PROP": "state.restore-target=false",
-    "PIPEWIRE_PROPS": "{ state.restore-target=false }",
+    "PULSE_PROP": "state.restore-target=false state.restore-props=false",
+    "PIPEWIRE_PROPS": "{ state.restore-target=false state.restore-props=false }",
 }
 
 
@@ -306,8 +306,8 @@ check("and it is not asked for twice", len(refused.scope_attempts), 1)
 
 # Only the mark is console mode's. Properties the user set for themselves were
 # there before the session and stay after it.
-own = run(env={"PULSE_PROP": "media.role=game state.restore-target=false",
-               "PIPEWIRE_PROPS": "{ node.latency=256/48000 state.restore-target=false }"}
+own = run(env={"PULSE_PROP": "media.role=game state.restore-target=false state.restore-props=false",
+               "PIPEWIRE_PROPS": "{ node.latency=256/48000 state.restore-target=false state.restore-props=false }"}
           ).steam_env()
 check("a PULSE_PROP of the user's own survives, without the mark",
       own.get("PULSE_PROP"), "media.role=game")
