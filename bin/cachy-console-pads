@@ -439,7 +439,11 @@ def plan(kind, present, hidden):
             want.update(c["targets"])
     off = sorted(n for n in want - here
                  if _attr(os.path.join(USB_DEVICES, n, "authorized")) == "1")
-    return off, sorted(here - want)
+    # What we hid stays hidden while player one is here. Switching a device
+    # off at USB takes its interfaces and joystick node with it, so the scan
+    # above no longer sees it as a controller at all; restoring "here - want"
+    # put it straight back on, and it flapped off and on every tick.
+    return off, []
 
 
 class Hider:

@@ -474,6 +474,11 @@ check("and nothing is restored that we did not hide", on, [])
 off, on = pads.plan("steam", True, {"5-2"})
 check("one already off is not switched off again",
       "5-2" not in off and "3-2" in off, True)
+shutil.rmtree(os.path.join(usb, "3-2:1.0"))
+write_attr(os.path.join(usb, "3-2"), "authorized", "0")
+off, on = pads.plan("steam", True, {"3-2"})
+check("an Xbox pad switched off loses its interfaces but stays off",
+      (off, on), (["5-1:1.0", "5-2"], []))
 off, on = pads.plan("steam", False, {"5-2", "3-2"})
 check("when player one is gone, what we hid comes back",
       (off, set(on)), ([], {"5-2", "3-2"}))
