@@ -98,7 +98,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
-            cachy-console-tray; do
+            cachy-console-tray cachy-console-guide; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done
@@ -203,14 +203,17 @@ if (( WITH_SERVICES )); then
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
     systemctl --user daemon-reload
-    systemctl --user enable --now cachy-console-watch.service
-    systemctl --user enable --now cachy-console-audio.service
-    # enable --now leaves a running service on the old code.
     if (( UPDATING )); then
+        # An update keeps whatever was chosen: a service someone switched off
+        # stays off. Running ones are restarted onto the new code.
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service
+        say "  updated; services left as they were, running ones restarted."
+    else
+        systemctl --user enable --now cachy-console-watch.service
+        systemctl --user enable --now cachy-console-audio.service
+        say "  enabled: the Steam button opens console mode, and only the game you"
+        say "           are looking at is audible."
     fi
-    say "  enabled: the Steam button opens console mode, and only the game you"
-    say "           are looking at is audible."
 fi
 
 # Hiding other controllers during a session writes USB `authorized`, which
@@ -276,6 +279,33 @@ if ! cec_rule_current; then
     fi
 fi
 
+# PS3, Wii and PS4/PS5 guitars and drums are read raw (hidraw) by the games
+# that support them. Steam has no rule for them, so their nodes stay root-only
+# and the game sees nothing even with console mode passing their ids to Proton.
+INSTRUMENT_RULE=/etc/udev/rules.d/61-cachy-console-instruments.rules
+instrument_rule_current() {
+    [[ -e /usr/lib/udev/rules.d/61-cachy-console-instruments.rules ]] \
+        || cmp -s "$SRC/share/root/61-cachy-console-instruments.rules" "$INSTRUMENT_RULE"
+}
+if ! instrument_rule_current; then
+    say
+    say "== guitars and drums =="
+    say "  Rhythm games (YARG, STAGE TOUR) read PlayStation, Wii and Rock Band 4"
+    say "  instruments directly. Letting them do that without root needs one rule, once."
+    ask "  Install it with sudo? [Y/n] "
+    if [[ "${reply,,}" != n* ]]; then
+        if sudo install -D -m644 "$SRC/share/root/61-cachy-console-instruments.rules" "$INSTRUMENT_RULE" \
+                && sudo udevadm control --reload \
+                && sudo udevadm trigger --subsystem-match=hidraw --action=change; then
+            say "  installed. Instruments work as soon as they are plugged in."
+        else
+            warn "could not install the instrument rule; games will not see those instruments."
+        fi
+    else
+        say "  skipped. Install later by running ./install.sh again."
+    fi
+fi
+
 # A kernel update deletes the running kernel's modules, so until the next
 # restart a controller plugged in can get no driver: a DualSense comes up as
 # audio only and no game sees it, with nothing saying why. kernel-modules-hook
@@ -307,14 +337,14 @@ if have gamescope && ! getcap "$(command -v gamescope)" 2>/dev/null | grep -q ca
     say
     say "== realtime scheduling =="
     say "  gamescope can hold its frame pacing under load only with CAP_SYS_NICE."
-    say "  This needs root, and is the only part of the install that does."
-    ask "  Grant it now with sudo? [Y/n] "
+    say "  This needs root once; a pacman hook keeps it across gamescope updates."
+    ask "  Grant it now? [Y/n] "
     if [[ "${reply,,}" != n* ]]; then
-        sudo setcap CAP_SYS_NICE=eip "$(command -v gamescope)" &&
-            say "  granted." || warn "could not set the capability; carrying on without it."
+        "$BIN_DIR/cachy-console" realtime on ||
+            warn "could not set the capability; carrying on without it."
     else
-        say "  skipped. Grant it later with:"
-        say "    sudo setcap CAP_SYS_NICE=eip $(command -v gamescope)"
+        say "  skipped. Grant it later with:  cachy-console realtime on"
+        say "  (or Cachy Console → Performance)"
     fi
 fi
 
@@ -323,11 +353,15 @@ if (( WITH_SETUP )); then
     "$BIN_DIR/cachy-console" setup
 fi
 
-say
-say "== library tiles =="
-# Steam rewrites shortcuts.vdf from memory on exit, so these are queued when
-# it is running and written the next time it is not.
-"$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
+# Not on an update: tiles someone removed, or declined in the setup guide,
+# must not come back every time a new version is installed.
+if (( ! UPDATING )); then
+    say
+    say "== library tiles =="
+    # Steam rewrites shortcuts.vdf from memory on exit, so these are queued when
+    # it is running and written the next time it is not.
+    "$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
+fi
 
 say
 say "Installed. Useful commands:"

@@ -68,9 +68,9 @@ on-screen keyboard chord above.
 - **Big Picture in gamescope**, so menus and the in-game overlay stay responsive
 - **A native Wayland window on Plasma**, which KWin can put straight on the TV
   without compositing it along with your desktop, with VRR and HDR
-- **HDR when your TV has it on** — turn HDR on for that screen in Display
-  Settings and console mode is HDR too; `HDR=on` switches it on just for the
-  session
+- **HDR in console mode only** — pick *On in console mode only* and the TV
+  switches to HDR when console mode starts and back to SDR when you leave;
+  your desktop never stays in HDR
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
@@ -141,7 +141,10 @@ files into `/usr`. To build it from a release tag yourself:
 cd packaging/cachyos && makepkg -si
 ```
 
-`first-run` enables the Steam-button and audio services, picks a display, and
+`first-run` opens the **setup guide**: a short window that asks which screen
+is the TV, plays a test sound on the output you pick, asks which controller is
+player one, and offers HDR and the extras. It then enables the Steam-button and
+audio services, saves the display, and
 queues Discord / Spotify library tiles. Steam rewrites its shortcut file
 from memory when it quits, so those tiles are written the next time Steam is
 not running — you do not have to close it first.
@@ -198,6 +201,8 @@ cachy-console settings   # the Cachy Console window: display, audio, controllers
 cachy-console status     # check everything, and show what would run
 cachy-console report     # save a bug report to a file
 cachy-console update     # update to the latest release (--check only looks)
+cachy-console cpu-power on  # show CPU watts in the performance overlay
+cachy-console realtime on   # smoother frame pacing under load (gamescope --rt)
 cachy-console help       # every other command
 ```
 

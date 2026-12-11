@@ -1,0 +1,443 @@
+#!/usr/bin/env python3
+"""Cachy Console setup guide: the first-time setup, one question per page.
+
+    cachy-console-guide
+
+Opened by `cachy-console first-run` in a desktop session, by the Cachy Console
+window when nothing is saved yet, and from its app-menu entry. It asks for the
+TV, the sound (with a test sound on it), player one's controller and a few
+extras, then does what `first-run` always did: saves the config, switches on
+the Steam-button and audio services, and queues the Discord / Spotify tiles.
+
+The questions and their answers are the Cachy Console window's own: this loads
+cachy-console-settings as a module, so a display or controller means the same
+thing here as there.
+"""
+
+import importlib.machinery
+import importlib.util
+import os
+import subprocess
+import sys
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TEST_SOUND = "/usr/share/sounds/freedesktop/stereo/audio-test-signal.oga"
+
+
+def load_settings():
+    loader = importlib.machinery.SourceFileLoader(
+        "ccsettings", os.path.join(HERE, "cachy-console-settings"))
+    spec = importlib.util.spec_from_loader("ccsettings", loader)
+    module = importlib.util.module_from_spec(spec)
+    loader.exec_module(module)
+    return module
+
+
+cs = load_settings()
+ccd = cs.ccd
+pads = cs.pads
+
+
+def screen_hdr(connector):
+    """"on", "off" or "none" for that screen, per KWin; "none" off KDE."""
+    try:
+        for o in ccd.kwin_outputs():
+            if ccd.connectors_match(o["connector"], connector):
+                return o.get("hdr", "none")
+    except Exception:
+        pass
+    return "none"
+
+
+def play_test_sound(device, display="", model=""):
+    """Play the test signal on `device` for a moment, then put audio back.
+
+    An HDMI output is usually switched off on the desktop, so it is the same
+    routing console mode does (audio-route), the sound, then audio-restore.
+    Returns a sentence to show."""
+    if cs.console_running():
+        return "Console mode is running, so the sound is already there; try it in Steam."
+    if not os.path.exists(TEST_SOUND):
+        return "No test sound is installed (sound-theme-freedesktop)."
+    player = next((p for p in ("pw-play", "paplay")
+                   if subprocess.run(["which", p], capture_output=True).returncode == 0),
+                  None)
+    if not player:
+        return "Cannot play a sound: neither pw-play nor paplay is installed."
+    helper = os.path.join(HERE, "cachy-console-display")
+    # audio-route reads its target from the config, so the choice is written
+    # for the length of the sound and then put back: nothing is saved before
+    # Apply, and closing the guide leaves the config as it was.
+    before = ccd.read_config()
+    borrowed = {"AUDIO_DEVICE": device}
+    if display:
+        borrowed.update(DISPLAY=display, DISPLAY_MODEL=model)
+    ccd.update_config(borrowed)
+    try:
+        subprocess.run([helper, "audio-route"], timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run([player, TEST_SOUND], timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        return f"Could not play it: {e}"
+    finally:
+        subprocess.run([helper, "audio-restore"], timeout=20,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        ccd.update_config({k: before.get(k, "") for k in borrowed})
+    return f"Played on {device}. Heard nothing? Pick another output and try again."
+
+
+def connected_pads():
+    try:
+        kinds = [c["kind"] for c in pads.usb_controllers()]
+    except Exception:
+        kinds = []
+    names = dict(pads.CHOICES)
+    return [names.get(k, k) for k in dict.fromkeys(kinds)], kinds
+
+
+def build():
+    """The assistant, ready to show; run() shows it, the tests walk it."""
+    import gi
+    gi.require_version("Gtk", "3.0")
+    from gi.repository import GLib, Gtk
+
+    a = Gtk.Assistant()
+    # Read by run(): the exit status says whether setup was finished, so
+    # first-run and the settings window can tell Apply from a closed window.
+    a.applied = False
+    a.set_title("Set up Cachy Console")
+    a.set_default_size(640, 520)
+    a.set_icon_name("cachy-console")
+    answers = {"display": "", "model": "", "audio": "", "primary": pads.DEFAULT}
+
+    def page(title, kind, complete=True):
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+        box.set_border_width(18)
+        a.append_page(box)
+        a.set_page_title(box, title)
+        a.set_page_type(box, kind)
+        a.set_page_complete(box, complete)
+        return box
+
+    def text(box, words, dim=False, bold=False):
+        label = Gtk.Label()
+        label.set_line_wrap(True)
+        label.set_xalign(0)
+        label.set_max_width_chars(70)
+        if bold:
+            label.set_markup(f"<b>{GLib.markup_escape_text(words)}</b>")
+        else:
+            label.set_text(words)
+        if dim:
+            label.get_style_context().add_class("dim-label")
+        box.pack_start(label, False, False, 0)
+        return label
+
+    # -- 1. Welcome --
+    welcome = page("Welcome", Gtk.AssistantPageType.INTRO)
+    text(welcome, "Cachy Console puts Steam's Big Picture on your TV or projector, "
+                  "the way a Steam Deck or SteamOS console does, while the rest of "
+                  "the desktop carries on as usual.", bold=True)
+    text(welcome, "Once it is set up, press the Steam (or PlayStation, Xbox, Home) "
+                  "button twice and Big Picture opens on the TV. In Steam, Power → "
+                  "Switch to Desktop brings you back.")
+    text(welcome, "This takes about a minute: which screen is the TV, where the sound "
+                  "goes, which controller is player one, and a few extras. Everything "
+                  "can be changed later in the Cachy Console window.", dim=True)
+
+    # -- 2. The TV --
+    tv = page("Your TV", Gtk.AssistantPageType.CONTENT, complete=False)
+    text(tv, "Which screen is the TV or projector?", bold=True)
+    text(tv, "Console mode only ever uses this screen. If it is not listed, turn it "
+             "on and press Refresh.", dim=True)
+    tv_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    tv.pack_start(tv_list, False, False, 0)
+    tv_refresh = Gtk.Button(label="Refresh")
+    tv_refresh.set_halign(Gtk.Align.START)
+    tv.pack_start(tv_refresh, False, False, 0)
+
+    def fill_tv(*_):
+        for child in tv_list.get_children():
+            tv_list.remove(child)
+        rows, saved = cs.snapshot()
+        group = None
+        # What was picked before a Refresh, else the saved TV, else -- a TV is
+        # usually on HDMI -- the first HDMI screen.
+        pick = answers["display"] or saved or next(
+            (r["connector"] for r in rows
+             if r["connected"] and "HDMI" in r["connector"].upper()), "")
+        answers["display"] = answers["model"] = ""
+        a.set_page_complete(tv, False)
+        for r in rows:
+            label = f"{r['connector']}  —  {r['model']}  ({r['mode']})"
+            radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
+            group = group or radio
+
+            def chosen(button, r=r):
+                if button.get_active():
+                    answers["display"], answers["model"] = r["connector"], r["model"]
+                    a.set_page_complete(tv, True)
+            radio.connect("toggled", chosen)
+            if pick and ccd.connectors_match(r["connector"], pick):
+                radio.set_active(True)
+                chosen(radio)
+            tv_list.pack_start(radio, False, False, 0)
+        # GTK shows a group's first button as chosen without saying so; make
+        # that true, or Next stays grey with something visibly picked.
+        if rows and not answers["display"]:
+            first = tv_list.get_children()[0]
+            first.set_active(True)
+            answers["display"], answers["model"] = rows[0]["connector"], rows[0]["model"]
+            a.set_page_complete(tv, True)
+        if not rows:
+            text(tv_list, "No screens found. Turn the TV on, then press Refresh.")
+        tv_list.show_all()
+    tv_refresh.connect("clicked", fill_tv)
+    fill_tv()
+
+    # -- 3. Sound --
+    sound = page("Sound", Gtk.AssistantPageType.CONTENT, complete=False)
+    text(sound, "Where should console mode's sound play?", bold=True)
+    text(sound, "Usually the TV itself, or the receiver or soundbar it is connected "
+                "to. Your desktop keeps its own sound settings.", dim=True)
+    sound_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    sound.pack_start(sound_list, False, False, 0)
+    test_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    test_button = Gtk.Button(label="Play a test sound")
+    test_result = Gtk.Label()
+    test_result.set_line_wrap(True)
+    test_result.set_xalign(0)
+    test_row.pack_start(test_button, False, False, 0)
+    test_row.pack_start(test_result, True, True, 0)
+    sound.pack_start(test_row, False, False, 0)
+
+    def fill_sound():
+        for child in sound_list.get_children():
+            sound_list.remove(child)
+        rows = ccd.audio_choices()
+        saved = ccd.saved_audio_device() or ""
+        # The saved output if the TV is unchanged, else this TV's own HDMI audio.
+        suggested = saved if ccd.connectors_match(
+            ccd.saved_connector() or "", answers["display"]) else ""
+        if not suggested:
+            hit = ccd.match_hdmi(answers["display"], answers["model"])
+            suggested = (hit or {}).get("eld") or saved
+        # Never fall back to whichever output happens to be listed first: a
+        # projector in standby has no HDMI audio port, so its own output is
+        # missing from the list, and the first row (a desk monitor) used to be
+        # picked and saved on Apply -- console mode then played on the wrong
+        # device for good. The suggestion stays selectable while it is asleep,
+        # and with nothing to suggest the choice is to follow the display.
+        if suggested and not any(r["id"].lower() == suggested.lower() for r in rows):
+            rows.insert(0, {"id": suggested, "label": suggested,
+                            "detail": "not connected right now; used once it wakes"})
+        if not suggested:
+            rows.insert(0, {"id": "", "label": "The console display's own audio",
+                            "detail": "follows the display"})
+        answers["audio"] = ""
+        group = None
+        for r in rows:
+            radio = Gtk.RadioButton.new_with_label_from_widget(
+                group, f"{r['label']}  ({r['detail']})")
+            group = group or radio
+
+            def chosen(button, r=r):
+                if button.get_active():
+                    answers["audio"] = r["id"]
+                    a.set_page_complete(sound, True)
+            radio.connect("toggled", chosen)
+            if r["id"].lower() == suggested.lower():
+                radio.set_active(True)
+                chosen(radio)
+            sound_list.pack_start(radio, False, False, 0)
+        # Every case above leaves a row selected, so the page is complete; an
+        # empty answer leaves AUDIO_DEVICE as it is (on_apply skips it).
+        a.set_page_complete(sound, True)
+        sound_list.show_all()
+
+    def on_test(_button):
+        if not answers["audio"]:
+            return
+        test_button.set_sensitive(False)
+        test_result.set_text("Playing…")
+
+        def work():
+            said = play_test_sound(answers["audio"], answers["display"],
+                                   answers["model"])
+            GLib.idle_add(lambda: (test_result.set_text(said),
+                                   test_button.set_sensitive(True), False)[2])
+        threading.Thread(target=work, daemon=True).start()
+    test_button.connect("clicked", on_test)
+
+    # -- 4. Player one --
+    pad = page("Controller", Gtk.AssistantPageType.CONTENT)
+    text(pad, "Which controller is player one?", bold=True)
+    text(pad, "The one single-player games listen to, and the one whose Steam button "
+              "opens console mode. Others still work for multiplayer.", dim=True)
+    pad_seen = text(pad, "")
+    pad_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+    pad.pack_start(pad_list, False, False, 0)
+    pad_refresh = Gtk.Button(label="Refresh")
+    pad_refresh.set_halign(Gtk.Align.START)
+    pad.pack_start(pad_refresh, False, False, 0)
+
+    def fill_pads(*_):
+        for child in pad_list.get_children():
+            pad_list.remove(child)
+        names, kinds = connected_pads()
+        pad_seen.set_text("Connected now: " + ", ".join(names) if names else
+                          "No USB controllers or Steam Controller receivers found. "
+                          "Bluetooth controllers are not listed here but work the same.")
+        saved = cs.saved_primary()
+        pick = saved if saved != pads.DEFAULT or not kinds else (
+            "steam" if "steam" in kinds else kinds[0])
+        group = None
+        for kind, label in pads.CHOICES:
+            radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
+            group = group or radio
+
+            def chosen(button, kind=kind):
+                if button.get_active():
+                    answers["primary"] = kind
+            radio.connect("toggled", chosen)
+            if kind == pick:
+                radio.set_active(True)
+                chosen(radio)
+            pad_list.pack_start(radio, False, False, 0)
+        pad_list.show_all()
+    pad_refresh.connect("clicked", fill_pads)
+    fill_pads()
+
+    # -- 5. Extras, and the confirm step --
+    extras = page("Extras", Gtk.AssistantPageType.CONFIRM)
+    text(extras, "A few extras", bold=True)
+    # Run again from the window, the guide starts from what is saved, so
+    # clicking through changes only what is changed on its pages.
+    config = ccd.read_config()
+    first_time = not (config.get("DISPLAY") or "").strip()
+    steam_button = Gtk.CheckButton(
+        label="Open console mode when the Steam button is pressed twice")
+    steam_button.set_active(cs.is_active(config.get("STEAM_BUTTON", "on")))
+    tiles = Gtk.CheckButton(label="Add Discord and Spotify to the Steam library, "
+                                  "to use them from the couch")
+    tiles.set_active(first_time)
+    tray = Gtk.CheckButton(label="Show a tray icon on the desk while console mode runs")
+    tray.set_active(cs.is_active(config.get("TRAY_ICON", "on")))
+    hdr_initial = {"value": None}
+    hdr = Gtk.CheckButton(label="Use HDR in console mode (the desktop stays SDR)")
+    hdr_note = text(extras, "")
+    for widget in (steam_button, tiles, tray, hdr):
+        extras.pack_start(widget, False, False, 0)
+    extras.reorder_child(hdr_note, -1)
+    text(extras, "Press Apply to save. Nothing is started yet.", dim=True)
+
+    # -- 6. Done --
+    done = page("Done", Gtk.AssistantPageType.SUMMARY)
+    done_title = text(done, "", bold=True)
+    done_body = text(done, "")
+    start_now = Gtk.Button(label="Start console mode now")
+    start_now.set_halign(Gtk.Align.START)
+    start_now.connect("clicked", lambda *_: (
+        subprocess.Popen([os.path.join(HERE, "cachy-console")],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True),
+        a.destroy()))
+    done.pack_start(start_now, False, False, 0)
+
+    def on_prepare(_a, p):
+        if p is sound:
+            # Suggests this TV's own HDMI audio from the answer, unsaved.
+            fill_sound()
+        if p is extras:
+            state = screen_hdr(answers["display"]) if answers["display"] else "none"
+            mode = (config.get("HDR") or "auto").strip().lower()
+            # What the next session would be with the saved setting: "auto"
+            # is HDR only while Plasma has it on for this screen.
+            now_on = (cs.is_active(mode) and mode != "auto") or (
+                mode == "auto" and state == "on") or (first_time and state != "none")
+            hdr.set_visible(state != "none")
+            hdr.set_active(state != "none" and now_on)
+            hdr_initial["value"] = hdr.get_active()
+            hdr_note.set_text("" if state != "none" else
+                              f"{answers['display']} does not report HDR, so console "
+                              "mode is SDR there.")
+
+    def on_apply(_a):
+        updates = {"DISPLAY": answers["display"], "DISPLAY_MODEL": answers["model"],
+                   "PRIMARY_CONTROLLER": answers["primary"],
+                   "STEAM_BUTTON": "on" if steam_button.get_active() else "off",
+                   "TRAY_ICON": "on" if tray.get_active() else "off"}
+        if answers["audio"]:
+            updates["AUDIO_DEVICE"] = answers["audio"]
+        # Only when the box was changed: "auto" someone chose stays "auto".
+        if hdr.get_visible() and hdr.get_active() != hdr_initial["value"]:
+            updates["HDR"] = "on" if hdr.get_active() else "off"
+        ccd.update_config(updates)
+        a.applied = True
+        argv = [os.path.join(HERE, "cachy-console"), "first-run", "--terminal"]
+        if not tiles.get_active():
+            argv.append("--no-tiles")
+        done_title.set_markup("<b>Finishing setup…</b>")
+        done_body.set_text("Switching on the Steam-button service.")
+        start_now.set_sensitive(False)
+
+        # Off the main thread: at login systemctl can take a while, and the
+        # window must keep drawing meanwhile.
+        def work():
+            try:
+                res = subprocess.run(argv, stdin=subprocess.DEVNULL,
+                                     capture_output=True, text=True, timeout=120)
+                result = (res.returncode, (res.stdout + res.stderr).strip())
+            except (OSError, subprocess.TimeoutExpired) as e:
+                result = (1, f"cachy-console first-run did not finish: {e}")
+            GLib.idle_add(finished, *result)
+        threading.Thread(target=work, daemon=True).start()
+
+    def finished(returncode, said):
+        start_now.set_sensitive(True)
+        if returncode == 0:
+            done_title.set_markup("<b>All set.</b>")
+            how = ("Press the Steam button twice to open console mode on "
+                   f"{answers['display']}." if steam_button.get_active() else
+                   "Start console mode from the app menu (Cachy Console → Start "
+                   "console mode).")
+            done_body.set_text(how + " In Steam, Power → Switch to Desktop brings "
+                               "you back. Everything is in the Cachy Console window "
+                               "if you want to change it.")
+        else:
+            done_title.set_markup("<b>Saved, but the services did not start.</b>")
+            done_body.set_text(said[-400:]
+                               or "Run cachy-console first-run in a terminal to see why.")
+        return False
+
+    a.connect("prepare", on_prepare)
+    a.connect("apply", on_apply)
+    a.connect("cancel", lambda *_: a.destroy())
+    a.connect("close", lambda *_: a.destroy())
+    return a, hdr
+
+
+def run():
+    a, hdr = build()
+    from gi.repository import Gtk
+    a.connect("destroy", lambda *_: Gtk.main_quit())
+    a.show_all()
+    hdr.set_no_show_all(True)
+    Gtk.main()
+    # 0 only when Apply was pressed; 2 for a guide closed before that.
+    return 0 if a.applied else 2
+
+
+def main():
+    try:
+        return run()
+    except (ImportError, ValueError) as e:
+        print(f"cachy-console-guide: cannot open a window ({e}); "
+              "run `cachy-console first-run --terminal` instead.", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

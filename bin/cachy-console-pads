@@ -308,6 +308,50 @@ def force_ps_support(page):
 # the rest come back, so there is never no controller at all.
 
 VENDOR_KINDS = {"28de": "steam", "054c": "playstation", "057e": "switch"}
+
+# Rhythm-game instruments that games (YARG, STAGE TOUR) read raw, as HID.
+# One list for everything: share/root/61-cachy-console-instruments.rules gives
+# their hidraw nodes to the user, `instruments` hands the ids to Proton as
+# PROTON_ENABLE_HIDRAW for every game in console mode, and the player-one hider
+# never switches one off -- a guitar is never "another controller".
+# Xbox 360 guitars need none of this: they are XInput pads to every game.
+INSTRUMENTS = (
+    # PS3, licensed by Sony (RedOctane/Activision, Harmonix)
+    ("12ba", "0100", "PS3 Guitar Hero guitar (also CRKD on its PlayStation slider)"),
+    ("12ba", "0120", "PS3 Guitar Hero drums"),
+    ("12ba", "0140", "PS3 DJ Hero turntable"),
+    ("12ba", "0200", "PS3 Rock Band guitar"),
+    ("12ba", "0210", "PS3 Rock Band drums"),
+    ("12ba", "074b", "PS3/Wii U Guitar Hero Live guitar"),
+    ("12ba", "2330", "PS3 Rock Band 3 keyboard"),
+    ("12ba", "2430", "PS3 Rock Band 3 Mustang pro guitar"),
+    ("12ba", "2530", "PS3 Rock Band 3 Squier pro guitar"),
+    # Wii, licensed by Nintendo (Harmonix)
+    ("1bad", "0004", "Wii Rock Band guitar"),
+    ("1bad", "0005", "Wii Rock Band drums"),
+    ("1bad", "3010", "Wii Rock Band 2 guitar"),
+    ("1bad", "3110", "Wii Rock Band 2 drums"),
+    ("1bad", "3330", "Wii Rock Band 3 keyboard"),
+    ("1bad", "3430", "Wii Rock Band 3 Mustang pro guitar"),
+    ("1bad", "3530", "Wii Rock Band 3 Squier pro guitar"),
+    # PS4/PS5
+    ("0738", "8261", "Mad Catz PS4 Rock Band 4 Stratocaster"),
+    ("0738", "8262", "Mad Catz PS4 Rock Band 4 drums"),
+    ("0e6f", "0173", "PDP PS4 Rock Band 4 Jaguar"),
+    ("0e6f", "0174", "PDP PS4 Rock Band 4 drums"),
+    ("0e6f", "024a", "PDP PS4/PS5 Riffmaster"),
+    # DIY and modded instruments
+    ("1209", "2882", "Santroller"),
+)
+
+
+def is_instrument(vendor, product):
+    return any(vendor == v and product == p for v, p, _ in INSTRUMENTS)
+
+
+def hidraw_ids():
+    """The instruments as PROTON_ENABLE_HIDRAW wants them."""
+    return ",".join(f"0x{v}/0x{p}" for v, p, _ in INSTRUMENTS)
 XBOX_SUBCLASSES = ("5d", "47")
 
 
@@ -336,6 +380,8 @@ def usb_controllers():
             continue
         vendor = _attr(os.path.join(dev, "idVendor"))
         if not vendor or _attr(os.path.join(dev, "bDeviceClass")) == "09":
+            continue
+        if is_instrument(vendor, _attr(os.path.join(dev, "idProduct"))):
             continue
         ifaces = sorted(glob.glob(os.path.join(USB_DEVICES, name + ":*")))
         xbox = [os.path.basename(i) for i in ifaces
@@ -393,7 +439,11 @@ def plan(kind, present, hidden):
             want.update(c["targets"])
     off = sorted(n for n in want - here
                  if _attr(os.path.join(USB_DEVICES, n, "authorized")) == "1")
-    return off, sorted(here - want)
+    # What we hid stays hidden while player one is here. Switching a device
+    # off at USB takes its interfaces and joystick node with it, so the scan
+    # above no longer sees it as a controller at all; restoring "here - want"
+    # put it straight back on, and it flapped off and on every tick.
+    return off, []
 
 
 class Hider:
@@ -589,7 +639,18 @@ def main():
     w.add_argument("--interval", type=float, default=1)
     r = sub.add_parser("restore")
     r.add_argument("--wait", type=float, default=240)
+    i = sub.add_parser("instruments", help="the guitars and drums games may read raw")
+    i.add_argument("--hidraw", action="store_true",
+                   help="only the PROTON_ENABLE_HIDRAW value")
     args = ap.parse_args()
+
+    if args.cmd == "instruments":
+        if args.hidraw:
+            print(hidraw_ids())
+        else:
+            for v, p, name in INSTRUMENTS:
+                print(f"{v}:{p}  {name}")
+        return 0
 
     if args.cmd == "watch":
         kind = normalize(args.primary)

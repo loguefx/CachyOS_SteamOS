@@ -100,6 +100,8 @@ CONSOLE_ENV = {
     "GDK_BACKEND": "x11",
     "QT_QPA_PLATFORM": "xcb",
     "MANGOHUD_CONFIGFILE": "/run/user/1000/cachy-console/mangohud.conf",
+    "PULSE_PROP": "state.restore-target=false",
+    "PIPEWIRE_PROPS": "{ state.restore-target=false }",
 }
 
 
@@ -112,7 +114,8 @@ def write_exe(path, body):
 class Run:
     """One `cachy-console restart-steam` in a tree of fakes."""
 
-    def __init__(self, root, config="", state=(), files=None, hold_lock=False):
+    def __init__(self, root, config="", state=(), files=None, hold_lock=False,
+                 env=None):
         self.root = root
         bindir = os.path.join(root, "bin")
         stubdir = os.path.join(root, "stub")
@@ -141,6 +144,7 @@ class Run:
 
         environ = dict(os.environ)
         environ.update(CONSOLE_ENV)
+        environ.update(env or {})
         environ["PATH"] = stubdir + os.pathsep + environ.get("PATH", "")
         environ["STATE"] = self.state
         environ["XDG_CONFIG_HOME"] = os.path.join(root, "config")
@@ -268,6 +272,11 @@ check("gamescope's nested-session workarounds are dropped",
       [k for k in ("SDL_VIDEODRIVER", "NODEVICE_SELECT",
                    "DISABLE_LAYER_MESA_ANTI_LAG", "GDK_BACKEND",
                    "QT_QPA_PLATFORM") if k in env], [])
+# Console mode marks its streams so WirePlumber does not remember moving them
+# to the television. Left on the desk client, Steam's own sound -- and every
+# game it starts at the desk -- would stop being remembered too.
+check("the session's don't-remember-this-move mark comes off",
+      [k for k in ("PULSE_PROP", "PIPEWIRE_PROPS") if k in env], [])
 check("the session's performance overlay settings stay with the session",
       "MANGOHUD_CONFIGFILE" in env, False)
 check("controllers hidden from console mode are gamepads again",
@@ -294,6 +303,16 @@ refused = run(state=("systemd-run-fails",))
 check("a refused scope still leaves a client running",
       refused.steam_launches, ["-silent"])
 check("and it is not asked for twice", len(refused.scope_attempts), 1)
+
+# Only the mark is console mode's. Properties the user set for themselves were
+# there before the session and stay after it.
+own = run(env={"PULSE_PROP": "media.role=game state.restore-target=false",
+               "PIPEWIRE_PROPS": "{ node.latency=256/48000 state.restore-target=false }"}
+          ).steam_env()
+check("a PULSE_PROP of the user's own survives, without the mark",
+      own.get("PULSE_PROP"), "media.role=game")
+check("and so does a PIPEWIRE_PROPS of their own",
+      own.get("PIPEWIRE_PROPS"), "{ node.latency=256/48000 }")
 
 # A launch that the dying client swallowed leaves nothing running, which looks
 # exactly like no launch at all, so it is tried again before giving up.

@@ -142,6 +142,12 @@ def close(pidfile):
 def close_when_ready(pidfile, timeout):
     """Inside the session: close the desktop's splash once Big Picture is up."""
     wait_for_big_picture(timeout)
+    try:
+        t0 = float(os.environ["CACHY_CONSOLE_T0"])
+        print(f"[timing] +{time.time() - t0:5.2f}s  Big Picture is on screen",
+              file=sys.stderr, flush=True)
+    except (KeyError, ValueError):
+        pass
     close(pidfile)
     return 0
 

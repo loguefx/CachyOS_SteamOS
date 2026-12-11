@@ -149,10 +149,22 @@ ALL_SETTINGS = (
                      "VRR and HDR. SDL is the older way; pick it if the Wayland one "
                      "misbehaves."),
         Setting("HDR", "choice", "HDR", "auto",
-                (("auto", "Follow the TV's Display Settings"),
-                 ("on", "On (switch the TV to HDR for the session)"),
+                (("on", "On in console mode only (desktop stays SDR)"),
+                 ("auto", "Follow Plasma's HDR setting for this screen"),
                  ("off", "Off")),
-                hint="Needs the Wayland backend and a screen that supports HDR."),
+                hint="The PC decides whether the picture is HDR; the TV or projector's "
+                     "own HDR menu cannot turn it on. \"On in console mode only\" "
+                     "switches HDR on for this screen when console mode starts and back "
+                     "off when you leave. Needs the Wayland backend."),
+        Setting("SDR_BRIGHTNESS", "choice", "Menus and non-HDR games in HDR", "auto",
+                (("auto", "Plasma's brightness for this screen"),
+                 ("100", "100 nits (dim)"), ("150", "150 nits"),
+                 ("200", "200 nits"), ("250", "250 nits"), ("300", "300 nits"),
+                 ("400", "400 nits"), ("500", "500 nits (bright)")),
+                hint="Under HDR, Steam's menus and every game without HDR are shown "
+                     "at this brightness. Too dim or washed out? Change it here; it "
+                     "is used only while console mode is HDR, and the desktop keeps "
+                     "its own value. Projectors usually want 100-200."),
         Setting("VRR", "bool", "Variable refresh rate (FreeSync / G-Sync)", "on"),
         Setting("RESOLUTION", "text", "Resolution", "auto",
                 hint="auto follows the TV's current mode, or e.g. 1920x1080."),
@@ -201,6 +213,8 @@ ALL_SETTINGS = (
     ("controllers", "More controller options", (
         Setting("STEAM_PAD_AS_XBOX", "bool", "Show games the Steam pad as an Xbox 360 pad",
                 "on", hint="Older games that only accept pads they know need this."),
+        Setting("INSTRUMENTS", "bool", "Games can read guitars and drums directly", "on",
+                hint="PS3, Wii, PS4/PS5 and Santroller instruments, in every game."),
         Setting("GAME_FIXES", "bool", "Apply known per-game controller fixes", "on",
                 hint="See them with: cachy-console compat"),
         Setting("SHARE_DESK", "bool", "Keep the desk's mouse and keyboard at the desk (KDE)",
@@ -462,6 +476,67 @@ def save_report():
                   "read it before posting it, then attach it to an issue.")
 
 
+def in_background(work, deliver, schedule):
+    """work() off the main thread, then deliver(result) back on it.
+
+    schedule is the toolkit's way onto its main loop: GLib.idle_add for GTK,
+    root.after(0, ...) for Tk. Everything here that starts a program or asks
+    KWin goes through this, so opening the window never waits on one."""
+    import threading
+
+    def run():
+        result = work()
+        schedule(lambda: (deliver(result), False)[1])
+    threading.Thread(target=run, daemon=True).start()
+
+
+def privilege_state(command):
+    """"on" | "off" | "none" from `cachy-console COMMAND status`, whose first
+    line reads "...: on (why)" or "...: off ..."."""
+    try:
+        res = subprocess.run([os.path.join(HERE, "cachy-console"), command, "status"],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return "none"
+    first = res.stdout.splitlines()[0] if res.stdout else ""
+    words = first.split(":", 1)[1].split() if ":" in first else []
+    return words[0] if words and words[0] in ("on", "off", "none") else "none"
+
+
+def set_privilege(command, on):
+    """(ok, sentence). pkexec asks for the password in its own dialog."""
+    try:
+        res = subprocess.run([os.path.join(HERE, "cachy-console"), command,
+                              "on" if on else "off"],
+                             capture_output=True, text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    lines = [l for l in (res.stdout + res.stderr).splitlines() if l.strip()]
+    return res.returncode == 0, " ".join(lines[-2:])
+
+
+# (command, heading, hint, {state: sentence}, button when on, button when off)
+PRIVILEGES = (
+    ("realtime", "Realtime scheduling for gamescope",
+     "Lets gamescope run at realtime priority, so a busy CPU cannot hold back a "
+     "frame: smoother frame pacing under load. Needs your password once; it is "
+     "kept across gamescope updates.",
+     {"on": "On: gamescope runs at realtime priority.",
+      "off": "Off: frames can be held back when the CPU is busy.",
+      "none": "gamescope is not installed."},
+     "Turn off", "Turn on…"),
+    ("cpu-power", "CPU power in the overlay",
+     "MangoHud shows CPU watts from the CPU's energy counter, which Linux lets "
+     "only root read: measuring power closely enough can reveal what a CPU is "
+     "working on. Allowing it lets your own user group read it. Worth it on a "
+     "PC that only you use; leave it off on a shared one.",
+     {"on": "Shown: the overlay reads CPU power.",
+      "off": "Not shown: the overlay says 0 W.",
+      "none": "This CPU has no energy counter to show."},
+     "Stop showing it", "Show CPU power…"),
+)
+
+
 UPDATE_CACHE = os.path.join(
     os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
     "cachy-console", "update-check.json")
@@ -480,7 +555,10 @@ def update_info():
     try:
         with open(UPDATE_CACHE) as fh:
             cached = json.load(fh)
-        if time.time() - cached.get("checked", 0) < DAY:
+        # Fresh, and about the version installed now: an update from a
+        # terminal or pacman since then makes it stale however new it is.
+        if (time.time() - cached.get("checked", 0) < DAY
+                and cached.get("current") == installed_version()):
             return cached
     except (OSError, ValueError):
         pass
@@ -519,6 +597,47 @@ def run_update():
             " Close and reopen this window to use the new version."
     # The lines that say why: the last two, which name what to do instead.
     return False, " ".join(lines[-2:]) or "The update did not finish."
+
+
+HDR_NOTE = os.path.join(os.environ.get("XDG_STATE_HOME")
+                        or os.path.expanduser("~/.local/state"),
+                        "cachy-console", "hdr-switched-on")
+
+
+def hdr_explanation(mode):
+    """One sentence on what HDR will actually be in console mode, and why."""
+    connector = (ccd.read_config().get("DISPLAY") or "").strip()
+    if not connector:
+        return ""
+    try:
+        outputs = ccd.kwin_outputs()
+    except Exception:  # not KDE, or KWin not answering: nothing useful to say
+        return ""
+    # Plasma's HDMI-A-1 and GNOME's HDMI-1 are the same port.
+    screen = next((o for o in outputs
+                   if ccd.connectors_match(o["connector"], connector)), None)
+    if screen is None:
+        return f"{connector} is off right now, so its HDR support cannot be checked."
+    hdr = screen.get("hdr", "none")
+    mode = (mode or "auto").strip().lower()
+    if hdr == "none":
+        return f"{connector} does not report HDR support, so console mode is SDR."
+    if mode == "off":
+        return "Console mode is SDR."
+    if os.path.exists(HDR_NOTE):
+        return (f"HDR is on for {connector} while console mode runs, and goes back "
+                "off when you leave it.")
+    if mode in ("on", "yes", "1", "true"):
+        if hdr == "on":
+            return (f"Plasma already has HDR on for {connector}, so console mode is "
+                    "HDR and that setting is left as it is.")
+        return (f"Console mode switches {connector} to HDR when it starts and back to "
+                "SDR when you leave, so the desktop stays SDR.")
+    if hdr == "on":
+        return (f"Plasma has HDR on for {connector}, so console mode is HDR, and so "
+                "is the desktop on that screen.")
+    return (f"Plasma has HDR off for {connector}, so console mode is SDR. Choose "
+            "\"On in console mode only\" for HDR in console mode alone.")
 
 
 REPORT_HINT = ("Saves your setup, versions and recent console-mode logs to a "
@@ -561,6 +680,14 @@ def run_gtk():
             self.list_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             page.pack_start(self.list_box, False, False, 0)
             self._settings(page, "video")
+            self.hdr_label = Gtk.Label()
+            self.hdr_label.set_line_wrap(True)
+            self.hdr_label.set_xalign(0)
+            self.hdr_label.set_max_width_chars(70)
+            self.hdr_label.get_style_context().add_class("dim-label")
+            page.pack_start(self.hdr_label, False, False, 0)
+            self.setting_widgets["HDR"][1].connect(
+                "changed", lambda *_: self.update_hdr_label())
 
             # Audio: where sound goes, the microphone, and who is heard.
             page = pages["audio"]
@@ -599,6 +726,8 @@ def run_gtk():
             self._row(page, "Upscaling", self.filter_combo)
             self.overlay_check = Gtk.CheckButton(label=OVERLAY_LABEL)
             page.pack_start(self.overlay_check, False, False, 0)
+            for spec in PRIVILEGES:
+                self._privilege_row(page, *spec)
 
             self._settings(pages["tv"], "tv")
 
@@ -611,6 +740,11 @@ def run_gtk():
             tiles.set_halign(Gtk.Align.START)
             tiles.connect("clicked", self.on_queue_tiles)
             page.pack_start(tiles, False, False, 0)
+            guide_button = Gtk.Button(label="Run the setup guide again")
+            guide_button.set_halign(Gtk.Align.START)
+            guide_button.connect("clicked", lambda *_: subprocess.Popen(
+                [os.path.join(HERE, "cachy-console-guide")], start_new_session=True))
+            page.pack_start(guide_button, False, False, 0)
             # Last, where nobody trips over it.
             self._settings(page, "steam", only=("Advanced",))
 
@@ -637,12 +771,13 @@ def run_gtk():
             self.report_button.set_tooltip_text(REPORT_HINT)
             self.report_button.connect("clicked", self.on_report)
             buttons.pack_start(self.report_button, False, False, 0)
-            ver = installed_version()
-            if ver:
-                version_label = Gtk.Label(label=f"Version {ver}")
-                version_label.get_style_context().add_class("dim-label")
-                version_label.set_selectable(True)
-                buttons.pack_start(version_label, False, False, 0)
+            version_label = Gtk.Label()
+            version_label.get_style_context().add_class("dim-label")
+            version_label.set_selectable(True)
+            buttons.pack_start(version_label, False, False, 0)
+            in_background(installed_version,
+                          lambda v: version_label.set_text(f"Version {v}" if v else ""),
+                          GLib.idle_add)
             refresh = Gtk.Button(label="Refresh")
             refresh.connect("clicked", lambda *_: self.reload())
             save = Gtk.Button(label="Save")
@@ -652,7 +787,59 @@ def run_gtk():
             buttons.pack_end(refresh, False, False, 0)
             outer.pack_end(buttons, False, False, 0)
             self.reload()
+            self.update_hdr_label()
             self.check_for_update()
+
+        def _privilege_row(self, page, command, title, hint, texts, when_on,
+                           when_off):
+            import threading
+            self._heading(page, title)
+            self._hint(page, hint)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            label = Gtk.Label()
+            label.set_xalign(0)
+            label.set_line_wrap(True)
+            button = Gtk.Button()
+            row.pack_start(label, True, True, 0)
+            row.pack_end(button, False, False, 0)
+            page.pack_start(row, False, False, 0)
+            now = {"state": "none"}
+
+            def show(state, message=""):
+                now["state"] = state
+                label.set_text((message + " " if message else "")
+                               + texts.get(state, ""))
+                button.set_label(when_on if state == "on" else when_off)
+                button.set_sensitive(state in ("on", "off"))
+
+            def refresh(message=""):
+                button.set_sensitive(False)
+                in_background(lambda: privilege_state(command),
+                              lambda state: show(state, message), GLib.idle_add)
+
+            def clicked(_button):
+                button.set_sensitive(False)
+                label.set_text("Waiting for your password…")
+                want_on = now["state"] != "on"
+
+                def work():
+                    ok, text = set_privilege(command, want_on)
+                    GLib.idle_add(lambda: (refresh("" if ok else f"Not changed ({text})."),
+                                           False)[1])
+                threading.Thread(target=work, daemon=True).start()
+
+            button.connect("clicked", clicked)
+            refresh()
+
+        def update_hdr_label(self):
+            combo = self.setting_widgets["HDR"][1]
+            mode = combo.get_active_id()
+            self.hdr_asked = mode
+
+            def deliver(text, mode=mode):
+                if self.hdr_asked == mode:  # an answer for an older choice is dropped
+                    self.hdr_label.set_text(text)
+            in_background(lambda: hdr_explanation(mode), deliver, GLib.idle_add)
 
         def check_for_update(self):
             import threading
@@ -1039,6 +1226,16 @@ def run_tk():
     radios = ttk.Frame(page)
     radios.pack(fill="x")
     settings(page, "video")
+    hdr_text = tk.StringVar()
+    ttk.Label(page, textvariable=hdr_text, wraplength=520, justify="left",
+              foreground="gray").pack(anchor="w", pady=(4, 0))
+    hdr_setting, hdr_var = variables["HDR"]
+
+    def update_hdr_text(*_):
+        mode = value_of(hdr_var.get(), hdr_setting.choices) or hdr_setting.default
+        in_background(lambda: hdr_explanation(mode), hdr_text.set,
+                      lambda f: root.after(0, f))
+    hdr_var.trace_add("write", update_hdr_text)
 
     page = pages["audio"]
     heading(page, "Audio output")
@@ -1067,6 +1264,44 @@ def run_tk():
     row(page, "Upscaling", lambda parent: ttk.Combobox(
         parent, textvariable=filter_var, state="readonly", values=[t for _, t in FILTER_CHOICES]))
     ttk.Checkbutton(page, text=OVERLAY_LABEL, variable=overlay_var).pack(anchor="w", pady=(6, 0))
+    def privilege_row(command, title, hint_text, texts, when_on, when_off):
+        import threading
+        heading(page, title)
+        hint(page, hint_text)
+        row_frame = ttk.Frame(page)
+        row_frame.pack(fill="x")
+        text = tk.StringVar()
+        ttk.Label(row_frame, textvariable=text, wraplength=380, justify="left").pack(
+            side="left", fill="x", expand=True)
+        now = {"state": "none"}
+
+        def show(state, message=""):
+            now["state"] = state
+            text.set((message + " " if message else "") + texts.get(state, ""))
+            button.config(text=when_on if state == "on" else when_off)
+            button.state(["!disabled"] if state in ("on", "off") else ["disabled"])
+
+        def refresh(message=""):
+            in_background(lambda: privilege_state(command),
+                          lambda state: show(state, message),
+                          lambda f: root.after(0, f))
+
+        def clicked():
+            button.state(["disabled"])
+            text.set("Waiting for your password…")
+            want_on = now["state"] != "on"
+
+            def work():
+                ok, said = set_privilege(command, want_on)
+                root.after(0, lambda: refresh("" if ok else f"Not changed ({said})."))
+            threading.Thread(target=work, daemon=True).start()
+
+        button = ttk.Button(row_frame, command=clicked)
+        button.pack(side="right")
+        refresh()
+
+    for spec in PRIVILEGES:
+        privilege_row(*spec)
 
     settings(pages["tv"], "tv")
 
@@ -1226,10 +1461,12 @@ def run_tk():
 
     report_btn = ttk.Button(btns, text="Save a bug report", command=on_report)
     report_btn.pack(side="left")
-    ver = installed_version()
-    if ver:
-        ttk.Label(btns, text=f"Version {ver}", foreground="gray").pack(
-            side="left", padx=8)
+    version_text = tk.StringVar()
+    ttk.Label(btns, textvariable=version_text, foreground="gray").pack(
+        side="left", padx=8)
+    in_background(installed_version,
+                  lambda v: version_text.set(f"Version {v}" if v else ""),
+                  lambda f: root.after(0, f))
     reload()
     check_for_update()
     root.mainloop()
@@ -1237,6 +1474,15 @@ def run_tk():
 
 
 def main():
+    guide = os.path.join(HERE, "cachy-console-guide")
+    first_time = not (ccd.read_config().get("DISPLAY") or "").strip()
+    if ("--setup" in sys.argv or first_time) and os.access(guide, os.X_OK):
+        rc = subprocess.run([guide]).returncode
+        # Finished the guide, or only asked for it: done. Closed it without
+        # saving a screen: the window, so there is still a way to set up.
+        saved_now = (ccd.read_config().get("DISPLAY") or "").strip()
+        if "--setup" in sys.argv or (rc == 0 and saved_now):
+            return rc
     try:
         return run_gtk()
     except Exception:

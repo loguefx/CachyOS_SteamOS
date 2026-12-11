@@ -31,12 +31,18 @@ console mode runs, and is removed on the way out. If KWin will not load the
 script, console mode says so and starts on the SDL backend instead. On GNOME
 there is no KWin to place the window, so it is always SDL.
 
-**HDR.** With `HDR=auto`, console mode is HDR when KWin has HDR on for that
-screen, and SDR otherwise, so nothing changes until you turn it on in Display
-Settings. With `HDR=on` it switches HDR on for that screen with
-`kscreen-doctor` before gamescope starts, and back off when you leave — the
-TV is console mode's screen for that time anyway. A screen that does not report
-HDR is never asked to. When the session is HDR, games are started with
+**HDR.** Whether the picture is HDR is decided by the PC: a TV or projector
+with HDR on in its own menu still shows SDR unless KWin sends HDR. With
+`HDR=on` console mode switches HDR on for its screen with `kscreen-doctor`
+before gamescope starts, and back off when you leave, so the desktop stays SDR.
+KWin saves that switch, so a session that died without cleaning up would leave
+the desktop in HDR even after a reboot; a note in
+`~/.local/state/cachy-console/hdr-switched-on` names the screen while HDR is on
+for console mode, and the next cleanup (Steam coming back to the desktop, or the
+watcher at login) switches it off. HDR you turn on in Plasma yourself has no
+note and is never touched. With `HDR=auto`, console mode simply follows
+Plasma's setting for that screen. A screen that does not report HDR is never
+asked to, and one that refuses the switch leaves the session SDR. When the session is HDR, games are started with
 `DXVK_HDR=1` and Steam is told it can offer its HDR settings.
 
 **Quick Access → Performance.** On a Steam Deck that tab drives gamescope: the

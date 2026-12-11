@@ -428,6 +428,45 @@ check("and a hub is never a controller",
       any("usb5" in c["targets"] or c["targets"] == ("usb5",) for c in pads.usb_controllers()),
       False)
 
+print()
+print("guitars and drums are never another controller")
+inst = tempfile.mkdtemp()
+pads.USB_DEVICES = inst
+fake_usb(inst, [
+    {"name": "1-4", "vendor": "12ba", "product": "0100",
+     "ifaces": [{"n": "1.0", "class": "03", "js": True}]},
+    {"name": "1-5", "vendor": "0e6f", "product": "024a",
+     "ifaces": [{"n": "1.0", "class": "03", "js": True}]},
+    {"name": "1-6", "vendor": "0f0d", "product": "00c1",
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d"}]},
+])
+found = {tuple(c["targets"]) for c in pads.usb_controllers()}
+check("a PS3 guitar and a Riffmaster are left alone, so player-one mode never "
+      "switches a band's instruments off",
+      (("1-4",) in found, ("1-5",) in found), (False, False))
+check("while an ordinary third-party pad is still a controller", ("1-6",) in found, True)
+pads.USB_DEVICES = usb
+
+ids = pads.hidraw_ids().split(",")
+check("Proton gets every instrument, written the way it parses them",
+      all(re.fullmatch(r"0x[0-9a-f]{4}/0x[0-9a-f]{4}", i) for i in ids)
+      and len(ids) == len(pads.INSTRUMENTS), True)
+
+# The udev rule and the list must agree, or Proton is told to open a node the
+# user is not allowed to read.
+rule_file = os.path.join(HERE, "..", "share", "root", "61-cachy-console-instruments.rules")
+rules = []
+with open(rule_file) as fh:
+    for line in fh:
+        if line.startswith("SUBSYSTEM"):
+            v = re.search(r'idVendor\}=="([^"]+)"', line).group(1)
+            p = re.search(r'idProduct\}=="([^"]+)"', line)
+            rules.append((v.split("|"), p.group(1).split("|") if p else None))
+uncovered = [f"{v}:{p}" for v, p, _ in pads.INSTRUMENTS
+             if not any(v in vs and (ps is None or p in ps) for vs, ps in rules)]
+check("the udev rule lets the user read every instrument in the list", uncovered, [])
+print()
+
 off, on = pads.plan("steam", True, set())
 check("with a Steam Controller present, the DualSense and the Xbox pad go",
       set(off), {"5-2", "3-2", "5-1:1.0"})
@@ -435,6 +474,11 @@ check("and nothing is restored that we did not hide", on, [])
 off, on = pads.plan("steam", True, {"5-2"})
 check("one already off is not switched off again",
       "5-2" not in off and "3-2" in off, True)
+shutil.rmtree(os.path.join(usb, "3-2:1.0"))
+write_attr(os.path.join(usb, "3-2"), "authorized", "0")
+off, on = pads.plan("steam", True, {"3-2"})
+check("an Xbox pad switched off loses its interfaces but stays off",
+      (off, on), (["5-1:1.0", "5-2"], []))
 off, on = pads.plan("steam", False, {"5-2", "3-2"})
 check("when player one is gone, what we hid comes back",
       (off, set(on)), ([], {"5-2", "3-2"}))

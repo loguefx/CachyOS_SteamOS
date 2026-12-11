@@ -163,6 +163,53 @@ try:
                          capture_output=True, text=True, timeout=60)
     check("install.sh --update answers its own questions and stops cleanly",
           (res.returncode, "no terminal to ask in" in res.stdout), (1, True))
+
+    print()
+    print("tools/release.sh, dry runs only:")
+    origin = os.path.join(tmp, "origin.git")
+    subprocess.run(["git", "init", "-q", "--bare", origin], check=True)
+    work = os.path.join(tmp, "work")
+    os.makedirs(os.path.join(work, "tools"))
+    os.makedirs(os.path.join(work, "packaging", "cachyos"))
+    shutil.copy(os.path.join(ROOT, "tools", "release.sh"), os.path.join(work, "tools"))
+    write(os.path.join(work, "VERSION"), "0.1.0\n")
+    write(os.path.join(work, "packaging", "cachyos", "PKGBUILD"), "pkgver=0.1.0\npkgrel=1\n")
+    git(work, "init", "-q")
+    git(work, "add", "-A")
+    git(work, "commit", "-qm", "first")
+    git(work, "remote", "add", "origin", origin)
+    git(work, "push", "-q", "origin", "main")
+    git(work, "tag", "-a", "v0.1.0", "-m", "0.1.0")
+    git(work, "push", "-q", "origin", "v0.1.0")
+    git(work, "checkout", "-qb", "dev")
+    write(os.path.join(work, "feature"), "x\n")
+    git(work, "add", "feature")
+    git(work, "commit", "-qm", "A new feature")
+    git(work, "push", "-q", "origin", "dev")
+
+    def release(*args):
+        res = subprocess.run(["bash", os.path.join(work, "tools", "release.sh"), *args],
+                             capture_output=True, text=True, timeout=60)
+        return res.returncode, res.stdout + res.stderr
+
+    rc, out = release("0.2.0", "--dry-run")
+    check("a dry run lists the commits since the last release, and changes nothing",
+          (rc, "- A new feature" in out, git(work, "tag", "-l", "v0.2.0"),
+           open(os.path.join(work, "VERSION")).read().strip()),
+          (0, True, "", "0.1.0"))
+    rc, out = release("0.0.9", "--dry-run")
+    check("an older version is refused", (rc, "not newer" in out), (1, True))
+    rc, out = release("0.1.0", "--dry-run")
+    check("so is the same one", rc, 1)
+    rc, out = release("two", "--dry-run")
+    check("and anything that is not X.Y.Z", (rc, "usage" in out), (1, True))
+    write(os.path.join(work, "feature"), "y\n")
+    git(work, "commit", "-qam", "Not pushed yet")
+    rc, out = release("0.2.0", "--dry-run")
+    check("unpushed work is refused", (rc, "push dev first" in out), (1, True))
+    git(work, "checkout", "-q", "main")
+    rc, out = release("0.2.0", "--dry-run")
+    check("and so is running it on main", (rc, "not main" in out), (1, True))
 finally:
     shutil.rmtree(tmp, ignore_errors=True)
 

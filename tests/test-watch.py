@@ -916,6 +916,84 @@ check("one that never does still fails, so systemd can restart it",
       startup(empty=999, wait=5)[0], 1)
 
 print()
+print("waking from sleep:")
+clock = {"mono": 100.0, "boot": 150.0}
+rd = pw.ResumeDetector(mono=lambda: clock["mono"], boot=lambda: clock["boot"])
+clock["mono"] += 1
+clock["boot"] += 1
+check("an ordinary poll is not a wake", rd.resumed(), False)
+clock["mono"] += 1
+clock["boot"] += 1 + 600  # ten minutes asleep: boottime ran, monotonic did not
+check("time asleep is noticed", rd.resumed(), True)
+clock["mono"] += 1
+clock["boot"] += 1
+check("once, not on every poll after it", rd.resumed(), False)
+clock["mono"] += 1
+clock["boot"] += 3
+check("a hiccup of a couple of seconds is not a wake", rd.resumed(), False)
+
+print()
+print("unlocking after a wake in console mode:")
+
+
+class FakeLogin:
+    def __init__(self, locked="no"):
+        self.locked, self.calls = locked, []
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        if args[0] == "show-user":
+            return "2"
+        if args[0] == "show-session":
+            return self.locked
+        if args[0] == "unlock-session":
+            self.locked = "no"
+        return ""
+
+
+def unlocks(login):
+    return [c for c in login.calls if c[0] == "unlock-session"]
+
+
+login = FakeLogin("no")
+wu = pw.WakeUnlock(loginctl=login, enabled=True)
+wu.tick(0.0, in_session=True)
+check("the desktop is noticed as unlocked during console mode", wu.was_unlocked, True)
+check("a wake after that watches for a lock", wu.woke(10.0), True)
+login.locked = "yes"  # something locks it a few seconds after the wake
+check("a lock right after the wake is undone",
+      (wu.tick(14.0, in_session=True), unlocks(login)), ("unlocked", [("unlock-session", "2")]))
+login.locked = "yes"
+wu.tick(30.0, in_session=True)
+check("once: a later lock is the person's own and stays", len(unlocks(login)), 1)
+
+login = FakeLogin("yes")
+wu = pw.WakeUnlock(loginctl=login, enabled=True)
+wu.tick(0.0, in_session=True)
+check("a screen locked before the sleep is not watched", wu.woke(10.0), False)
+wu.tick(14.0, in_session=True)
+check("and stays locked", unlocks(login), [])
+
+login = FakeLogin("no")
+wu = pw.WakeUnlock(loginctl=login, enabled=True)
+wu.tick(0.0, in_session=True)
+wu.woke(10.0)
+login.locked = "yes"
+wu.tick(10.0 + pw.WakeUnlock.UNLOCK_WINDOW + 1, in_session=True)
+check("a lock long after the wake is left alone", unlocks(login), [])
+
+login = FakeLogin("no")
+wu = pw.WakeUnlock(loginctl=login, enabled=False)
+wu.tick(0.0, in_session=True)
+check("UNLOCK_AFTER_WAKE=off does nothing", wu.woke(10.0), False)
+
+login = FakeLogin("no")
+wu = pw.WakeUnlock(loginctl=login, enabled=True)
+wu.tick(0.0, in_session=False)
+check("outside console mode nothing is remembered or unlocked",
+      (wu.was_unlocked, wu.woke(10.0)), (None, False))
+
+print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")
     sys.exit(1)
