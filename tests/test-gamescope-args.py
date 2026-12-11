@@ -586,8 +586,8 @@ check("Steam in the session still plays and listens where the settings say",
 # remembered.
 check("its streams are marked so moving them to the TV is not remembered",
       [e for e in got if e.startswith(("PULSE_PROP", "PIPEWIRE_PROPS"))],
-      ["PIPEWIRE_PROPS={ state.restore-target=false }",
-       "PULSE_PROP=state.restore-target=false"])
+      ["PIPEWIRE_PROPS={ state.restore-target=false state.restore-props=false }",
+       "PULSE_PROP=state.restore-target=false state.restore-props=false"])
 check("and does not turn the trackpad into a desktop mouse",
       [e for e in got if "PRELOAD" in e], [])
 path = next((e[5:] for e in got if e.startswith("PATH=")), "")

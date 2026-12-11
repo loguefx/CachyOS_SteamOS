@@ -624,9 +624,12 @@ SESSION_ONLY_ENV = (
 # the television, the same program at the desk opened on the television too, for
 # good, with Big Picture long closed. A stream carrying state.restore-target=false
 # is moved but not remembered (and not restored to a desk choice either), so it
-# follows PULSE_SINK. libpulse clients read PULSE_PROP, PipeWire ones
-# PIPEWIRE_PROPS; Steam's games inherit both.
-NO_REMEMBER_TOKEN = "state.restore-target=false"
+# follows PULSE_SINK. state.restore-props=false does the same for volume:
+# Discord's attenuation turns games down to 0 while someone talks, and a game
+# closed then was remembered at 0 and started silent ever after.
+# libpulse clients read PULSE_PROP, PipeWire ones PIPEWIRE_PROPS; Steam's games
+# inherit both.
+NO_REMEMBER_TOKEN = "state.restore-target=false state.restore-props=false"
 NO_REMEMBER_ENV = {
     "PULSE_PROP": NO_REMEMBER_TOKEN,
     "PIPEWIRE_PROPS": "{ %s }" % NO_REMEMBER_TOKEN,

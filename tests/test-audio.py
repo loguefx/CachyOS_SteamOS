@@ -562,6 +562,29 @@ check("a real run does call pactl",
       mutations(commands), [["pactl", "set-sink-input-mute"]])
 
 print()
+print("a game remembered at volume 0:")
+check("pactl's all-zero volume is silent",
+      pa._silent({"front-left": {"value": 0}, "front-right": {"value": 0}}), True)
+check("one channel up is not", pa._silent({"front-left": {"value": 0},
+                                           "front-right": {"value": 30000}}), False)
+check("no volume reported is not", pa._silent(None), False)
+_raised = []
+_real_full = pa.set_full_volume
+pa.set_full_volume = lambda index, dry_run: _raised.append(index) or True
+_f = pa.AudioFocus()
+_f.in_session = lambda pid: pid != 999
+game = pa.Stream(7, 100, False, "Tape to Tape.exe", silent=True)
+desk = pa.Stream(8, 999, False, "desk app", silent=True)
+_f.unsilence_new([game, desk])
+check("a console-mode game that starts at 0 is put at 100%, the desk is not", _raised, [7])
+_f.unsilence_new([game, desk])
+check("only at first sight: turned down later (Discord, you) it stays down", _raised, [7])
+_f.unsilence_new([])
+_f.unsilence_new([pa.Stream(7, 100, False, "Tape to Tape.exe", silent=True)])
+check("a new stream that reuses the index is checked again", _raised, [7, 7])
+pa.set_full_volume = _real_full
+
+print()
 if FAILURES:
     print(f"{len(FAILURES)} failure(s): " + ", ".join(FAILURES))
     sys.exit(1)

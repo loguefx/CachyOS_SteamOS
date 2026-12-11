@@ -287,11 +287,12 @@ def steam_appid(pid, limit=24):
 # ---- audio --------------------------------------------------------------
 
 class Stream:
-    __slots__ = ("index", "pid", "muted", "name", "device")
+    __slots__ = ("index", "pid", "muted", "name", "device", "silent")
 
-    def __init__(self, index, pid, muted, name, device=None):
+    def __init__(self, index, pid, muted, name, device=None, silent=False):
         self.index, self.pid, self.muted, self.name = index, pid, muted, name
         self.device = device       # sink for playback, source for capture
+        self.silent = silent       # every channel at volume 0
 
     def __repr__(self):
         return f"<stream {self.index} pid={self.pid} muted={self.muted} {self.name!r}>"
@@ -318,8 +319,19 @@ def _streams(kind, device_key):
             pid=pid,
             muted=bool(item.get("mute")),
             name=props.get("application.name") or props.get("media.name") or "?",
-            device=item.get(device_key)))
+            device=item.get(device_key),
+            silent=_silent(item.get("volume"))))
     return streams
+
+
+def _silent(volume):
+    """Whether pactl's per-channel volume is 0 on every channel."""
+    if not isinstance(volume, dict) or not volume:
+        return False
+    try:
+        return all(int(ch.get("value", 1)) == 0 for ch in volume.values())
+    except (AttributeError, TypeError, ValueError):
+        return False
 
 
 def sink_inputs():
@@ -336,6 +348,12 @@ def set_mute(index, muted, dry_run):
     if dry_run:
         return True
     return run(["pactl", "set-sink-input-mute", str(index), "1" if muted else "0"]) is not None
+
+
+def set_full_volume(index, dry_run):
+    if dry_run:
+        return True
+    return run(["pactl", "set-sink-input-volume", str(index), "100%"]) is not None
 
 
 def device_names():
@@ -464,6 +482,7 @@ class AudioFocus:
         self.targets = (None, None)    # (sink, source) console mode should use
         self.targets_checked = 0.0
         self.complained = set()
+        self.seen_streams = set()      # playback streams already checked for a stuck 0
         if self.never_names or self.never_appids:
             log(f"never muting: {self.never_listing()}")
         if self.pin_voice:
@@ -688,6 +707,29 @@ class AudioFocus:
             if move_stream("sinks", stream.index, sink, self.dry_run):
                 log(f"moved {stream.name!r} to console mode's output, {sink}")
 
+    def unsilence_new(self, streams):
+        """A console-mode stream that starts at volume 0 is put at 100%.
+
+        WirePlumber remembers each program's stream volume under its name and
+        restores it at the next start. Discord's attenuation turns other
+        programs down -- to nothing, at 100% -- while someone talks, and a game
+        that closes during that is remembered at 0: from then on it starts
+        silent every time, with sound in Big Picture and none in the game. Only
+        a stream's very first sight counts, so a game turned down while it
+        plays (by Discord, or by you) is left as it is. Console mode's streams
+        carry state.restore-props=false as well, so no new 0 gets saved."""
+        live = {s.index for s in streams}
+        self.seen_streams &= live
+        for stream in streams:
+            if stream.index in self.seen_streams:
+                continue
+            self.seen_streams.add(stream.index)
+            if not stream.silent or not self.in_session(stream.pid):
+                continue
+            if set_full_volume(stream.index, self.dry_run):
+                log(f"{stream.name!r} started at volume 0 (a saved volume); "
+                    "set it to 100%")
+
     def poll(self):
         """One pass. Returns True if a session is active, for pacing."""
         streams = sink_inputs()
@@ -703,6 +745,7 @@ class AudioFocus:
             self.pin_exempt(streams, capture)
             self.keep_desk_default(streams)
             self.keep_on_console_output(streams)
+            self.unsilence_new(streams)
         else:
             self.desk_default = None
         by_app = self.games(streams)
