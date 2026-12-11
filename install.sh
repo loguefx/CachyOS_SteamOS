@@ -279,6 +279,33 @@ if ! cec_rule_current; then
     fi
 fi
 
+# PS3, Wii and PS4/PS5 guitars and drums are read raw (hidraw) by the games
+# that support them. Steam has no rule for them, so their nodes stay root-only
+# and the game sees nothing even with console mode passing their ids to Proton.
+INSTRUMENT_RULE=/etc/udev/rules.d/61-cachy-console-instruments.rules
+instrument_rule_current() {
+    [[ -e /usr/lib/udev/rules.d/61-cachy-console-instruments.rules ]] \
+        || cmp -s "$SRC/share/root/61-cachy-console-instruments.rules" "$INSTRUMENT_RULE"
+}
+if ! instrument_rule_current; then
+    say
+    say "== guitars and drums =="
+    say "  Rhythm games (YARG, STAGE TOUR) read PlayStation, Wii and Rock Band 4"
+    say "  instruments directly. Letting them do that without root needs one rule, once."
+    ask "  Install it with sudo? [Y/n] "
+    if [[ "${reply,,}" != n* ]]; then
+        if sudo install -D -m644 "$SRC/share/root/61-cachy-console-instruments.rules" "$INSTRUMENT_RULE" \
+                && sudo udevadm control --reload \
+                && sudo udevadm trigger --subsystem-match=hidraw --action=change; then
+            say "  installed. Instruments work as soon as they are plugged in."
+        else
+            warn "could not install the instrument rule; games will not see those instruments."
+        fi
+    else
+        say "  skipped. Install later by running ./install.sh again."
+    fi
+fi
+
 # A kernel update deletes the running kernel's modules, so until the next
 # restart a controller plugged in can get no driver: a DualSense comes up as
 # audio only and no game sees it, with nothing saying why. kernel-modules-hook

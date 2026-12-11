@@ -437,6 +437,25 @@ check("and off leaves Proton showing the real Steam pad",
 w.clean()
 
 print()
+print("guitars and drums every game can read")
+REAL_PADS = os.path.join(HERE, "..", "bin", "cachy-console-pads")
+w = World("DISPLAY=HDMI-A-1\n")
+shutil.copy(REAL_PADS, os.path.join(w.bin, "cachy-console-pads"))
+argv = w.argv()
+hid = [a for a in argv if a.startswith("PROTON_ENABLE_HIDRAW=")]
+check("every game is told it may open the known instruments raw",
+      len(hid) == 1 and "0x12ba/0x0100" in hid[0] and "0x0e6f/0x024a" in hid[0], True)
+check("in the environment Steam starts with, beside the other game settings",
+      bool(hid) and argv.index(hid[0]) > argv.index("env"), True)
+w.clean()
+
+w = World("DISPLAY=HDMI-A-1\nINSTRUMENTS=off\n")
+shutil.copy(REAL_PADS, os.path.join(w.bin, "cachy-console-pads"))
+check("and off leaves Proton's own default alone",
+      [a for a in w.argv() if a.startswith("PROTON_ENABLE_HIDRAW=")], [])
+w.clean()
+
+print()
 print("the trackpad Steam drives through XTEST")
 
 

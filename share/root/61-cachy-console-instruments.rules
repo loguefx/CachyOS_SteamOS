@@ -1,0 +1,17 @@
+# cachy-console: rhythm-game instruments (guitars, drums, turntables, keys).
+#
+# PS3, Wii and PS4/PS5 instruments are plain USB HID devices. Games that know
+# them (STAGE TOUR, YARG) read them raw through /dev/hidraw, under Proton via
+# PROTON_ENABLE_HIDRAW. Steam does not drive them, so its own rules never hand
+# their hidraw nodes to the user and they stay root-only (crw-------): the game
+# sees nothing. uaccess gives them to whoever is sitting at the computer, the
+# way game controllers are handled.
+#
+# 12ba: RedOctane/Activision, licensed by Sony (PS3 Guitar Hero, Rock Band, DJ Hero)
+# 1bad: Harmonix, licensed by Nintendo (Wii Rock Band)
+# 0738 / 0e6f: Mad Catz and PDP PS4/PS5 Rock Band instruments
+# 1209:2882: Santroller (DIY and modded instruments)
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="12ba|1bad", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0738", ATTRS{idProduct}=="8261|8262", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="0e6f", ATTRS{idProduct}=="0173|0174|024a", TAG+="uaccess"
+SUBSYSTEM=="hidraw", ATTRS{idVendor}=="1209", ATTRS{idProduct}=="2882", TAG+="uaccess"

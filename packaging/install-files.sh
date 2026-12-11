@@ -45,6 +45,8 @@ install -Dm755 "$SRC/share/session-bin/mangoapp" \
     "$ROOT/lib/cachy-console/session-bin/mangoapp"
 install -Dm644 "$SRC/share/root/60-cachy-console-cec.rules" \
     "$DESTDIR/usr/lib/udev/rules.d/60-cachy-console-cec.rules"
+install -Dm644 "$SRC/share/root/61-cachy-console-instruments.rules" \
+    "$DESTDIR/usr/lib/udev/rules.d/61-cachy-console-instruments.rules"
 install -Dm644 "$SRC/share/icons/cachy-console.svg" \
     "$DESTDIR/usr/share/icons/hicolor/scalable/apps/cachy-console.svg"
 install -Dm644 "$SRC/share/autostart/cachy-console-session-env.desktop" \

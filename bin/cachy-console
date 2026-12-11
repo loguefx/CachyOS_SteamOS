@@ -91,6 +91,7 @@ CFG = {
     "PRIMARY_CONTROLLER": "steam",
     "PRIMARY_ONLY": "on",
     "STEAM_PAD_AS_XBOX": "on",
+    "INSTRUMENTS": "on",
     "SHARE_DESK": "on",
     "TRAY_ICON": "on",
     "GAME_FIXES": "on",
@@ -224,6 +225,23 @@ def find_helper(wanted, required=True):
 def sibling(wanted):
     path = os.path.join(os.path.dirname(SELF), wanted)
     return path if os.access(path, os.X_OK) and os.path.isfile(path) else None
+
+
+def instrument_hidraw_ids():
+    """PROTON_ENABLE_HIDRAW for the known instruments, plus any ids the user
+    already exports. Empty if the pads helper is missing."""
+    ids = []
+    helper = sibling(f"{NAME}-pads")
+    if helper:
+        res = subprocess.run([helper, "instruments", "--hidraw"], capture_output=True,
+                             text=True, stdin=subprocess.DEVNULL)
+        if res.returncode == 0:
+            ids = [i for i in res.stdout.strip().split(",") if i]
+    for extra in os.environ.get("PROTON_ENABLE_HIDRAW", "").split(","):
+        extra = extra.strip().lower()
+        if extra and extra not in ids:
+            ids.append(extra)
+    return ",".join(ids)
 
 
 # Parsed rather than sourced: a config file should not be able to run commands
@@ -1177,6 +1195,15 @@ def gamescope_argv():
     # gamepad") reject. As an Xbox 360 pad every game takes it.
     if is_on(CFG["STEAM_PAD_AS_XBOX"]):
         argv.append("PROTON_SPOOF_STEAMINPUT_VIDPID=1")
+
+    # Guitars and drums on PlayStation and Wii protocols reach a Proton game
+    # only as raw HID, and Proton opens a device raw only when its id is in
+    # this list. Set here, every game in console mode gets every instrument,
+    # instead of each game needing its own launch option. A launch option that
+    # sets the variable itself still wins, for that game.
+    hidraw = instrument_hidraw_ids() if is_on(CFG["INSTRUMENTS"]) else ""
+    if hidraw:
+        argv.append(f"PROTON_ENABLE_HIDRAW={hidraw}")
 
     argv += steam_perf_env(hdr)
 
@@ -2274,6 +2301,11 @@ PRIMARY_ONLY={PRIMARY_ONLY}
 # virtual pad, which older games that only accept pads they know (Dead Rising 2)
 # refuse. Off only if a game needs to see the real Steam pad.
 STEAM_PAD_AS_XBOX={STEAM_PAD_AS_XBOX}
+
+# Let games read guitars, drums and turntables directly (PS3, Wii, PS4/PS5 Rock
+# Band 4 and Riffmaster, Santroller), the way YARG and STAGE TOUR expect them,
+# without a launch option per game. See them with: cachy-console-pads instruments
+INSTRUMENTS={INSTRUMENTS}
 
 # Two people at once: console mode on the television, someone else at the desk.
 # On, console mode's window never takes focus, so the desk's mouse and keyboard
