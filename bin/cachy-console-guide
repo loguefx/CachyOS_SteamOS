@@ -224,6 +224,18 @@ def build():
         if not suggested:
             hit = ccd.match_hdmi(answers["display"], answers["model"])
             suggested = (hit or {}).get("eld") or saved
+        # Never fall back to whichever output happens to be listed first: a
+        # projector in standby has no HDMI audio port, so its own output is
+        # missing from the list, and the first row (a desk monitor) used to be
+        # picked and saved on Apply -- console mode then played on the wrong
+        # device for good. The suggestion stays selectable while it is asleep,
+        # and with nothing to suggest the choice is to follow the display.
+        if suggested and not any(r["id"].lower() == suggested.lower() for r in rows):
+            rows.insert(0, {"id": suggested, "label": suggested,
+                            "detail": "not connected right now; used once it wakes"})
+        if not suggested:
+            rows.insert(0, {"id": "", "label": "The console display's own audio",
+                            "detail": "follows the display"})
         answers["audio"] = ""
         group = None
         for r in rows:
@@ -236,17 +248,13 @@ def build():
                     answers["audio"] = r["id"]
                     a.set_page_complete(sound, True)
             radio.connect("toggled", chosen)
-            if suggested and r["id"].lower() == suggested.lower():
+            if r["id"].lower() == suggested.lower():
                 radio.set_active(True)
                 chosen(radio)
             sound_list.pack_start(radio, False, False, 0)
-        if rows and not answers["audio"]:
-            sound_list.get_children()[0].set_active(True)
-            answers["audio"] = rows[0]["id"]
-            a.set_page_complete(sound, True)
-        if not rows:
-            text(sound_list, "No audio outputs found.")
-            a.set_page_complete(sound, True)
+        # Every case above leaves a row selected, so the page is complete; an
+        # empty answer leaves AUDIO_DEVICE as it is (on_apply skips it).
+        a.set_page_complete(sound, True)
         sound_list.show_all()
 
     def on_test(_button):
