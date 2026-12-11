@@ -93,7 +93,7 @@ if [[ -e /etc/pacman.d/hooks/cachy-console-gamescope-rt.hook ||
     say "  sudo setcap -r /usr/bin/gamescope"
 fi
 
-say "Five things this cannot undo for you:"
+say "Some things this cannot undo for you:"
 say "  - the USB helper that hides other controllers during a session. The"
 say "    AUR package removes its copy; a home install leaves:"
 say "      sudo rm -f /usr/local/libexec/cachy-console-usb"
@@ -103,6 +103,11 @@ say "  - the udev rule from cachy-console hide-controllers, if you ran it. Empty
 say "    IGNORE_CONTROLLERS and run it again before uninstalling, or afterwards:"
 say "      sudo rm /etc/udev/rules.d/70-cachy-console-hide-controllers.rules"
 say "    and unplug the device once to get its gamepad back."
+say "  - the udev rules that let you use a USB-CEC adapter and rhythm-game"
+say "    instruments without root. The AUR package removes its copies; a home"
+say "    install leaves (harmless to keep):"
+say "      sudo rm -f /etc/udev/rules.d/60-cachy-console-cec.rules"
+say "      sudo rm -f /etc/udev/rules.d/61-cachy-console-instruments.rules"
 say "  - game fixes from cachy-console compat (Assassin's Creed's EaglePatch),"
 say "    which keep those games working with a controller. To take them out too,"
 say "    before uninstalling: cachy-console compat remove APPID"
