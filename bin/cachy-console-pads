@@ -22,6 +22,7 @@ import base64
 import glob
 import json
 import os
+import re
 import signal
 import socket
 import struct
@@ -352,6 +353,42 @@ def is_instrument(vendor, product):
 def hidraw_ids():
     """The instruments as PROTON_ENABLE_HIDRAW wants them."""
     return ",".join(f"0x{v}/0x{p}" for v, p, _ in INSTRUMENTS)
+
+
+# Xbox 360 instruments share their ids with pads -- a CRKD guitar on its PC
+# setting is 045e:028e, Microsoft's own pad id -- so they are told apart by
+# what they say they are. Every XInput device carries a class descriptor
+# (type 0x21) on its 5d/01 interface whose fifth byte is its subtype, which is
+# what Windows and Steam read too. Subtypes: guitar (0x07), alternate guitar
+# (0x06), bass guitar (0x0b), drum kit (0x08), DJ turntable (0x17).
+XINPUT_INSTRUMENT_SUBTYPES = {0x06, 0x07, 0x08, 0x0B, 0x17}
+
+
+def xinput_subtype(dev):
+    """The XInput subtype a USB device reports, or None if it has none.
+
+    Read from sysfs's raw descriptors (the device's, then its configuration's),
+    which stay readable without root and while the device is switched off."""
+    try:
+        with open(os.path.join(dev, "descriptors"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    pos, xinput_iface = 0, False
+    while pos + 2 <= len(raw):
+        length, kind = raw[pos], raw[pos + 1]
+        if length < 2 or pos + length > len(raw):
+            break
+        if kind == 0x04 and length >= 9:  # an interface
+            xinput_iface = (raw[pos + 5], raw[pos + 6], raw[pos + 7]) == (0xFF, 0x5D, 0x01)
+        elif kind == 0x21 and xinput_iface and length >= 5:
+            return raw[pos + 4]
+        pos += length
+    return None
+
+
+def is_xinput_instrument(dev):
+    return xinput_subtype(dev) in XINPUT_INSTRUMENT_SUBTYPES
 XBOX_SUBCLASSES = ("5d", "47")
 
 
@@ -363,43 +400,198 @@ def _attr(path):
         return ""
 
 
-def usb_controllers():
-    """[{"kind", "targets"}] for every physical controller on USB.
-
-    targets are the bus names to switch off: the whole device, or for a
-    keyboard with a gamepad mode only its Xbox-protocol interface, since the
-    device is also what types. A device of Valve's, Sony's or Nintendo's is a
-    controller by vendor alone -- a Steam Controller's receiver shows the kernel
-    nothing but a keyboard and a mouse -- and anything else by an Xbox
-    interface or a joystick node. Hubs, and the virtual pads Steam Input makes,
-    are never on the bus list at all."""
-    found = []
+def _usb_devices():
+    """Bus names of the real USB devices (no interfaces, root hubs or hubs)."""
     for dev in sorted(glob.glob(os.path.join(USB_DEVICES, "*"))):
         name = os.path.basename(dev)
         if ":" in name or name.startswith("usb"):
             continue
-        vendor = _attr(os.path.join(dev, "idVendor"))
-        if not vendor or _attr(os.path.join(dev, "bDeviceClass")) == "09":
+        if not _attr(os.path.join(dev, "idVendor")) \
+                or _attr(os.path.join(dev, "bDeviceClass")) == "09":
             continue
-        if is_instrument(vendor, _attr(os.path.join(dev, "idProduct"))):
+        yield name, dev
+
+
+def _usb_pad(name, dev):
+    """(kind, targets) if this USB device is a gamepad, else None.
+
+    A device of Valve's, Sony's or Nintendo's is a controller by vendor alone --
+    a Steam Controller's receiver shows the kernel nothing but a keyboard and a
+    mouse -- and anything else by an Xbox interface or a joystick node. targets
+    are the bus names to switch off: the whole device, or for a keyboard with a
+    gamepad mode only its Xbox-protocol interface, since the device also types."""
+    vendor = _attr(os.path.join(dev, "idVendor"))
+    ifaces = sorted(glob.glob(os.path.join(USB_DEVICES, name + ":*")))
+    xbox = [os.path.basename(i) for i in ifaces
+            if _attr(os.path.join(i, "bInterfaceClass")) == "ff"
+            and _attr(os.path.join(i, "bInterfaceSubClass")) in XBOX_SUBCLASSES]
+    types = any(_attr(os.path.join(i, "bInterfaceClass")) == "03"
+                and _attr(os.path.join(i, "bInterfaceProtocol")) in ("01", "02")
+                for i in ifaces)
+    joystick = bool(glob.glob(os.path.join(dev, "*", "input", "input*", "js*")))
+    if vendor in VENDOR_KINDS:
+        return VENDOR_KINDS[vendor], [name]
+    if xbox or joystick:
+        kind = "xbox" if xbox or vendor == "045e" else "other"
+        if not types:
+            return kind, [name]
+        if xbox:
+            return kind, xbox
+    return None
+
+
+def usb_controllers():
+    """[{"kind", "targets"}] for every physical controller on USB.
+
+    Instruments are never on it: a guitar is never "another controller". Hubs,
+    and the virtual pads Steam Input makes, are never on the bus list at all."""
+    found = []
+    for name, dev in _usb_devices():
+        if (is_instrument(_attr(os.path.join(dev, "idVendor")),
+                          _attr(os.path.join(dev, "idProduct")))
+                or is_xinput_instrument(dev)):
             continue
-        ifaces = sorted(glob.glob(os.path.join(USB_DEVICES, name + ":*")))
-        xbox = [os.path.basename(i) for i in ifaces
-                if _attr(os.path.join(i, "bInterfaceClass")) == "ff"
-                and _attr(os.path.join(i, "bInterfaceSubClass")) in XBOX_SUBCLASSES]
-        types = any(_attr(os.path.join(i, "bInterfaceClass")) == "03"
-                    and _attr(os.path.join(i, "bInterfaceProtocol")) in ("01", "02")
-                    for i in ifaces)
-        joystick = bool(glob.glob(os.path.join(dev, "*", "input", "input*", "js*")))
-        if vendor in VENDOR_KINDS:
-            found.append({"kind": VENDOR_KINDS[vendor], "targets": [name]})
-        elif xbox or joystick:
-            kind = "xbox" if xbox or vendor == "045e" else "other"
-            if not types:
-                found.append({"kind": kind, "targets": [name]})
-            elif xbox:
-                found.append({"kind": kind, "targets": xbox})
+        pad = _usb_pad(name, dev)
+        if pad:
+            found.append({"kind": pad[0], "targets": pad[1]})
     return found
+
+
+# ---- party check ------------------------------------------------------------
+#
+# What a room full of players has plugged in, for `cachy-console party-check`.
+# Read only: it switches nothing on or off and opens no device.
+
+INPUT_CLASS = "/sys/class/input"
+DEV_DIR = "/dev"
+# Proton -- like Windows -- hands out four XInput slots and no more. Every Xbox
+# pad and Xbox 360 instrument takes one, and so does every pad Steam Input takes
+# over, which in console mode is every Steam, PlayStation and Switch pad: they
+# reach the game as Steam's virtual Xbox pad. PS3, Wii and Rock Band 4
+# instruments are read raw and take none.
+XINPUT_SLOTS = 4
+SLOT_KINDS = ("xbox", "playstation", "switch", "steam")
+XINPUT_SUBTYPE_NAMES = {0x06: "guitar", 0x07: "guitar", 0x0B: "bass guitar",
+                        0x08: "drum kit", 0x17: "DJ turntable"}
+KIND_NAMES = {"xbox": "Xbox pad", "playstation": "PlayStation pad",
+              "switch": "Switch pad", "steam": "Steam Controller", "other": "gamepad"}
+
+
+def _raw_attr(path):
+    """A sysfs attribute as written, case kept, for names shown to people."""
+    try:
+        with open(path) as fh:
+            return fh.read().strip()
+    except OSError:
+        return ""
+
+
+def _hidraw_access(dev):
+    """[(node, the user may read and write it)] for a USB device's hidraw nodes."""
+    nodes = sorted({os.path.basename(p) for p in
+                    glob.glob(os.path.join(dev, "*", "*", "hidraw", "hidraw*"))})
+    return [(n, os.access(os.path.join(DEV_DIR, n), os.R_OK | os.W_OK)) for n in nodes]
+
+
+def _bluetooth_pads():
+    """Gamepads that are not on USB (Bluetooth, mostly), from their js nodes."""
+    found = []
+    for node in sorted(glob.glob(os.path.join(INPUT_CLASS, "js*"))):
+        path = os.path.realpath(node)
+        if "/devices/virtual/" in path or "/usb" in path:
+            continue
+        device = os.path.dirname(path)
+        vendor = _attr(os.path.join(device, "id", "vendor"))
+        kind = VENDOR_KINDS.get(vendor) or ("xbox" if vendor == "045e" else "other")
+        found.append({"name": _raw_attr(os.path.join(device, "name")) or KIND_NAMES[kind],
+                      "vendor": vendor, "product": _attr(os.path.join(device, "id", "product")),
+                      "role": "pad", "kind": kind, "link": "bluetooth"})
+    return found
+
+
+def party_devices():
+    """Every instrument and gamepad connected, and how each reaches a game."""
+    found = []
+    for name, dev in _usb_devices():
+        vendor = _attr(os.path.join(dev, "idVendor"))
+        product = _attr(os.path.join(dev, "idProduct"))
+        label = _raw_attr(os.path.join(dev, "product"))
+        entry = {"vendor": vendor, "product": product, "link": "usb", "bus": name}
+        table = next((n for v, p, n in INSTRUMENTS if v == vendor and p == product), None)
+        subtype = xinput_subtype(dev)
+        if table:
+            entry.update(name=label or table, role="instrument", protocol="hid",
+                         what=table, hidraw=_hidraw_access(dev))
+        elif subtype in XINPUT_INSTRUMENT_SUBTYPES:
+            entry.update(name=label or "Xbox 360 instrument", role="instrument",
+                         protocol="xinput", what=XINPUT_SUBTYPE_NAMES[subtype])
+        else:
+            pad = _usb_pad(name, dev)
+            if not pad:
+                continue
+            kind, targets = pad
+            # A keyboard's gamepad interface switched off for good (the
+            # hide-controllers rule) is no pad to any game.
+            if all(_attr(os.path.join(USB_DEVICES, t, "authorized")) == "0" for t in targets):
+                continue
+            entry.update(name=label or KIND_NAMES[kind], role="pad", kind=kind)
+        found.append(entry)
+    return found + _bluetooth_pads()
+
+
+def takes_xinput_slot(device):
+    if device["role"] == "pad":
+        return device.get("kind") in SLOT_KINDS
+    return device.get("protocol") == "xinput"
+
+
+def parse_usb_drops(kernel_log):
+    """{bus name: (device, times it went away)} from `journalctl -k` lines.
+
+    Only devices that announced a product name are counted, and only their
+    disconnects -- unplugging and a dropout look the same from here."""
+    product, vendor, drops = {}, {}, {}
+    for line in kernel_log.splitlines():
+        m = re.search(r"usb (\d+-[\d.]+): (.*)$", line)
+        if not m:
+            continue
+        bus, text = m.groups()
+        if text.startswith("New USB device found"):
+            v = re.search(r"idVendor=([0-9a-f]{4})", text)
+            vendor[bus] = v.group(1) if v else ""
+            product.pop(bus, None)
+        elif text.startswith("Product: "):
+            product[bus] = text[len("Product: "):].strip()
+        elif text.startswith("USB disconnect") and bus in product:
+            name = product[bus]
+            prev = drops.get(bus, (name, 0))
+            drops[bus] = (name, prev[1] + 1 if prev[0] == name else 1)
+    return drops
+
+
+GAME_WORDS = re.compile(r"guitar|drum|controller|gamepad|joystick|pad\b|turntable|"
+                        r"riffmaster|keyjam|santroller|wireless receiver", re.I)
+
+
+def recent_drops(hours=3):
+    """Instruments and pads that went away in the last few hours."""
+    try:
+        res = subprocess.run(["journalctl", "-k", "--no-pager", "-o", "short",
+                              "--since", f"{hours} hours ago"],
+                             capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [{"name": name, "times": times}
+            for name, times in parse_usb_drops(res.stdout).values()
+            if GAME_WORDS.search(name)]
+
+
+def party_scan():
+    devices = party_devices()
+    for device in devices:
+        device["slot"] = takes_xinput_slot(device)
+    return {"devices": devices, "xinput_slots": sum(d["slot"] for d in devices),
+            "xinput_max": XINPUT_SLOTS, "drops": recent_drops()}
 
 
 def read_hidden():
@@ -642,7 +834,12 @@ def main():
     i = sub.add_parser("instruments", help="the guitars and drums games may read raw")
     i.add_argument("--hidraw", action="store_true",
                    help="only the PROTON_ENABLE_HIDRAW value")
+    sub.add_parser("party", help="instruments and pads connected, as JSON, for party-check")
     args = ap.parse_args()
+
+    if args.cmd == "party":
+        print(json.dumps(party_scan()))
+        return 0
 
     if args.cmd == "instruments":
         if args.hidraw:
@@ -650,6 +847,12 @@ def main():
         else:
             for v, p, name in INSTRUMENTS:
                 print(f"{v}:{p}  {name}")
+            for dev in sorted(glob.glob(os.path.join(USB_DEVICES, "*"))):
+                if ":" not in os.path.basename(dev) and is_xinput_instrument(dev):
+                    print(f"{_attr(os.path.join(dev, 'idVendor'))}:"
+                          f"{_attr(os.path.join(dev, 'idProduct'))}  "
+                          f"{_attr(os.path.join(dev, 'product')) or 'Xbox 360 instrument'}"
+                          f" (XInput subtype 0x{xinput_subtype(dev):02x}, plugged in)")
         return 0
 
     if args.cmd == "watch":

@@ -41,6 +41,8 @@ back out of, not a different way to boot the machine.
   cachy-console status       check the setup and show what would run
   cachy-console displays     list displays, their modes and gamescope indices
   cachy-console controllers  list gamepads and the ones console mode hides
+  cachy-console party-check  before friends come over: every guitar, drum kit, mic
+                             and pad that will reach the game, and what would not
   cachy-console hide-controllers  hide those from games too (asks for your password)
   cachy-console compat       games with a known controller fix, and whether it is in
   cachy-console decky        Decky Loader in console mode: whether it is in, and how
@@ -2665,6 +2667,154 @@ def usb_helper_installed():
                                                 "/usr/local/libexec/cachy-console-usb"))
 
 
+# ---- party check ----------------------------------------------------------
+#
+# Run before friends come over: every instrument and pad that will reach the
+# game, and anything that would stop one doing so. It only reads -- nothing is
+# switched, saved or opened -- so it is safe with console mode running.
+
+INSTRUMENT_RULE_PATHS = ("/etc/udev/rules.d/61-cachy-console-instruments.rules",
+                         "/usr/lib/udev/rules.d/61-cachy-console-instruments.rules")
+
+
+def _helper_json(argv):
+    if not argv[0]:
+        return {}
+    code, out = output(argv)
+    if code != 0:
+        return {}
+    try:
+        return json.loads(out)
+    except ValueError:
+        return {}
+
+
+def party_check():
+    issues = 0
+
+    def issue(first, *more):
+        nonlocal issues
+        issues += 1
+        say(f"  ! {first}")
+        for line in more:
+            say(f"    {line}")
+
+    scan = _helper_json([sibling(f"{NAME}-pads"), "party"])
+    devices = scan.get("devices", [])
+    instruments = [d for d in devices if d.get("role") == "instrument"]
+    pads = [d for d in devices if d.get("role") == "pad"]
+
+    say("== players ==")
+    if not devices:
+        say("  nothing connected yet. Plug everything in, switch it on, and run")
+        say(f"  {NAME} party-check again.")
+    for d in instruments:
+        if d.get("protocol") == "xinput":
+            row(d["name"], f"{d['what']}, Xbox 360 style -- uses an Xbox slot", width=28)
+        else:
+            row(d["name"], f"{d['what']} -- read directly by the game", width=28)
+    for d in pads:
+        how = "Bluetooth, " if d.get("link") == "bluetooth" else ""
+        if d.get("kind") == "steam":
+            what = "uses an Xbox slot for each controller switched on"
+        elif d.get("slot"):
+            what = "uses an Xbox slot"
+        else:
+            what = "a generic gamepad; some games only see it through Steam Input"
+        row(d["name"], how + what, width=28)
+
+    used, most = scan.get("xinput_slots", 0), scan.get("xinput_max", 4)
+    if devices:
+        row("Xbox slots", f"{used} of {most}", width=28)
+    if used > most:
+        issue(f"{used} Xbox-style controllers, and games only see the first {most}.",
+              "Unplug a pad, or switch the Steam Controller off once everyone has",
+              "joined. PS3, Wii and Rock Band 4 instruments do not use a slot.")
+    elif used == most:
+        say("    All four are in use: a fifth Xbox-style controller would not reach")
+        say("    the game.")
+
+    rule = any(os.path.exists(p) for p in INSTRUMENT_RULE_PATHS)
+    raw = [d for d in instruments if d.get("protocol") == "hid"]
+    if not rule:
+        issue("the instrument rule is not installed, so PS3, Wii and Rock Band 4",
+              "guitars and drums cannot be read by any game. Run ./install.sh",
+              "again, or reinstall the package.")
+    for d in raw:
+        locked = [node for node, allowed in d.get("hidraw", []) if not allowed]
+        if locked and rule:
+            issue(f"the game cannot read {d['name']} ({', '.join(locked)}).",
+                  "Unplug it and plug it back in so the instrument rule applies.")
+    if raw and not is_on(CFG["INSTRUMENTS"]):
+        issue("INSTRUMENTS is off, so games are not allowed to read these instruments.",
+              f"Turn it on in {NAME} settings -> More controller options.")
+
+    for drop in scan.get("drops", []):
+        times = "once" if drop["times"] == 1 else f"{drop['times']} times"
+        issue(f"{drop['name']} disconnected {times} in the last 3 hours.",
+              "If nobody unplugged it, that is usually power or the cable: try a",
+              "powered USB hub, another port, or another cable.")
+
+    say()
+    say("== microphones ==")
+    run([HELPER_DISPLAY, "audio-input-list"])
+    if not (CFG.get("AUDIO_INPUT_DEVICE") or config_raw("AUDIO_INPUT_DEVICE") or "").strip():
+        say("    Games get the desktop's default microphone. If a game cannot pick a")
+        say(f"    USB mic itself, plug it in and choose it in {NAME} settings first.")
+
+    say()
+    say("== settings ==")
+    if is_on(CFG["PRIMARY_ONLY"]):
+        row("hide other controllers", "on", width=28)
+        issue("every controller but player one's is switched off in console mode,",
+              "so friends' pads will not work (instruments are never hidden).",
+              f"Untick \"Hide other controllers\" in {NAME} settings, or set",
+              "PRIMARY_ONLY=off in the config.")
+    else:
+        row("hide other controllers", "off -- every pad reaches the game", width=28)
+    if is_on(parse_config_value(config_raw("GUIDE_PRIMARY_ONLY") or "on") or "on"):
+        row("Steam button", "only player one's kind of pad starts or leaves "
+            "console mode", width=28)
+    else:
+        row("Steam button", "any pad's guide button can start or leave console mode", width=28)
+        say("    A guest's guide button can bring up the close-games prompt mid-song.")
+    row("instruments", "on" if is_on(CFG["INSTRUMENTS"]) else "off", width=28)
+
+    say()
+    say("== steam ==")
+    steam = _helper_json([HELPER_DISPLAY, "steam-checks", "--json"])
+    if steam.get("xbox_support"):
+        issue("Steam's Xbox Configuration Support is on. Steam Input then turns Xbox",
+              "360 guitars and drums into plain gamepads: frets become face buttons,",
+              "and whammy and tilt stop working. Turn it off in Steam -> Settings ->",
+              "Controller.")
+    else:
+        row("Xbox Configuration Support", "off -- Xbox 360 instruments stay instruments",
+            width=28)
+    for app in steam.get("hidraw_overrides", []):
+        issue(f"{app['name'] or app['appid']} sets PROTON_ENABLE_HIDRAW in its launch options:",
+              f"  {app['options']}",
+              "That replaces console mode's instrument list for this game, so only",
+              "the ids it names work. Remove it in the game's Properties -> Launch",
+              "Options.")
+
+    if modules_layout_changed():
+        say()
+        say("== this computer ==")
+        issue("restart the computer first. A system update is waiting on a restart,",
+              "and until then controllers plugged in may not be detected.")
+
+    say()
+    say("Rhythm games: calibrate audio and video delay once in the game's settings,")
+    say("with the TV or projector in its game mode. It stays set after that.")
+    say()
+    if issues:
+        say(f"{issues} thing(s) to sort out before you play.")
+        return 1
+    say("Ready to play.")
+    return 0
+
+
 def status():
     problems = warnings = 0
 
@@ -3466,7 +3616,7 @@ def report(args):
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky", "screen", "version", "report",
+                      "decky", "screen", "version", "report", "party-check",
                       "update", "restore-hdr", "cpu-power", "realtime"))
 
 
@@ -3529,6 +3679,8 @@ def main(argv):
         return run([HELPER_DISPLAY, "list"]).returncode
     if command == "controllers":
         return run([HELPER_DISPLAY, "controllers"]).returncode
+    if command == "party-check":
+        return party_check()
     if command == "hide-controllers":
         return hide_controllers()
     if command == "compat":

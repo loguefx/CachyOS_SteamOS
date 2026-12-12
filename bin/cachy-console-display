@@ -1781,6 +1781,80 @@ def ignored_pairs(raw):
     return pairs
 
 
+def _steam_game_name(root, appid):
+    """An installed game's name from its manifest, in any Steam library."""
+    libs = [root]
+    try:
+        with open(os.path.join(root, "steamapps", "libraryfolders.vdf"),
+                  errors="replace") as fh:
+            for entry in read_text_vdf(fh.read()).get("libraryfolders", {}).values():
+                if isinstance(entry, dict) and entry.get("path"):
+                    libs.append(entry["path"].replace("\\\\", "\\"))
+    except OSError:
+        pass
+    for lib in libs:
+        try:
+            with open(os.path.join(lib, "steamapps", f"appmanifest_{appid}.acf"),
+                      errors="replace") as fh:
+                name = read_text_vdf(fh.read()).get("AppState", {}).get("name")
+        except OSError:
+            continue
+        if name:
+            return name
+    return ""
+
+
+def steam_input_checks(root):
+    """What in the Steam client would undo console mode's instrument support.
+
+    xbox_support: Steam's Xbox Configuration Support. On, Steam Input takes
+    over every Xbox-protocol device -- an Xbox 360 guitar or drum kit included
+    -- and games see a plain virtual pad: frets become face buttons, and the
+    whammy and tilt are gone.
+
+    hidraw_overrides: games whose launch options set PROTON_ENABLE_HIDRAW
+    themselves. A launch option is applied after the session's environment, so
+    it replaces console mode's whole instrument list for that game.
+    """
+    out = {"xbox_support": False, "hidraw_overrides": []}
+    seen = set()
+    for config in sorted(glob.glob(os.path.join(root, "userdata", "*", "config",
+                                                "localconfig.vdf"))):
+        try:
+            with open(config, errors="replace") as fh:
+                store = read_text_vdf(fh.read()).get("UserLocalConfigStore", {})
+        except OSError:
+            continue
+        if str(store.get("SteamController_XBoxSupport", "0")).strip() == "1":
+            out["xbox_support"] = True
+        software = store.get("Software") or {}
+        valve = software.get("Valve") or software.get("valve") or {}
+        steam = valve.get("Steam") or valve.get("steam") or {}
+        for appid, app in (steam.get("apps") or {}).items():
+            if not isinstance(app, dict) or appid in seen:
+                continue
+            options = app.get("LaunchOptions") or ""
+            if "PROTON_ENABLE_HIDRAW" in options:
+                seen.add(appid)
+                out["hidraw_overrides"].append(
+                    {"appid": appid, "name": _steam_game_name(root, appid),
+                     "options": options})
+    return out
+
+
+def cmd_steam_checks(args):
+    root = steam_root()
+    result = steam_input_checks(root) if root else {"xbox_support": False,
+                                                    "hidraw_overrides": []}
+    if args.json:
+        print(json.dumps(result))
+        return 0
+    print(f"  Xbox Configuration Support: {'on' if result['xbox_support'] else 'off'}")
+    for app in result["hidraw_overrides"]:
+        print(f"  {app['name'] or app['appid']}: {app['options']}")
+    return 0
+
+
 def cmd_controllers(args):
     raw = saved_ignored_controllers()
     ignored = ignored_pairs(raw)
@@ -2373,6 +2447,11 @@ def main():
     sub.add_parser("controllers",
                    help="gamepads and which ones console mode hides") \
         .set_defaults(func=cmd_controllers)
+
+    p = sub.add_parser("steam-checks",
+                       help="Steam settings that would undo instrument support")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_steam_checks)
 
     sub.add_parser("hide-rules",
                    help="udev rules that switch off listed controllers' Xbox interfaces") \
