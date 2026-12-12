@@ -39,6 +39,8 @@ post_upgrade() {
     echo "  Guitars and drums (PS3, Wii, PS4/PS5 Rock Band 4, Riffmaster, Santroller)"
     echo "  now work in every game in console mode. Unplug and replug one that was"
     echo "  connected during the upgrade so the new udev rule applies to it."
+    echo "  Before friends come over, check every instrument, pad and mic with:"
+    echo "    cachy-console party-check"
     echo
 }
 
