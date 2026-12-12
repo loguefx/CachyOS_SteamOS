@@ -390,6 +390,9 @@ def fake_usb(root, devices):
         write_attr(dev, "idProduct", spec.get("product", "0000"))
         write_attr(dev, "bDeviceClass", spec.get("class", "00"))
         write_attr(dev, "authorized", spec.get("authorized", "1"))
+        if "desc" in spec:
+            with open(os.path.join(dev, "descriptors"), "wb") as fh:
+                fh.write(spec["desc"])
         for iface in spec.get("ifaces", []):
             ipath = os.path.join(root, spec["name"] + ":" + iface["n"])
             write_attr(ipath, "bInterfaceClass", iface["class"])
@@ -445,6 +448,51 @@ check("a PS3 guitar and a Riffmaster are left alone, so player-one mode never "
       "switches a band's instruments off",
       (("1-4",) in found, ("1-5",) in found), (False, False))
 check("while an ordinary third-party pad is still a controller", ("1-6",) in found, True)
+pads.USB_DEVICES = usb
+
+
+def xinput_desc(subtype, iface=(0xFF, 0x5D, 0x01)):
+    """Raw sysfs descriptors: device, configuration, interface, then XInput's
+    0x21 class descriptor with its subtype in the fifth byte."""
+    device = bytes([18, 0x01]) + bytes(16)
+    config = bytes([9, 0x02, 0, 0, 1, 1, 0, 0xA0, 0xFA])
+    interface = bytes([9, 0x04, 0, 0, 2, *iface, 0])
+    xusb = bytes([0x11, 0x21, 0x00, 0x01, subtype, 0x25, 0x81, 0x14,
+                  3, 3, 3, 4, 0x13, 2, 8, 3, 3])
+    endpoint = bytes([7, 0x05, 0x81, 3, 0x20, 0, 4])
+    return device + config + interface + xusb + endpoint
+
+
+xi = tempfile.mkdtemp()
+pads.USB_DEVICES = xi
+fake_usb(xi, [
+    # A CRKD guitar on its PC setting: Microsoft's own pad id.
+    {"name": "1-4", "vendor": "045e", "product": "028e", "desc": xinput_desc(0x07),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "proto": "01"}]},
+    {"name": "1-5", "vendor": "1430", "product": "4748", "desc": xinput_desc(0x08),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "proto": "01"}]},
+    {"name": "1-6", "vendor": "045e", "product": "028e", "desc": xinput_desc(0x01),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "proto": "01"}]},
+    # A guitar-looking byte on some other vendor interface proves nothing.
+    {"name": "1-7", "vendor": "0f0d", "product": "00c1",
+     "desc": xinput_desc(0x07, iface=(0xFF, 0x47, 0xD0)),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "47"}]},
+])
+found = {tuple(c["targets"]) for c in pads.usb_controllers()}
+check("an Xbox 360 guitar and drum kit are told from pads by their XInput "
+      "subtype and never switched off, even with a pad's id",
+      (("1-4",) in found, ("1-5",) in found), (False, False))
+check("while an Xbox 360 pad with the same id is still a controller",
+      ("1-6",) in found, True)
+check("and so is anything whose subtype is not on an XInput interface",
+      ("1-7",) in found, True)
+check("a device with no descriptors to read has no subtype",
+      pads.xinput_subtype(os.path.join(xi, "nothing")), None)
+os.makedirs(os.path.join(xi, "1-8"))
+with open(os.path.join(xi, "1-8", "descriptors"), "wb") as fh:
+    fh.write(xinput_desc(0x07)[:30] + bytes([0, 0x21]))
+check("a cut-off or zero-length descriptor ends the walk rather than raising",
+      pads.xinput_subtype(os.path.join(xi, "1-8")), None)
 pads.USB_DEVICES = usb
 
 ids = pads.hidraw_ids().split(",")

@@ -352,6 +352,43 @@ def is_instrument(vendor, product):
 def hidraw_ids():
     """The instruments as PROTON_ENABLE_HIDRAW wants them."""
     return ",".join(f"0x{v}/0x{p}" for v, p, _ in INSTRUMENTS)
+
+
+# Xbox 360 instruments share their ids with pads -- a CRKD guitar on its PC
+# setting is 045e:028e, Microsoft's own pad id -- so they are told apart by
+# what they say they are. Every XInput device carries a class descriptor
+# (type 0x21) on its 5d/01 interface whose fifth byte is its subtype, which is
+# what Windows and Steam read too. Subtypes: guitar (0x07), alternate guitar
+# (0x06), bass guitar (0x0b), drum kit (0x08), DJ turntable (0x17).
+XINPUT_INSTRUMENT_SUBTYPES = {0x06, 0x07, 0x08, 0x0B, 0x17}
+
+
+def xinput_subtype(dev):
+    """The XInput subtype a USB device reports, or None if it has none.
+
+    Read from sysfs's raw descriptors (the device's, then its configuration's),
+    which stay readable without root and while the device is switched off."""
+    try:
+        with open(os.path.join(dev, "descriptors"), "rb") as fh:
+            raw = fh.read()
+    except OSError:
+        return None
+    pos, xinput_iface = 0, False
+    while pos + 2 <= len(raw):
+        length, kind = raw[pos], raw[pos + 1]
+        if length < 2 or pos + length > len(raw):
+            break
+        if kind == 0x04 and length >= 9:  # an interface
+            xinput_iface = (raw[pos + 5], raw[pos + 6], raw[pos + 7]) == (0xFF, 0x5D, 0x01)
+        elif kind == 0x21 and xinput_iface and length >= 5:
+            return raw[pos + 4]
+        pos += length
+    return None
+
+
+def is_xinput_instrument(dev):
+    return xinput_subtype(dev) in XINPUT_INSTRUMENT_SUBTYPES
+XBOX_SUBCLASSES = ("5d", "47")
 XBOX_SUBCLASSES = ("5d", "47")
 
 
@@ -381,7 +418,8 @@ def usb_controllers():
         vendor = _attr(os.path.join(dev, "idVendor"))
         if not vendor or _attr(os.path.join(dev, "bDeviceClass")) == "09":
             continue
-        if is_instrument(vendor, _attr(os.path.join(dev, "idProduct"))):
+        if (is_instrument(vendor, _attr(os.path.join(dev, "idProduct")))
+                or is_xinput_instrument(dev)):
             continue
         ifaces = sorted(glob.glob(os.path.join(USB_DEVICES, name + ":*")))
         xbox = [os.path.basename(i) for i in ifaces
@@ -650,6 +688,12 @@ def main():
         else:
             for v, p, name in INSTRUMENTS:
                 print(f"{v}:{p}  {name}")
+            for dev in sorted(glob.glob(os.path.join(USB_DEVICES, "*"))):
+                if ":" not in os.path.basename(dev) and is_xinput_instrument(dev):
+                    print(f"{_attr(os.path.join(dev, 'idVendor'))}:"
+                          f"{_attr(os.path.join(dev, 'idProduct'))}  "
+                          f"{_attr(os.path.join(dev, 'product')) or 'Xbox 360 instrument'}"
+                          f" (XInput subtype 0x{xinput_subtype(dev):02x}, plugged in)")
         return 0
 
     if args.cmd == "watch":
