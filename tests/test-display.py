@@ -242,6 +242,47 @@ check("a missing config is not an error", cd.read_config(), {})
 check("missing config means no saved display", cd.saved_connector(), None)
 
 print()
+print("Steam settings that would undo instrument support")
+steam = tempfile.mkdtemp()
+lib = tempfile.mkdtemp()
+os.makedirs(os.path.join(steam, "userdata", "111", "config"))
+os.makedirs(os.path.join(steam, "steamapps"))
+os.makedirs(os.path.join(lib, "steamapps"))
+with open(os.path.join(steam, "steamapps", "libraryfolders.vdf"), "w") as fh:
+    fh.write('"libraryfolders"\n{\n\t"0"\n\t{\n\t\t"path"\t\t"%s"\n\t}\n}\n' % lib)
+with open(os.path.join(lib, "steamapps", "appmanifest_4452700.acf"), "w") as fh:
+    fh.write('"AppState"\n{\n\t"appid"\t\t"4452700"\n\t"name"\t\t"STAGE TOUR"\n}\n')
+
+
+def localconfig(xbox, apps):
+    body = "".join('\t\t\t\t"%s"\n\t\t\t\t{\n\t\t\t\t\t"LaunchOptions"\t\t"%s"\n'
+                   '\t\t\t\t}\n' % (a, o.replace('"', '\\"')) for a, o in apps)
+    text = ('"UserLocalConfigStore"\n{\n\t"SteamController_XBoxSupport"\t\t"%s"\n'
+            '\t"Software"\n\t{\n\t\t"Valve"\n\t\t{\n\t\t\t"Steam"\n\t\t\t{\n'
+            '\t\t\t\t"apps"\n\t\t\t\t{\n%s\t\t\t\t}\n\t\t\t}\n\t\t}\n\t}\n}\n'
+            % (xbox, body))
+    with open(os.path.join(steam, "userdata", "111", "config", "localconfig.vdf"), "w") as fh:
+        fh.write(text)
+
+
+localconfig("0", [("4452700", "PROTON_ENABLE_HIDRAW=0x12ba/0x0100 %command%"),
+                  ("620", "gamemoderun %command%"),
+                  ("999", "PROTON_ENABLE_HIDRAW=0x1bad/0x0004 %command%")])
+got = cd.steam_input_checks(steam)
+check("Xbox Configuration Support off is reported off", got["xbox_support"], False)
+check("every game whose launch options replace the instrument list is named, "
+      "from its manifest in another library, and other launch options are not",
+      [(a["appid"], a["name"]) for a in got["hidraw_overrides"]],
+      [("4452700", "STAGE TOUR"), ("999", "")])
+localconfig("1", [])
+got = cd.steam_input_checks(steam)
+check("and on is reported on, with nothing overriding", (got["xbox_support"],
+      got["hidraw_overrides"]), (True, []))
+check("no Steam user config at all is nothing to report",
+      cd.steam_input_checks(tempfile.mkdtemp()), {"xbox_support": False,
+                                                    "hidraw_overrides": []})
+
+print()
 if FAILURES:
     print(f"{len(FAILURES)} failure(s): " + ", ".join(FAILURES))
     sys.exit(1)

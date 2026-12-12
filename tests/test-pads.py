@@ -588,6 +588,78 @@ w.clean()
 shutil.rmtree(usb)
 
 print()
+print("party check: what a room full of players has plugged in")
+party = tempfile.mkdtemp()
+devnodes = tempfile.mkdtemp()
+pads.USB_DEVICES = party
+pads.DEV_DIR = devnodes
+pads.INPUT_CLASS = os.path.join(party, "no-input-class")
+fake_usb(party, [
+    {"name": "1-1", "vendor": "12ba", "product": "0100",
+     "ifaces": [{"n": "1.0", "class": "03", "js": True}]},
+    {"name": "1-2", "vendor": "045e", "product": "028e", "desc": xinput_desc(0x08),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "proto": "01"}]},
+    {"name": "1-3", "vendor": "054c", "product": "0ce6",
+     "ifaces": [{"n": "1.0", "class": "03"}]},
+    {"name": "1-4", "vendor": "045e", "product": "028e", "desc": xinput_desc(0x01),
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "proto": "01"}]},
+    # A keyboard whose gamepad interface hide-controllers has switched off.
+    {"name": "1-5", "vendor": "31e3", "product": "1400",
+     "ifaces": [{"n": "1.0", "class": "ff", "sub": "5d", "authorized": "0"},
+                {"n": "1.1", "class": "03", "sub": "01", "proto": "01"}]},
+    {"name": "1-6", "vendor": "046d", "product": "c54d",
+     "ifaces": [{"n": "1.0", "class": "03", "sub": "01", "proto": "02"}]},
+])
+for node, mode in (("hidraw5", 0o600), ("hidraw6", 0o000)):
+    os.makedirs(os.path.join(party, "1-1:1.0", "0003:12BA:0100.0001", "hidraw", node))
+    path = os.path.join(devnodes, node)
+    open(path, "w").close()
+    os.chmod(path, mode)
+# The scanner reaches interfaces through the device's own folder, as in sysfs.
+os.symlink(os.path.join(party, "1-1:1.0"), os.path.join(party, "1-1", "1-1:1.0"))
+real_drops = pads.recent_drops
+pads.recent_drops = lambda hours=3: []
+scan = pads.party_scan()
+pads.recent_drops = real_drops
+byname = {d["bus"]: d for d in scan["devices"]}
+check("a PS3 guitar is an instrument the game reads raw, taking no Xbox slot",
+      (byname["1-1"]["role"], byname["1-1"]["protocol"], byname["1-1"]["slot"]),
+      ("instrument", "hid", False))
+if os.geteuid() != 0:
+    check("and each of its hidraw nodes says whether this user may open it",
+          byname["1-1"]["hidraw"], [("hidraw5", True), ("hidraw6", False)])
+check("Xbox 360 drums on a pad's id are a drum kit that does take a slot",
+      (byname["1-2"]["role"], byname["1-2"]["what"], byname["1-2"]["slot"]),
+      ("instrument", "drum kit", True))
+check("a DualSense and an Xbox pad are pads with a slot each",
+      [(byname[b]["kind"], byname[b]["slot"]) for b in ("1-3", "1-4")],
+      [("playstation", True), ("xbox", True)])
+check("a keyboard whose gamepad side is switched off, and a mouse receiver, "
+      "are not players", ("1-5" in byname, "1-6" in byname), (False, False))
+check("the slots used are counted: drums, DualSense, Xbox pad",
+      (scan["xinput_slots"], scan["xinput_max"]), (3, 4))
+
+log = """Dec 11 01:03:19 host kernel: usb 1-4: New USB device found, idVendor=045e, idProduct=028e
+Dec 11 01:03:19 host kernel: usb 1-4: Product: CRKD Guitar
+Dec 11 01:20:01 host kernel: usb 1-4: USB disconnect, device number 7
+Dec 11 01:21:00 host kernel: usb 1-4: New USB device found, idVendor=045e, idProduct=028e
+Dec 11 01:21:00 host kernel: usb 1-4: Product: CRKD Guitar
+Dec 11 01:30:00 host kernel: usb 1-4: USB disconnect, device number 8
+Dec 11 01:31:00 host kernel: usb 3-2: New USB device found, idVendor=0781, idProduct=5581
+Dec 11 01:31:00 host kernel: usb 3-2: USB disconnect, device number 9
+Dec 11 01:32:00 host kernel: usb 3-3: New USB device found, idVendor=0781, idProduct=5581
+Dec 11 01:32:00 host kernel: usb 3-3: Product: SanDisk Ultra
+Dec 11 01:33:00 host kernel: usb 3-3: USB disconnect, device number 10
+"""
+drops = pads.parse_usb_drops(log)
+check("a guitar that dropped out twice is counted twice",
+      drops.get("1-4"), ("CRKD Guitar", 2))
+check("a device that never said its name is not guessed at", "3-2" in drops, False)
+check("and only game devices are reported, not a USB stick",
+      [n for n, _ in drops.values() if pads.GAME_WORDS.search(n)], ["CRKD Guitar"])
+pads.USB_DEVICES = usb
+
+print()
 if FAILURES:
     print(f"{len(FAILURES)} failure(s): {', '.join(FAILURES)}")
     sys.exit(1)

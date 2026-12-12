@@ -149,31 +149,22 @@ twice. It stays a gamepad on the desktop. If it is still player one inside
 games, run `cachy-console hide-controllers`; Steam does not pass the list on to
 them.
 
-**The Steam Controller does nothing in a game while a DualSense is on.** The
-DualSense has player one. Check that *Player one* in Cachy Console (or
-`PRIMARY_CONTROLLER`) is *Steam Controller*, and look at what the helper did:
+**Friends are over and a guitar, drum kit or pad does nothing.** Run this
+with everything plugged in and switched on:
 
-```bash
-cachy-console-pads list     # each controller's player slot (0 is player one)
-grep cachy-console-pads "$XDG_RUNTIME_DIR/cachy-console-session.log"
+```
+cachy-console party-check
 ```
 
-**A DLC, store, or overlay page shrinks to a postage stamp in the corner.**
-That window is a few hundred pixels across, and without a nested size gamescope
-shows it at 1:1 on the television. Console mode sets the nested size to the
-display and `--force-windows-fullscreen`, so those windows fill the screen.
-
-**Switching from Discord back to a game leaves the game tiny in the corner.**
-Discord and the game used to share one Xwayland. Opening Discord is an X11
-focus loss; Proton drops exclusive fullscreen and comes back presenting a
-small image in a black 1920×1080 window. `--force-windows-fullscreen` cannot
-fix that: it resizes the window, not the game's swapchain. Console mode
-gives Steam two Xwaylands (the SteamOS layout): the game stays fullscreen on
-`STEAM_GAME_DISPLAY_0` (the second), Discord and Big Picture live on Steam's
-own `DISPLAY` (the first), and the switch is only a compositor change. The
-library wrapper puts Discord on that first display even when Steam launched
-the tile as a game on the second. Needs a new session if this one started
-before two Xwaylands were the default.
+It lists every instrument, pad and microphone and how each reaches the game,
+and names anything that would stop one: more than four Xbox-style controllers
+(games only see four; the Steam Controller counts as one, PS3, Wii and Rock
+Band 4 instruments do not), *Hide other controllers* on, Steam's Xbox
+Configuration Support on (it turns Xbox 360 guitars into plain gamepads), a
+game whose launch options set `PROTON_ENABLE_HIDRAW` itself, an instrument
+that dropped out of USB (power: use a powered hub), or a restart waiting after
+a system update. It only reads, so it is safe with console mode running,
+and it exits 1 when there is something to sort out.
 
 **An older game ignores the controller that works in Big Picture.** Some games
 only accept gamepads whose USB id they know, and Steam's virtual pad (`28de:11ff`)
