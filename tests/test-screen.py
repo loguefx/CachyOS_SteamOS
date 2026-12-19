@@ -791,6 +791,20 @@ check("a plug that does not measure power is not waited on at all", (t, said), (
 config = {"SCREEN_WAIT_WARM": "off"}
 check("and SCREEN_WAIT_WARM=off never waits", ccd.wait_for_warm(config, "HDMI-A-1"), "")
 
+# Console mode starts while the lamp warms, unless told to wait for it.
+real_warm = ccd.wait_for_warm
+asked = []
+ccd.wait_for_warm = lambda config, connector, **k: asked.append(connector) or "warmed up"
+try:
+    said = ccd.wait_until_ready({}, "HDMI-A-1", (), plugged=True, nap=lambda n: None)
+    check("by default the lamp isn't waited for: Big Picture comes up as it warms",
+          (asked, said), ([], []))
+    said = ccd.wait_until_ready({"SCREEN_WAIT_WARM": "full"}, "HDMI-A-1", (), plugged=True,
+                                nap=lambda n: None)
+    check("SCREEN_WAIT_WARM=full waits for it", (asked, said), (["HDMI-A-1"], ["warmed up"]))
+finally:
+    ccd.wait_for_warm = real_warm
+
 # The sensor is found on the plug's own device, by its power device class.
 hass.attributes["sensor.projector_plug_power"] = {"device_class": "power",
                                                   "unit_of_measurement": "W"}

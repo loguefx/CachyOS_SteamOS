@@ -1428,7 +1428,11 @@ def wait_until_ready(config, connector, asked, plugged, clock=time.monotonic, na
             said.append(f"{connector} still starting after {limit:g}s; starting anyway")
             return said
         nap(2)
-    if plugged:
+    # The lamp itself only with SCREEN_WAIT_WARM=full: a projector shows its
+    # picture as soon as its HDMI connects, just dim for its first minute, and
+    # console mode takes that long to start anyway -- Big Picture comes up
+    # while the lamp finishes warming instead of after it.
+    if plugged and _setting(config, "SCREEN_WAIT_WARM", "on").lower() == "full":
         left = max(0.0, limit - (clock() - start))
         warm = wait_for_warm(config, connector, clock=clock, nap=nap, limit=left)
         if warm:
@@ -1636,11 +1640,12 @@ def cmd_screen_status(args):
             sensor = ha_power_sensor(config)
             if sensor:
                 full = read_full_power(sensor)
-                wait = _setting(config, "SCREEN_WAIT_WARM", "on").lower() not in OFF_WORDS
+                wait = _setting(config, "SCREEN_WAIT_WARM", "on").lower() == "full"
                 print(f"  power: {sensor[0]} reads {ha_watts(config, sensor)} W; "
                       + (f"Big Picture waits for the lamp to warm up"
                          + (f" (fully on: {full:g} W)" if full else "") if wait
-                         else "not waiting for warm-up (SCREEN_WAIT_WARM=off)"))
+                         else "Big Picture starts as the lamp warms up "
+                         "(SCREEN_WAIT_WARM=full waits for it)"))
         except HomeAssistantError as exc:
             print(f"  Home Assistant: {entity} — {exc}")
     else:

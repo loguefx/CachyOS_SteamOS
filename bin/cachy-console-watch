@@ -687,6 +687,12 @@ def in_own_scope(argv):
 WAKE_AUDIO_RETRIES = (3.0, 10.0, 20.0, 40.0, 60.0)
 
 
+def session_woke_screen(session, within=600.0):
+    """Whether starting this session switched the screen on (just now)."""
+    woke = getattr(session, "_woke_at", None)
+    return woke is not None and time.monotonic() - woke < within
+
+
 class ResumeDetector:
     """Notices the PC waking from sleep, once per wake.
 
@@ -1729,7 +1735,9 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             log("the screen was locked on wake -> unlocked it, as it was before sleep.")
         if audio_due and now() >= audio_due[0]:
             audio_due.pop(0)
-            if state != GAME or not hasattr(session, "reroute_audio"):
+            if state == STARTING:
+                pass                    # not up yet: the next try
+            elif state != GAME or not hasattr(session, "reroute_audio"):
                 audio_due = []
             elif session.reroute_audio():
                 log("console audio is back on the saved output after the wake.")
@@ -1914,6 +1922,11 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                     if session.start():
                         state = STARTING
                         deadline = now() + args.start_timeout
+                        if session_woke_screen(session):
+                            # A screen just switched on brings its HDMI audio
+                            # back after its picture: put console audio on it
+                            # across the first minute.
+                            audio_due = [now() + d for d in WAKE_AUDIO_RETRIES]
                     else:
                         stand_down("startfail",
                                    "could not start the session; will retry. See "

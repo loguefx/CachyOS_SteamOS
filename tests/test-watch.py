@@ -1008,6 +1008,18 @@ wu.tick(0.0, in_session=False)
 check("outside console mode nothing is remembered or unlocked",
       (wu.was_unlocked, wu.woke(10.0)), (None, False))
 
+def test_woke_screen():
+    s = types.SimpleNamespace()
+    check("a session that didn't wake the screen", pw.session_woke_screen(s), False)
+    s._woke_at = _time.monotonic()
+    check("one that just did: console audio is put on the screen across the first minute",
+          pw.session_woke_screen(s), True)
+    s._woke_at = _time.monotonic() - 3600
+    check("an hour ago doesn't count", pw.session_woke_screen(s), False)
+
+
+test_woke_screen()
+
 print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")

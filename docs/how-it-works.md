@@ -112,8 +112,12 @@ it, using whichever of these the screen supports:
 ready: a TV is still starting, and a projector's lamp takes a minute or more to
 warm up (on an Optoma, about 50 seconds after its HDMI connects). So when
 console mode turned the screen on, Big Picture waits until the screen says it
-is on over HDMI-CEC or PJLink, and, with a smart plug that measures power,
-until the draw stops climbing (`SCREEN_WAIT_WARM`, at most `SCREEN_WARM_WAIT`
+is on over HDMI-CEC or PJLink. A projector's lamp is not waited for: the
+picture is there, dim, as soon as its HDMI connects, and console mode takes
+about as long to start as the lamp takes to warm, so Big Picture comes up while
+it does; console audio is moved onto the screen's HDMI audio when that comes
+back. `SCREEN_WAIT_WARM=full` waits for the lamp too, with a smart plug that
+measures power (until the draw stops climbing, at most `SCREEN_WARM_WAIT`
 seconds). The Big Picture the Steam button opened on the desk is closed
 straight away, so the desktop is not taken over while it waits, and opened
 again there if the screen cannot be woken.
