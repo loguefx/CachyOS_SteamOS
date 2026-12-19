@@ -101,6 +101,7 @@ CFG = {
     "STEAM_PAD_AS_XBOX": "on",
     "EMUDECK": "ask",
     "EMUDECK_UPDATE_GAMES": "on",
+    "EMULATOR_UPDATES": "on",
     "EMUDECK_ROMS_FROM": "",
     "EMUDECK_SAVES_TO": "",
     "GAMES_LIBRARY": "",
@@ -2505,6 +2506,10 @@ EMUDECK={EMUDECK}
 # emudeck: left as the EmuDeck app sets it.
 EMUDECK_AUTOMAP={EMUDECK_AUTOMAP}
 EMUDECK_UPDATE_GAMES={EMUDECK_UPDATE_GAMES}
+# EmuDeck's emulators updated once a day, never while one is open, the version
+# before kept; their own "new version" popups off; Ryujinx loads the NAS's Switch
+# updates and DLC (cachy-console-emulators status).
+EMULATOR_UPDATES={EMULATOR_UPDATES}
 EMUDECK_ROMS_FROM={EMUDECK_ROMS_FROM}
 EMUDECK_SAVES_TO={EMUDECK_SAVES_TO}
 

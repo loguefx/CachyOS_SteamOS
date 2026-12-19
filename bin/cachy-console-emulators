@@ -1,0 +1,752 @@
+#!/usr/bin/env python3
+"""cachy-console-emulators: EmuDeck's emulators kept up to date, without asking.
+
+Once a day (a systemd timer) each emulator EmuDeck installed is compared with
+its newest release, from the same place EmuDeck itself downloads it, and
+updated when there is a newer one:
+
+  Ryujinx       git.ryujinx.app Ryubing/Canary         ~/Applications/publish
+  DuckStation   github stenzek/duckstation             DuckStation.AppImage
+  PCSX2         github PCSX2/pcsx2                     pcsx2-Qt.AppImage
+  Cemu          github cemu-project/Cemu               Cemu.AppImage
+  Azahar        github azahar-emu/azahar               azahar.AppImage
+  ShadPS4       github shadps4-emu/shadps4-qtlauncher  Shadps4-qt.AppImage
+  Flatpaks      flatpak update (Dolphin, PPSSPP, RetroArch, melonDS, ...)
+
+RPCS3 and Vita3K are left on the builds EmuDeck pins for them.
+
+An update never happens while that emulator is running. The new version is
+downloaded beside the old one and checked (size, and the release's sha256
+when it gives one) before it is swapped in, and the version it replaces is
+kept (<name>.bak) so `rollback` can put it back. A download that fails
+leaves the emulator exactly as it was.
+
+Because Cachy Console keeps them up to date, each emulator's own "a new
+version is available" prompt is switched off (Ryujinx, DuckStation, PCSX2,
+Cemu, Azahar, ShadPS4): an update offered in the middle of console mode, which
+restarts the emulator, is how a game "crashes" back to the library.
+
+Ryujinx is also pointed at the NAS's Switch update and DLC folders
+(autoload_dirs), so game updates and DLC put on the NAS are used by
+themselves.
+
+    cachy-console-emulators status [--json]   installed, newest, and what would change
+    cachy-console-emulators update [--only KEY] [--force]
+    cachy-console-emulators rollback KEY      the version before the last update, back
+    cachy-console-emulators quiet             switch off the emulators' own update prompts
+    cachy-console-emulators switch-content    Ryujinx: NAS Switch updates and DLC
+    cachy-console-emulators daily             what the timer runs (EMULATOR_UPDATES)
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                         NAME)
+STATE = os.path.join(STATE_DIR, "emulators.json")
+LOCK = os.path.join(STATE_DIR, "emulators.lock")
+APPS = os.environ.get("CACHY_EMULATORS_DIR") or os.path.join(HOME, "Applications")
+DAILY = 20 * 3600          # "once a day", a little early so a fixed time doesn't drift
+UA = {"User-Agent": NAME, "Accept": "application/json"}
+
+FLATPAKS = ("org.DolphinEmu.dolphin-emu", "org.ppsspp.PPSSPP", "org.libretro.RetroArch",
+            "net.kuribo64.melonDS", "io.github.shiiion.primehack", "app.xemu.xemu",
+            "org.scummvm.ScummVM", "net.rpcs3.RPCS3", "org.duckstation.DuckStation",
+            "net.pcsx2.PCSX2", "info.cemu.Cemu", "io.github.ryubing.Ryujinx")
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(f"{NAME}-emulators: {msg}", file=sys.stderr, flush=True)
+
+
+# ---- the emulators -----------------------------------------------------------
+
+class Emu:
+    def __init__(self, key, name, path, kind, source, pick):
+        self.key, self.name, self.kind = key, name, kind
+        self.rel = path               # under APPS
+        self.source = source          # ("github", repo) | ("forgejo", api base)
+        self.pick = pick              # asset name -> bool
+
+    @property
+    def path(self):
+        return os.path.join(APPS, self.rel)
+
+    def installed(self):
+        return os.path.exists(self.path)
+
+
+EMULATORS = [
+    Emu("ryujinx", "Ryujinx", "publish", "tar",
+        ("forgejo", "https://git.ryujinx.app/api/v1/repos/Ryubing/Canary"),
+        lambda n: n.endswith("linux_x64.tar.gz")),
+    Emu("duckstation", "DuckStation", "DuckStation.AppImage", "appimage",
+        ("github", "stenzek/duckstation"),
+        lambda n: n.endswith("AppImage") and "x64." in n),
+    Emu("pcsx2", "PCSX2", "pcsx2-Qt.AppImage", "appimage",
+        ("github", "PCSX2/pcsx2"), lambda n: n.endswith("Qt.AppImage")),
+    Emu("cemu", "Cemu", "Cemu.AppImage", "appimage",
+        ("github", "cemu-project/Cemu"), lambda n: n.endswith(".AppImage")),
+    Emu("azahar", "Azahar", "azahar.AppImage", "appimage",
+        ("github", "azahar-emu/azahar"), lambda n: n.endswith("AppImage")),
+    Emu("shadps4", "ShadPS4", "Shadps4-qt.AppImage", "zip",
+        ("github", "shadps4-emu/shadps4-qtlauncher"),
+        lambda n: "linux-qt" in n and n.endswith(".zip")),
+]
+BY_KEY = {e.key: e for e in EMULATORS}
+
+
+# ---- state ---------------------------------------------------------------------
+
+def read_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, indent=1):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=indent)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def load_state():
+    st = read_json(STATE, {})
+    st.setdefault("emulators", {})
+    return st
+
+
+def read_config():
+    out = {}
+    try:
+        with open(os.path.join(CONFIG_HOME, NAME, "config")) as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, _, v = line.partition("=")
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def is_on(value, default):
+    if value is None or str(value).strip() == "":
+        return default
+    return str(value).strip().lower() in ("on", "yes", "1", "true")
+
+
+# ---- releases ------------------------------------------------------------------
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers=UA)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        raise OSError(f"{url}: answered {e.code}") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"{url}: {getattr(e, 'reason', e)}") from e
+
+
+def latest(emu):
+    """{"tag", "name", "url", "size", "sha256" or None} of the newest release
+    asset EmuDeck would install, the same way EmuDeck finds it: the first
+    matching file of the newest release that has one."""
+    kind, where = emu.source
+    if kind == "forgejo":
+        releases = [fetch_json(f"{where}/releases/latest")]
+    else:
+        releases = fetch_json(f"https://api.github.com/repos/{where}/releases?per_page=15")
+    for rel in releases:
+        for a in rel.get("assets", []):
+            if emu.pick(a.get("name", "")):
+                digest = a.get("digest") or ""
+                sha = digest[7:] if digest.startswith("sha256:") else None
+                size = int(a.get("size") or 0)
+                # What says "a new build": the file itself, since a rolling
+                # release ("preview", "continuous") keeps its tag.
+                ident = sha or f"{a.get('id', '')}:{size}:{a.get('updated_at') or a.get('created_at') or ''}"
+                return {"tag": rel.get("tag_name") or "", "name": a["name"], "id": ident,
+                        "url": a["browser_download_url"], "size": size, "sha256": sha}
+    raise OSError(f"no {emu.name} download found in its releases")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(asset, dest):
+    """The asset to `dest`, checked: its size, and its sha256 when the release
+    gives one. Anything wrong leaves no file behind."""
+    req = urllib.request.Request(asset["url"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+            shutil.copyfileobj(resp, out, 1 << 20)
+        if asset["size"] and os.path.getsize(dest) != asset["size"]:
+            raise OSError(f"{asset['name']} arrived incomplete")
+        if asset.get("sha256") and _sha256(dest) != asset["sha256"]:
+            raise OSError(f"{asset['name']} did not match the release's checksum")
+    except BaseException:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+
+
+# ---- running? ------------------------------------------------------------------
+
+def running(path):
+    """Whether any of this user's processes runs from `path` (an AppImage, or a
+    file inside the Ryujinx folder)."""
+    real = os.path.realpath(path)
+    uid = os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                argv = [a.decode(errors="replace") for a in fh.read().split(b"\0")[:2] if a]
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        for p in [exe, *argv]:
+            if not p or not os.path.isabs(p):
+                continue
+            for q in {p, os.path.realpath(p)}:
+                if q == real or q.startswith(real + os.sep):
+                    return True
+    return False
+
+
+def flatpak_running():
+    try:
+        out = subprocess.run(["flatpak", "ps", "--columns=application"], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+# ---- what is installed now ---------------------------------------------------------
+
+def ryujinx_version():
+    """Ryujinx's version from the name of its newest log ("Ryujinx_Canary_1.4.14_...")."""
+    logs = os.path.join(CONFIG_HOME, "Ryujinx", "Logs")
+    try:
+        names = sorted(os.listdir(logs), key=lambda n: os.path.getmtime(os.path.join(logs, n)))
+    except OSError:
+        return ""
+    for n in reversed(names):
+        m = re.match(r"Ryujinx_(?:Canary_)?(\d+(?:\.\d+)+)_", n)
+        if m:
+            return m.group(1)
+    return ""
+
+
+def current(emu, st, asset):
+    """(tag, build id) installed, when it can be told without a download, else
+    ("", ""). The first time an emulator is seen: an AppImage whose size is
+    exactly the newest's is that build (EmuDeck just installed it); Ryujinx
+    says its version in its log names."""
+    rec = st["emulators"].get(emu.key) or {}
+    if rec.get("id"):
+        return rec.get("tag", ""), rec["id"]
+    if asset and emu.kind == "appimage" and os.path.isfile(emu.path) and \
+            os.path.getsize(emu.path) == asset["size"] and \
+            (not asset.get("sha256") or _sha256(emu.path) == asset["sha256"]):
+        return asset["tag"], asset["id"]
+    if asset and emu.kind == "tar" and ryujinx_version() == asset["tag"]:
+        return asset["tag"], asset["id"]
+    if emu.kind == "tar":
+        return ryujinx_version(), ""
+    return "", ""
+
+
+# ---- installing ------------------------------------------------------------------
+
+def _elf(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _swap_in(new, path):
+    """`new` takes `path`'s place; what was there is kept as <path>.bak."""
+    bak = path + ".bak"
+    if os.path.lexists(bak):
+        if os.path.isdir(bak) and not os.path.islink(bak):
+            shutil.rmtree(bak)
+        else:
+            os.unlink(bak)
+    if os.path.lexists(path):
+        os.rename(path, bak)
+    try:
+        os.rename(new, path)
+    except OSError:
+        if os.path.lexists(bak) and not os.path.lexists(path):
+            os.rename(bak, path)            # never leave it with no emulator at all
+        raise
+
+
+def install(emu, asset):
+    """Downloads, checks and swaps in one emulator's newest version."""
+    os.makedirs(APPS, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{emu.key}-update-", dir=APPS)
+    try:
+        dl = os.path.join(work, asset["name"])
+        download(asset, dl)
+        if emu.kind == "appimage":
+            new = dl
+        elif emu.kind == "zip":
+            import zipfile
+            with zipfile.ZipFile(dl) as z:
+                names = [n for n in z.namelist()
+                         if n.lower().endswith(".appimage") and ".." not in n and not n.startswith("/")]
+                if not names:
+                    raise OSError(f"no AppImage inside {asset['name']}")
+                z.extract(names[0], work)
+            new = os.path.join(work, names[0])
+        else:   # tar: Ryujinx's publish/ folder
+            import tarfile
+            out = os.path.join(work, "x")
+            with tarfile.open(dl) as t:
+                t.extractall(out, filter="data")
+            new = os.path.join(out, "publish")
+            if not _elf(os.path.join(new, "Ryujinx")):
+                raise OSError(f"{asset['name']} has no Ryujinx in it")
+            os.chmod(os.path.join(new, "Ryujinx"), 0o755)
+            if os.path.isfile(os.path.join(new, "Ryujinx.sh")):
+                os.chmod(os.path.join(new, "Ryujinx.sh"), 0o755)
+        if emu.kind != "tar":
+            if not _elf(new):
+                raise OSError(f"{asset['name']} is not a program")
+            os.chmod(new, 0o755)
+        if running(emu.path):
+            raise RuntimeError(f"{emu.name} was started meanwhile; it is updated next time")
+        _swap_in(new, emu.path)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def update(only=None, force=False, log=say):
+    """Updates every emulator that has a newer release; {key: what happened}."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("Already updating emulators; leaving it to that run.")
+            return {}
+        st = load_state()
+        out = {}
+        for emu in EMULATORS:
+            if only and emu.key not in only:
+                continue
+            if not emu.installed():
+                continue
+            try:
+                asset = latest(emu)
+            except OSError as exc:
+                out[emu.key] = f"not checked: {exc}"
+                continue
+            have, have_id = current(emu, st, asset)
+            rec = st["emulators"].get(emu.key, {})
+            if rec.get("held") and asset["id"] == rec.get("bad_id") and not force:
+                out[emu.key] = f"kept on {have}: {asset['tag']} was rolled back"
+                continue
+            if have_id == asset["id"] and not force:
+                st["emulators"][emu.key] = {**rec, "tag": have, "id": have_id,
+                                            "checked": time.time()}
+                out[emu.key] = f"up to date ({have})"
+                continue
+            if running(emu.path):
+                out[emu.key] = f"{asset['tag']} waits: {emu.name} is running"
+                continue
+            try:
+                log(f"Updating {emu.name} {have or '(unknown version)'} -> {asset['tag']}...")
+                install(emu, asset)
+            except (OSError, RuntimeError) as exc:
+                out[emu.key] = f"not updated: {exc}"
+                continue
+            st["emulators"][emu.key] = {"tag": asset["tag"], "id": asset["id"],
+                                        "previous": have, "previous_id": have_id,
+                                        "updated": time.time(), "checked": time.time()}
+            out[emu.key] = f"updated {have or '?'} -> {asset['tag']}"
+        out.update(update_flatpaks(only))
+        st["last_run"] = time.time()
+        write_json(STATE, st)
+        return out
+
+
+def update_flatpaks(only=None):
+    if only and "flatpak" not in only:
+        return {}
+    if not shutil.which("flatpak"):
+        return {}
+    try:
+        have = subprocess.run(["flatpak", "list", "--user", "--app", "--columns=application"],
+                              capture_output=True, text=True, timeout=60).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    busy = flatpak_running()
+    ids = [a for a in FLATPAKS if a in have and a not in busy]
+    if not ids:
+        return {}
+    try:
+        r = subprocess.run(["flatpak", "update", "--user", "-y", "--noninteractive", *ids],
+                           capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"flatpak": f"not updated: {exc}"}
+    waiting = [a for a in FLATPAKS if a in have and a in busy]
+    msg = "flatpaks up to date" if r.returncode == 0 else f"flatpak update failed: {r.stderr.strip()[-200:]}"
+    if waiting:
+        msg += f" ({', '.join(waiting)} running: next time)"
+    return {"flatpak": msg}
+
+
+def rollback(key):
+    emu = BY_KEY[key]
+    bak = emu.path + ".bak"
+    if not os.path.lexists(bak):
+        raise OSError(f"no earlier {emu.name} kept")
+    if running(emu.path):
+        raise RuntimeError(f"{emu.name} is running: close it first")
+    tmp = emu.path + ".rollback"
+    os.rename(emu.path, tmp)
+    os.rename(bak, emu.path)
+    os.rename(tmp, bak)
+    st = load_state()
+    rec = st["emulators"].get(key, {})
+    rec["bad_id"] = rec.get("id", "")
+    rec["tag"], rec["previous"] = rec.get("previous", ""), rec.get("tag", "")
+    rec["id"], rec["previous_id"] = rec.get("previous_id", ""), rec.get("id", "")
+    rec["held"] = True          # not updated again until a newer build than the bad one
+    st["emulators"][key] = rec
+    write_json(STATE, st)
+
+
+# ---- the emulators' own update prompts, off ------------------------------------------
+
+def set_ini(path, section, key, value, sep=" = "):
+    """One key in an INI file, the rest of the file as it was. False when the
+    file isn't there (the emulator was never opened: it has no prompt yet)."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return False
+    out, inside, done = [], False, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if inside and not done:
+                out.append(f"{key}{sep}{value}")
+                done = True
+            inside = s[1:-1] == section
+        elif inside and re.match(rf"^{re.escape(key)}\s*=", s):
+            if not done:
+                out.append(f"{key}{sep}{value}")
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        if not inside:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"[{section}]")
+        out.append(f"{key}{sep}{value}")
+    new = "\n".join(out) + "\n"
+    if new != "\n".join(lines) + "\n":
+        tmp = path + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(new)
+        os.replace(tmp, path)
+    return True
+
+
+def _sub_file(path, pattern, repl):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    new = re.sub(pattern, repl, text, flags=re.M)
+    if new != text:
+        tmp = path + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(new)
+        os.replace(tmp, path)
+    return True
+
+
+def ryujinx_config():
+    return os.path.join(CONFIG_HOME, "Ryujinx", "Config.json")
+
+
+def quiet(log=say):
+    """Each emulator's own update prompt off, where it is not running (its
+    settings are written back as it closes). Returns the emulators changed."""
+    done = []
+    ryu = BY_KEY["ryujinx"]
+    cfg = ryujinx_config()
+    if os.path.isfile(cfg) and not running(ryu.path):
+        c = read_json(cfg, None)
+        if isinstance(c, dict) and (c.get("update_checker_type") != "Off" or
+                                    c.get("check_updates_on_start")):
+            c["update_checker_type"] = "Off"
+            c["check_updates_on_start"] = False
+            write_json(cfg, c, indent=2)
+            done.append("Ryujinx")
+    pairs = (
+        ("duckstation", os.path.join(DATA_HOME, "duckstation", "settings.ini"),
+         lambda p: set_ini(p, "AutoUpdater", "CheckAtStartup", "false")),
+        ("pcsx2", os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini"),
+         lambda p: set_ini(p, "AutoUpdater", "CheckAtStartup", "false")),
+        ("cemu", os.path.join(CONFIG_HOME, "Cemu", "settings.xml"),
+         lambda p: _sub_file(p, r"<check_update>true</check_update>",
+                             "<check_update>false</check_update>")),
+        ("azahar", os.path.join(CONFIG_HOME, "azahar-emu", "qt-config.ini"),
+         lambda p: _sub_file(p, r"^((?:Updater\\)?check_for_update_on_start)(=true|\\default=true)$",
+                             lambda m: m.group(1) + ("=false" if m.group(2) == "=true"
+                                                     else "\\default=false"))),
+        ("shadps4", os.path.join(DATA_HOME, "shadPS4", "config.toml"),
+         lambda p: _sub_file(p, r"^autoUpdate[ \t]*=[ \t]*true[ \t]*$", "autoUpdate = false")),
+    )
+    for key, path, fix in pairs:
+        emu = BY_KEY[key]
+        if not os.path.isfile(path) or running(emu.path):
+            continue
+        before = _mtime(path)
+        if fix(path) and _mtime(path) != before:
+            done.append(emu.name)
+    if done:
+        log("Their own update prompts are off (Cachy Console updates them): " + ", ".join(done))
+    return done
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+# ---- Switch updates and DLC from the NAS, for Ryujinx --------------------------------
+
+def nas_switch_folders():
+    """Folders on the NAS with Switch game updates or DLC in them: under each
+    games share's Switch folder, any folder whose name says update or DLC (and
+    the folders inside those, which is where a game's DLC set usually sits)."""
+    games = _load_games_tool()
+    out = []
+    for root in games.library_roots():
+        if not games.reachable(root):
+            continue
+        for top, dirs, _files in os.walk(root):
+            depth = 0 if top == root else os.path.relpath(top, root).count(os.sep) + 1
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if depth >= 3:
+                dirs[:] = []
+            for d in dirs:
+                if games.system_of_folder(d) == "switch":
+                    out += _update_folders(os.path.join(top, d))
+            dirs[:] = [d for d in dirs if games.system_of_folder(d) != "switch"]
+    return sorted(set(out))
+
+
+UPD_WORDS = re.compile(r"update|upd\b|dlc|add-?on|patch", re.I)
+
+
+def _update_folders(switch_dir):
+    out = []
+    for top, dirs, _files in os.walk(switch_dir):
+        rel = os.path.relpath(top, switch_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        if depth >= 3:
+            dirs[:] = []
+        if depth and UPD_WORDS.search(rel):
+            out.append(top)
+    return out
+
+
+_GAMES = None
+
+
+def _load_games_tool():
+    global _GAMES
+    if _GAMES is None:
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-games")
+        loader = importlib.machinery.SourceFileLoader("cc_games", path)
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("cc_games", loader))
+        loader.exec_module(m)
+        _GAMES = m
+    return _GAMES
+
+
+def switch_content(folders=None, log=say):
+    """Ryujinx's autoload folders: the NAS's Switch update and DLC folders added
+    (folders someone added by hand are kept). Not while Ryujinx runs."""
+    cfg = ryujinx_config()
+    if not os.path.isfile(cfg):
+        return []
+    if running(BY_KEY["ryujinx"].path):
+        return []
+    folders = nas_switch_folders() if folders is None else folders
+    if not folders:
+        return []
+    c = read_json(cfg, None)
+    if not isinstance(c, dict):
+        return []
+    have = list(c.get("autoload_dirs") or [])
+    new = [f for f in folders if f not in have]
+    if new:
+        c["autoload_dirs"] = have + new
+        write_json(cfg, c, indent=2)
+        log("Ryujinx now loads Switch updates and DLC from: " + ", ".join(new))
+    return new
+
+
+# ---- commands ------------------------------------------------------------------------
+
+def cmd_status(args):
+    st = load_state()
+    rows = []
+    for emu in EMULATORS:
+        if not emu.installed():
+            continue
+        try:
+            asset = latest(emu)
+        except OSError as exc:
+            asset, err = None, str(exc)
+        else:
+            err = ""
+        have, have_id = current(emu, st, asset)
+        rows.append({"key": emu.key, "name": emu.name, "installed": have,
+                     "latest": asset["tag"] if asset else "", "error": err,
+                     "newer": bool(asset and have_id != asset["id"]),
+                     "running": running(emu.path),
+                     "rollback": os.path.lexists(emu.path + ".bak")})
+    if args.json:
+        print(json.dumps({"emulators": rows, "last_run": st.get("last_run", 0)}, indent=1))
+        return 0
+    for r in rows:
+        state = r["error"] or ("update waiting" if r["newer"] else "up to date")
+        say(f"  {r['name']:12} {r['installed'] or '?':>16} -> {r['latest'] or '?':16} {state}"
+            + ("  (running)" if r["running"] else ""))
+    return 0
+
+
+def cmd_update(args):
+    res = update(only=set(args.only) if args.only else None, force=args.force)
+    for k, v in res.items():
+        say(f"  {BY_KEY[k].name if k in BY_KEY else k}: {v}")
+    quiet()
+    return 1 if any(v.startswith(("not updated", "flatpak update failed")) for v in res.values()) else 0
+
+
+def cmd_rollback(args):
+    try:
+        rollback(args.key)
+    except (OSError, RuntimeError, KeyError) as exc:
+        warn(str(exc))
+        return 1
+    say(f"{BY_KEY[args.key].name} is back to the version before its last update.")
+    return 0
+
+
+def cmd_quiet(_args):
+    quiet()
+    return 0
+
+
+def cmd_switch_content(_args):
+    switch_content()
+    return 0
+
+
+def cmd_daily(args):
+    """The timer's run: only with EmuDeck in use and EMULATOR_UPDATES on, and
+    only once a day however often it is called."""
+    cfg = read_config()
+    if not is_on(cfg.get("EMUDECK"), True) or not is_on(cfg.get("EMULATOR_UPDATES"), True):
+        return 0
+    if not os.path.isfile(os.path.join(CONFIG_HOME, "EmuDeck", "settings.sh")):
+        return 0
+    try:
+        switch_content()
+    except Exception as exc:  # noqa: BLE001 -- the NAS away is no reason to skip updates
+        warn(f"Switch updates and DLC not linked: {exc}")
+    st = load_state()
+    if not args.force and time.time() - st.get("last_run", 0) < DAILY:
+        quiet()
+        return 0
+    for k, v in update().items():
+        say(f"  {BY_KEY[k].name if k in BY_KEY else k}: {v}")
+    quiet()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=f"{NAME}-emulators", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("update")
+    p.add_argument("--only", action="append", choices=[*BY_KEY, "flatpak"])
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_update)
+    p = sub.add_parser("rollback")
+    p.add_argument("key", choices=list(BY_KEY))
+    p.set_defaults(func=cmd_rollback)
+    sub.add_parser("quiet").set_defaults(func=cmd_quiet)
+    sub.add_parser("switch-content").set_defaults(func=cmd_switch_content)
+    p = sub.add_parser("daily")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_daily)
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        args = ap.parse_args(["status"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

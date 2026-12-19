@@ -62,16 +62,19 @@ def main():
               have, sorted(["cachy-console-games", "cachy-console-emudeck",
                             "cachy-console-shortcut", "cachy-console-controllers",
                             "cachy-console-art", "cachy-console-pads",
-                            "cachy-console-display", "cachy-console-achievements"]))
+                            "cachy-console-display", "cachy-console-achievements",
+                            "cachy-console-emulators"]))
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         check("never sudo, pacman or pkexec",
               [c for c in calls if c.split()[0] in ("sudo", "pacman", "pkexec")], [])
         check("the Pocket watcher and the save timer switched on",
               any("enable --now cachy-console-pocket.service cachy-console-games-sync.timer "
-                  "cachy-console-saves.service" in c for c in calls), True)
+                  "cachy-console-saves.service cachy-console-emulators.timer" in c
+                  for c in calls), True)
         units = os.path.join(home, ".local", "share", "systemd", "user")
         check("the timer is installed", sorted(os.listdir(units)),
-              ["cachy-console-games-sync.service", "cachy-console-games-sync.timer",
+              ["cachy-console-emulators.service", "cachy-console-emulators.timer",
+               "cachy-console-games-sync.service", "cachy-console-games-sync.timer",
                "cachy-console-pocket.service", "cachy-console-saves.service"])
         check("marked as a games-only install", os.path.exists(os.path.join(
             home, ".local", "lib", "cachy-console", "games-only")), True)

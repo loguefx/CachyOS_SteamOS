@@ -43,6 +43,29 @@ ask() {
     read -rp "$1" reply
 }
 
+# Asked with EmuDeck: Cachy Console keeps its emulators up to date (the
+# cachy-console-emulators timer). With no terminal to ask in, the answer is
+# yes: it is the default, and can be switched off in Settings → Emulators.
+ask_emulator_updates() {
+    say "  Cachy Console can keep EmuDeck's emulators up to date for you: checked once"
+    say "  a day, never while one is open, and the version before is kept. Their own"
+    say "  \"new version\" popups are switched off, so none interrupts a game."
+    if [[ -t 0 ]] && (( ! UPDATING )); then
+        ask "  Keep the emulators up to date automatically? [Y/n] "
+    else
+        reply=y
+    fi
+    if [[ "${reply,,}" == n* ]]; then
+        "$BIN_DIR/cachy-console-display" config-set EMULATOR_UPDATES=off >/dev/null || true
+        say "  left to you; switch it on later in Settings → Emulators."
+    else
+        "$BIN_DIR/cachy-console-display" config-set EMULATOR_UPDATES=on >/dev/null || true
+        "$BIN_DIR/cachy-console-emulators" quiet || true
+        "$BIN_DIR/cachy-console-emulators" switch-content || true
+        say "  on: the first check runs in the background a few minutes from now."
+    fi
+}
+
 while (( $# )); do
     case "$1" in
         --no-services) WITH_SERVICES=0 ;;
@@ -111,7 +134,7 @@ if (( GAMES_ONLY )); then
     mkdir -p "$BIN_DIR" "$LIB_DIR"
     for tool in cachy-console-games cachy-console-emudeck cachy-console-shortcut \
                 cachy-console-controllers cachy-console-art cachy-console-pads \
-                cachy-console-achievements \
+                cachy-console-achievements cachy-console-emulators \
                 cachy-console-display; do
         install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
         printf '  %s -> %s\n' "$tool" "$BIN_DIR"
@@ -141,8 +164,11 @@ if (( GAMES_ONLY )); then
         mkdir -p "$UNIT_DIR"
         new_saves=0
         [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+        new_emus=0
+        [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
         for unit in cachy-console-pocket.service cachy-console-games-sync.service \
-                    cachy-console-games-sync.timer cachy-console-saves.service; do
+                    cachy-console-games-sync.timer cachy-console-saves.service \
+                    cachy-console-emulators.service cachy-console-emulators.timer; do
             install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
             printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
         done
@@ -150,9 +176,11 @@ if (( GAMES_ONLY )); then
         if (( UPDATING )); then
             systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service
             (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
+            (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
         else
             systemctl --user enable --now cachy-console-pocket.service \
-                cachy-console-games-sync.timer cachy-console-saves.service
+                cachy-console-games-sync.timer cachy-console-saves.service \
+                cachy-console-emulators.timer
             say "  enabled: an Analogue Pocket card is synced when it goes in, each save"
             say "           goes to the NAS once the game wrote it, and saves that could"
             say "           not reach the NAS are sent every few minutes."
@@ -171,6 +199,7 @@ if (( GAMES_ONLY )); then
         else
             "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
             "$BIN_DIR/cachy-console-games" emudeck-integrate || true
+            ask_emulator_updates
         fi
     fi
     (( UPDATING )) || "$BIN_DIR/cachy-console-games" background >/dev/null 2>&1 || true
@@ -257,7 +286,8 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
-            cachy-console-games cachy-console-controllers cachy-console-achievements; do
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done
@@ -369,7 +399,10 @@ if (( WITH_SERVICES )); then
     done
     new_sync=0
     [[ -e "$UNIT_DIR/cachy-console-games-sync.timer" ]] || new_sync=1
-    for unit in cachy-console-games-sync.service cachy-console-games-sync.timer; do
+    new_emus=0
+    [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
+    for unit in cachy-console-games-sync.service cachy-console-games-sync.timer \
+                cachy-console-emulators.service cachy-console-emulators.timer; do
         install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
         printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
     done
@@ -382,6 +415,7 @@ if (( WITH_SERVICES )); then
         (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
         (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
         (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
+        (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
         say "  updated; services left as they were, running ones restarted."
     else
         systemctl --user enable --now cachy-console-watch.service
@@ -389,6 +423,7 @@ if (( WITH_SERVICES )); then
         systemctl --user enable --now cachy-console-pocket.service
         systemctl --user enable --now cachy-console-saves.service
         systemctl --user enable --now cachy-console-games-sync.timer
+        systemctl --user enable --now cachy-console-emulators.timer
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi
@@ -547,6 +582,7 @@ if (( ! UPDATING )) && [[ -f "$EMUDECK_SETTINGS" ]]; then
     else
         "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
         "$BIN_DIR/cachy-console-games" emulator-folders || true
+        ask_emulator_updates
     fi
 fi
 

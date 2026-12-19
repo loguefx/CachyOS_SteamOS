@@ -21,7 +21,8 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
-            cachy-console-games cachy-console-controllers; do
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     install_bin "$tool"
 done
 
@@ -36,6 +37,11 @@ for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
         "$DESTDIR/usr/lib/systemd/user/$unit.service"
     sed -i 's|%h/.local/bin|/usr/bin|g' \
         "$DESTDIR/usr/lib/systemd/user/$unit.service"
+done
+
+for unit in cachy-console-emulators.service cachy-console-emulators.timer; do
+    install -Dm644 "$SRC/systemd/$unit" "$DESTDIR/usr/lib/systemd/user/$unit"
+    sed -i 's|%h/.local/bin|/usr/bin|g' "$DESTDIR/usr/lib/systemd/user/$unit"
 done
 
 install -Dm644 "$SRC/share/applications/cachy-console.desktop" \

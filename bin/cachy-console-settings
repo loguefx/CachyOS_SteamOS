@@ -285,6 +285,13 @@ ALL_SETTINGS = (
                 hint="Off: once per emulator, the buttons AutoMap set are kept as the "
                      "\"EmuDeck automatic\" layout, then AutoMap is switched off so they "
                      "can be changed. Turning AutoMap on again in the EmuDeck app is kept."),
+        Setting("EMULATOR_UPDATES", "bool", "Keep the emulators up to date", "on",
+                hint="Once a day each EmuDeck emulator is updated from the same place "
+                     "EmuDeck downloads it (RPCS3 and Vita3K stay on EmuDeck's builds), "
+                     "never while it is open; the version before is kept "
+                     "(cachy-console-emulators rollback <emulator>). Their own \"new "
+                     "version\" popups are switched off so none interrupts a game, and "
+                     "Ryujinx loads the Switch updates and DLC on your NAS by itself."),
         Setting("EMUDECK_UPDATE_GAMES", "bool", "Add new ROMs to Steam when console mode starts",
                 "on", hint="Runs Steam ROM Manager while Steam is closed, and only when "
                            "the ROM folders changed, so a normal start does not wait."),

@@ -28,7 +28,8 @@ for unit in cachy-console-watch cachy-console-audio cachy-console-pocket cachy-c
         say "  removed $unit.service"
     fi
 done
-for unit in cachy-console-games-sync.timer cachy-console-games-sync.service; do
+for unit in cachy-console-games-sync.timer cachy-console-games-sync.service \
+            cachy-console-emulators.timer cachy-console-emulators.service; do
     if [[ -e "$UNIT_DIR/$unit" ]]; then
         systemctl --user disable --now "$unit" 2>/dev/null || true
         rm -f "$UNIT_DIR/$unit"
@@ -44,7 +45,8 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
-            cachy-console-games cachy-console-controllers cachy-console-achievements; do
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     if [[ -e "$BIN_DIR/$tool" ]]; then
         rm -f "$BIN_DIR/$tool"
         say "  removed $tool"

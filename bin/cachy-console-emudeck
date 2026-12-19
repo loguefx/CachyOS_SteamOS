@@ -31,7 +31,8 @@ user and opens EmuDeck's own Linux installer page.
     cachy-console-emudeck restore-saves STAMP  put back the saves a history folder holds
     cachy-console-emudeck history              the dated save history folders
     cachy-console-emudeck name-emulators       ES-DE's Emulators list: each with its consoles
-    cachy-console-emudeck before-session       pull-saves, update-games, name-emulators (console mode runs it)
+    cachy-console-emudeck before-session       pull-saves, update-games, name-emulators, emulator
+                                               update popups off (console mode runs it)
     cachy-console-emudeck after-session        push-saves, then sync-roms (console mode runs it)
 """
 
@@ -709,6 +710,15 @@ def cmd_before_session(args):
         code |= cmd_pull_saves(argparse.Namespace(timeout=SAVES_TIMEOUT))
     if is_on(cfg.get("EMUDECK_UPDATE_GAMES"), default=True):
         code |= cmd_update_games(argparse.Namespace(force=False, timeout=SRM_TIMEOUT))
+    if is_on(cfg.get("EMULATOR_UPDATES"), default=True):
+        # No download here (that's the timer's job, in the background): only
+        # the emulators' own update popups off, and Ryujinx's NAS update folders.
+        try:
+            emus = load_tool("emulators")
+            emus.quiet()
+            emus.switch_content()
+        except Exception as exc:  # noqa: BLE001 -- not worth a session
+            warn(f"emulator update popups left as they were: {exc}")
     try:
         name_esde_emulators()
     except Exception as exc:  # noqa: BLE001 -- a name is not worth a session
