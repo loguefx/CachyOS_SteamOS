@@ -20,6 +20,12 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.path.join(HERE, "..", "bin", "cachy-console-emudeck")
+# Set before the tool loads: it and every tool it loads find their folders
+# from these, never the real ones.
+HOME_DIR = tempfile.mkdtemp()
+os.environ.update(HOME=HOME_DIR, XDG_CONFIG_HOME=os.path.join(HOME_DIR, ".config"),
+                  XDG_STATE_HOME=os.path.join(HOME_DIR, ".local", "state"),
+                  XDG_DATA_HOME=os.path.join(HOME_DIR, ".local", "share"))
 loader = importlib.machinery.SourceFileLoader("ced", TARGET)
 ed = importlib.util.module_from_spec(importlib.util.spec_from_loader("ced", loader))
 loader.exec_module(ed)
@@ -56,7 +62,7 @@ def quiet(func, *args):
     return code, out.getvalue()
 
 
-home = tempfile.mkdtemp()
+home = HOME_DIR
 ed.HOME = home
 ed.EMUDECK_DIR = os.path.join(home, ".config", "EmuDeck")
 ed.EMUDECK_SETTINGS = os.path.join(ed.EMUDECK_DIR, "settings.sh")
@@ -255,14 +261,18 @@ else:
     ed.cmd_push_saves = lambda a: order.append("push") or 0
     ed.cmd_update_games = lambda a: order.append("update") or 0
     ed.cmd_sync_roms = lambda a: order.append("sync") or 0
+    real_load = ed.load_tool
+    ed.load_tool = lambda name: argparse.Namespace(
+        hand_over_automap=lambda: order.append("automap") or [])
     config(f"EMUDECK=off\nEMUDECK_SAVES_TO={store}\nEMUDECK_ROMS_FROM={nas_roms}\n")
     ed.cmd_before_session(argparse.Namespace())
     ed.cmd_after_session(argparse.Namespace())
     check("with EMUDECK off, neither hook does anything", order, [])
     config(f"EMUDECK=on\nEMUDECK_SAVES_TO={store}\nEMUDECK_ROMS_FROM={nas_roms}\n")
     ed.cmd_before_session(argparse.Namespace())
-    check("starting: saves first, so a game launched at once has the newest, then new ROMs",
-          order, ["pull", "update"])
+    check("starting: saves first, so a game launched at once has the newest, then new "
+          "ROMs; then EmuDeck's AutoMap handed over",
+          order, ["pull", "update", "automap"])
     order.clear()
     ed.cmd_after_session(argparse.Namespace())
     check("finishing: saves to the NAS first, then ROMs from it", order, ["push", "sync"])
@@ -270,7 +280,13 @@ else:
     config("EMUDECK=on\nEMUDECK_UPDATE_GAMES=off\n")
     ed.cmd_before_session(argparse.Namespace())
     ed.cmd_after_session(argparse.Namespace())
-    check("with no NAS folders and new-ROM adding off, there is nothing to run", order, [])
+    check("with no NAS folders and new-ROM adding off, only the AutoMap check runs",
+          order, ["automap"])
+    order.clear()
+    config("EMUDECK=on\nEMUDECK_UPDATE_GAMES=off\nEMUDECK_AUTOMAP=emudeck\n")
+    ed.cmd_before_session(argparse.Namespace())
+    check("AutoMap left to EmuDeck when asked", order, [])
+    ed.load_tool = real_load
     config(f"EMUDECK=on\nEMUDECK_SAVES_TO={store}\n")
     import fcntl
     held = open(os.path.join(ed.STATE_DIR, "emudeck-after-session.lock"), "w")

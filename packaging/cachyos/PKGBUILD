@@ -16,8 +16,11 @@ license=('MIT')
 depends=('steam' 'gamescope' 'sdl2' 'libpulse' 'xorg-xprop' 'tk' 'python' 'polkit')
 optdepends=(
     'python-pillow: artwork for Discord, Spotify and Exit library tiles'
-    'python-gobject: Steam-button prompt to close running games (with gtk3)'
-    'gtk3: Steam-button prompt to close running games'
+    'python-gobject: the Game Library, Controllers screen, setup guide and Steam-button prompt (with gtk3)'
+    'gtk3: the Game Library, Controllers screen, setup guide and Steam-button prompt'
+    'cifs-utils: connecting a NAS share (games and saves)'
+    'libnotify: Analogue Pocket sync notifications'
+    'rsync: copying EmuDeck ROMs and saves to and from a NAS'
     'libayatana-appindicator: tray icon on the desk while console mode runs (with python-gobject, gtk3)'
     'libextest-git: trackpad mouse on a gamescope built without libeis'
     'discord: couch voice-chat tile'

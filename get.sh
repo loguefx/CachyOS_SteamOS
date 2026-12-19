@@ -13,7 +13,10 @@ set -euo pipefail
 
 REPO="${CACHY_CONSOLE_REPO:-https://github.com/loguefx/CachyOS_SteamOS.git}"
 DEST="${CACHY_CONSOLE_SRC:-$HOME/CachyOS_SteamOS}"
-PACMAN_PKGS=(git steam gamescope sdl2 libpulse xorg-xprop tk)
+# The last six: the Game Library and setup windows, box art, a NAS share,
+# Analogue Pocket notifications, and EmuDeck's NAS copies.
+PACMAN_PKGS=(git steam gamescope sdl2 libpulse xorg-xprop tk
+             python-gobject gtk3 python-pillow cifs-utils libnotify rsync)
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'get.sh: %s\n' "$*" >&2; }

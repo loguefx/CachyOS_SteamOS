@@ -36,6 +36,8 @@ TARGET = os.path.join(HERE, "..", "bin", "cachy-console-games")
 loader = importlib.machinery.SourceFileLoader("ccg", TARGET)
 g = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccg", loader))
 loader.exec_module(g)
+# Never this PC's own Steam: a test that wants one passes a fake.
+g.steam_page = lambda wait=2: None
 
 FAILURES = []
 
@@ -461,7 +463,40 @@ def test_steam():
     real = g.shortcut.steam_running
     g.shortcut.steam_running = lambda: True
     code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
-    check("not while Steam is open", code, 1)
+    check("not while Steam is open (and unreachable)", code, 1)
+
+    class FakeSteam:
+        def __init__(self):
+            self.calls, self.apps = [], set()
+
+        def evaluate(self, js):
+            self.calls.append(js)
+            if js.startswith("!!appStore"):
+                return int(js.split("(")[1].rstrip(")")) in self.apps
+            if "AddShortcut" in js:
+                self.apps.add(7001)
+                return 7001
+            return None
+
+        def close(self):
+            pass
+
+    fake = FakeSteam()
+    real_page = g.steam_page
+    g.steam_page = lambda wait=2: fake
+    code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    check("Steam open: the Game Library tile goes in through the running client",
+          (code, g.load_state().get("store_appid"),
+           sum("AddShortcut" in c for c in fake.calls)), (0, 7001, 1))
+    check("and into the Emulation collection, made if Steam has none",
+          "NewUnsavedCollection(\"Emulation\"" in next(c for c in fake.calls if "AddShortcut" in c),
+          True)
+    quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    check("not added twice", sum("AddShortcut" in c for c in fake.calls), 1)
+    g.steam_page = real_page
+    state = g.load_state()
+    state.pop("store_appid", None)
+    g.save_state(state)
     g.shortcut.steam_running = lambda: False
     code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
     g.shortcut.steam_running = real
@@ -793,6 +828,11 @@ def test_esde():
     g.esde_sync(exe="/opt/cc games")
     check("and still once after a second run",
           read(os.path.join(esde, "custom_systems", "es_systems.xml")).count("naslibrary</name>"), 1)
+    systems = read(os.path.join(esde, "custom_systems", "es_systems.xml"))
+    check("ES-DE's Emulators list taken over, once, asking which game first",
+          (systems.count("<name>emulators</name>"),
+           "'/opt/cc games' open-emulator %ROM%" in systems,
+           "Without Cachy Console" in systems), (1, True, True))
     stub = os.path.join(roms, "naslibrary", g.DISPLAY["snes"], "Super Metroid.nasgame")
     check("sorted into a folder per console", read(stub).strip(), metroid["id"])
     dupes = [p for p in os.listdir(os.path.join(roms, "naslibrary", g.DISPLAY["snes"]))
@@ -915,11 +955,254 @@ def test_saves_layout():
           os.path.dirname(g.players_file()), os.path.join(root, ".cachy-console"))
 
 
+def _installed(game, body="rom"):
+    """A game as if downloaded to this PC."""
+    write(g.local_launch(game), body)
+    state = g.load_state()
+    state["games"].setdefault(game["id"], {})["installed"] = True
+    g.save_state(state)
+
+
+def test_emulator_folders():
+    print("downloaded games in each emulator's own game list, never the NAS")
+    conf = os.path.join(HOME, "emu")
+    g.ctl.HOME, g.ctl.CONFIG_HOME = conf, os.path.join(conf, ".config")
+    g.ctl.DOLPHIN = os.path.join(conf, "dolphin")
+    g.EMU_FOLDERS_STATE = os.path.join(HOME, "emulator-folders.json")
+    files = g.emulator_folder_settings()
+    write(files["dolphin"][0], "[General]\nRecursiveISOPaths = True\nISOPath0 = /local/gc\n"
+                               "ISOPaths = 2\nISOPath1 = /local/wii\n\n[Core]\nCPUThread = True\n")
+    write(files["duckstation"][0], "[Main]\nX = 1\n\n[GameList]\nRecursivePaths = /local/psx\n")
+    write(files["cemu"][0], "<content>\n    <GamePaths>\n\t\t<Entry>/local/wiiu</Entry>\n"
+                            "\t</GamePaths>\n</content>\n")
+    write(files["ryujinx"][0], json.dumps({"a": 1, "game_dirs": ["/local/switch"], "z": 2},
+                                          indent=2) + "\n")
+    write(files["azahar"][0], "[UI]\nPaths\\gamedirs\\1\\path=INSTALLED\n"
+                              "Paths\\gamedirs\\size=1\n")
+    before = {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}
+    lib, local = g.library_root(), g.cache_root()
+    nas_gc = os.path.join(lib, "Nintendo/gamecube")
+    # An older version put the NAS's folder in Dolphin's list.
+    write(files["dolphin"][0], g.dolphin_set(before["dolphin"],
+                                             ["/local/gc", "/local/wii", nas_gc]))
+    g.write_json(g.EMU_FOLDERS_STATE, {"dolphin": [nas_gc]})
+    games = [{"system": "gc", "root": lib, "rel": "Nintendo/gamecube/Melee.rvz"},
+             {"system": "wii", "root": lib, "rel": "Nintendo/wii/Sports/Sports.rvz"},
+             {"system": "wii", "root": lib, "rel": "Nintendo/wii/Kart.wbfs"},
+             {"system": "psx", "root": lib, "rel": "PlayStation 1/Crash (USA)"},
+             {"system": "wiiu", "root": lib, "rel": "Wii U/Mario Kart 8.wux"},
+             {"system": "switch", "root": lib, "rel": "Switch/Zelda.nsp"},
+             {"system": "n3ds", "root": lib, "rel": "3DS/Pokemon.3ds"}]
+    check("a console's folder on the NAS, not each game's (for Wii U keys)",
+          g.console_folders(games)["wii"], [os.path.join(lib, "Nintendo/wii")])
+    real_running = g.ctl.running
+    g.ctl.running = lambda emu: False
+    added = g.sync_emulator_folders(games=games, log=lambda m: None)
+    check("added to every emulator that has a list", sorted(added),
+          ["azahar", "cemu", "dolphin", "duckstation", "ryujinx"])
+    rd = files["dolphin"]
+    check("Dolphin: its own folders, then this PC's downloaded games; the NAS's taken out",
+          rd[2](read(rd[0])), ["/local/gc", "/local/wii", os.path.join(local, "gc"),
+                               os.path.join(local, "wii")])
+    check("no emulator lists a folder on the NAS",
+          [k for k, v in files.items() if os.path.isfile(v[0]) and
+           any(p.startswith(lib) for p in v[2](read(v[0])))], [])
+    check("each console's download folder made, so a downloaded game is listed at once",
+          os.path.isdir(os.path.join(local, "wiiu")), True)
+    check("the rest of Dolphin's settings untouched",
+          "[Core]\nCPUThread = True" in read(rd[0]) and "RecursiveISOPaths = True" in read(rd[0]),
+          True)
+    for k in ("duckstation", "cemu", "ryujinx", "azahar"):
+        path, systems, rf, _w = files[k]
+        check(f"{k}: its download folder beside its own",
+              rf(read(path))[-1], os.path.join(local, systems[0]))
+    once = {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}
+    shutil.rmtree(lib)                  # the NAS off: downloaded games still play
+    g.sync_emulator_folders(games=games, log=lambda m: None)
+    check("again, NAS off: nothing changes",
+          {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}, once)
+    os.makedirs(lib, exist_ok=True)
+    write(files["ryujinx"][0], json.dumps({"game_dirs": ["/mine"]}, indent=2) + "\n")
+    g.ctl.running = lambda emu: emu.key == "duckstation"
+    g.sync_emulator_folders(g.config() | {"GAMES_IN_EMULATORS": "off"}, games=games,
+                            log=lambda m: None)
+    check("switched off: everything it added taken out",
+          (rd[2](read(rd[0])), read(files["cemu"][0]) == before["cemu"],
+           read(files["azahar"][0]) == before["azahar"]),
+          (["/local/gc", "/local/wii"], True, True))
+    check("folders the user put there stay", files["ryujinx"][2](read(files["ryujinx"][0])),
+          ["/mine"])
+    check("an emulator that is open is left for next time",
+          files["duckstation"][2](read(files["duckstation"][0]))[-1],
+          os.path.join(local, "psx"))
+    g.ctl.running = lambda emu: False
+    g.sync_emulator_folders(games=[], log=lambda m: None)
+    check("no NAS library at all: each emulator still gets this PC's games folders",
+          rd[2](read(rd[0])), ["/local/gc", "/local/wii", os.path.join(local, "gc"),
+                               os.path.join(local, "wii")])
+    g.sync_emulator_folders(g.config() | {"EMUDECK": "off"}, games=[], log=lambda m: None)
+    check("EmuDeck not used with Cachy Console: its emulators left as they were",
+          (rd[2](read(rd[0])), read(files["cemu"][0]) == before["cemu"]),
+          (["/local/gc", "/local/wii"], True))
+    g.ctl.running = real_running
+
+    print("Wii U disc keys and file dialog bookmarks")
+    keys = os.path.join(HOME, "cemu-keys.txt")
+    write(keys, "# comment\n" + "a" * 32 + " # example\n")
+    wiiu = os.path.join(HOME, "nas-wiiu")
+    write(os.path.join(wiiu, "Wii U Keys", "keys.txt"),
+          "# from the NAS\n" + "A" * 32 + " # same key\n" + "b" * 32 + " # Zelda\n")
+    check("keys Cemu lacks are added from the NAS's keys.txt",
+          (g.sync_cemu_keys([wiiu], keys), read(keys).splitlines()[-1]), (1, "b" * 32 + " # Zelda"))
+    check("again: nothing added", g.sync_cemu_keys([wiiu], keys), 0)
+    marks = os.path.join(HOME, "bookmarks")
+    write(marks, f"file:///home/me/Music Music\nfile://{wiiu} Game Library (NAS)\n")
+    g.add_bookmarks([(local, "Downloaded games"), ("/nowhere", "Gone")], marks)
+    g.add_bookmarks([(local, "Downloaded games")], marks)
+    g.drop_bookmark(wiiu, marks)
+    check("Downloaded games added once; an older version's NAS bookmark gone, the user's kept",
+          read(marks), f"file:///home/me/Music Music\nfile://{local} Downloaded games\n")
+
+
+def _sfo(title_id):
+    """A minimal PARAM.SFO with one TITLE_ID entry."""
+    key, value = b"TITLE_ID\0", title_id.encode() + b"\0"
+    keys, values = 20 + 16, 20 + 16 + len(key)
+    head = b"\x00PSF" + (0x101).to_bytes(4, "little") + keys.to_bytes(4, "little") + \
+        values.to_bytes(4, "little") + (1).to_bytes(4, "little")
+    entry = (0).to_bytes(2, "little") + (0x0204).to_bytes(2, "little") + \
+        len(value).to_bytes(4, "little") + len(value).to_bytes(4, "little") + \
+        (0).to_bytes(4, "little")
+    return head + entry + key + value
+
+
+def test_more_emulator_lists():
+    print("RetroArch's playlists, PPSSPP's pinned folders, RPCS3's games: downloaded ones")
+    conf = os.path.join(HOME, "emu2")
+    g.ctl.HOME, g.ctl.CONFIG_HOME, g.ctl.FLATPAK = conf, os.path.join(conf, ".config"), \
+        os.path.join(conf, "flatpak")
+    g.ctl.DOLPHIN = os.path.join(conf, "dolphin")
+    g.EMU_FOLDERS_STATE = os.path.join(HOME, "emulator-folders-2.json")
+    g.RA_DIR = os.path.join(conf, "retroarch")
+    lists = os.path.join(g.RA_DIR, "playlists")
+    write(os.path.join(g.RA_DIR, "retroarch.cfg"),
+          f'libretro_directory = "{g.RA_DIR}/cores"\nplaylist_directory = "{lists}"\n')
+    theirs = "Nintendo - Game Boy (Downloaded).lpl"
+    write(os.path.join(lists, theirs), "the user's own\n")
+    old = "Nintendo - Super Nintendo Entertainment System (NAS).lpl"
+    write(os.path.join(lists, old), "an older version's\n")
+    g.write_json(g.EMU_FOLDERS_STATE, {"retroarch": [old]})
+    ppsspp = g.emulator_folder_settings()["ppsspp"][0]
+    write(ppsspp, "[General]\nCurrentDirectory = /local/psp\n")
+    write(os.path.join(g.ctl.CONFIG_HOME, "rpcs3", "games.yml"), "BLES00001: /mine/\n")
+    lib, local = g.library_root(), g.cache_root()
+    snes = {"id": "t-snes", "system": "snes", "root": lib, "rel": "SNES/Metroid.sfc",
+            "launch": "Metroid.sfc", "title": "Super Metroid", "files": ["Metroid.sfc"]}
+    snes2 = {"id": "t-snes2", "system": "snes", "root": lib, "rel": "SNES/Mana.sfc",
+             "launch": "Mana.sfc", "title": "Secret of Mana", "files": ["Mana.sfc"], "size": 3}
+    gb = {"id": "t-gb", "system": "gb", "root": lib, "rel": "GB/Tetris.gb", "launch": "Tetris.gb",
+          "title": "Tetris", "files": ["Tetris.gb"]}
+    ps3 = {"id": "t-ps3", "system": "ps3", "root": lib, "rel": "PS3/Demon's Souls",
+           "launch": "Demon's Souls/PS3_GAME/USRDIR/EBOOT.BIN", "title": "Demon's Souls",
+           "files": ["Demon's Souls"]}
+    psp = {"id": "t-psp", "system": "psp", "root": lib, "rel": "PSP/Daxter.iso",
+           "launch": "Daxter.iso", "title": "Daxter", "files": ["Daxter.iso"]}
+    games = [snes, snes2, gb, ps3, psp]
+    _installed(snes)
+    _installed(ps3)
+    with open(os.path.join(g.local_dir(ps3), "Demon's Souls", "PS3_GAME", "PARAM.SFO"),
+              "wb") as fh:
+        fh.write(_sfo("BLUS30443"))
+    check("a PS3 game's title id, read from its PARAM.SFO",
+          g.ps3_title_id(os.path.join(g.local_dir(ps3), "Demon's Souls")), "BLUS30443")
+    real = g.pick_parser, g.load_parsers, g.ctl.running, g.read_library
+    cores = {"snes": "snes9x", "gb": "gambatte"}
+    g.pick_parser = lambda system, parsers, paths=None, **k: \
+        {"args": f"-L ${{racores}}/{cores[system]}_libretro.so"} if system in cores else None
+    g.load_parsers = lambda: {}
+    g.ctl.running = lambda emu: False
+    g.read_library = lambda: games
+    g.sync_emulator_folders(games=games, log=lambda m: None)
+    mine = os.path.join(lists, "Nintendo - Super Nintendo Entertainment System (Downloaded).lpl")
+    data = json.loads(read(mine))
+    check("a playlist per RetroArch console: downloaded games only, opened from this PC",
+          ([i["label"] for i in data["items"]], data["items"][0]["path"],
+           data["items"][0]["core_path"], data["items"][0]["db_name"]),
+          (["Super Metroid"], os.path.join(local, "snes", "Metroid.sfc"),
+           os.path.join(g.RA_DIR, "cores", "snes9x_libretro.so"),
+           "Nintendo - Super Nintendo Entertainment System.lpl"))
+    check("an older version's NAS playlist gone; none for a console with nothing downloaded; "
+          "the user's own left alone",
+          (sorted(os.listdir(lists)), read(os.path.join(lists, theirs))),
+          (sorted([theirs, os.path.basename(mine)]), "the user's own\n"))
+    check("PPSSPP: the PSP download folder pinned, its own setting kept",
+          (g.ppsspp_folders(read(ppsspp)), "CurrentDirectory = /local/psp" in read(ppsspp)),
+          ([os.path.join(local, "psp")], True))
+    yml = os.path.join(g.ctl.CONFIG_HOME, "rpcs3", "games.yml")
+    check("RPCS3: the downloaded game by its title id, the user's kept",
+          read(yml), "BLES00001: /mine/\nBLUS30443: "
+          f"{os.path.join(g.local_dir(ps3), 'Demon' + chr(39) + 's Souls')}/\n")
+    write(os.path.join(lib, "SNES", "Mana.sfc"), "rom")
+    g.copy_game(snes2)
+    check("downloading a game puts it in the playlist at once",
+          [i["label"] for i in json.loads(read(mine))["items"]],
+          ["Secret of Mana", "Super Metroid"])
+    g.remove_local(snes)
+    g.remove_local(snes2)
+    g.remove_local(ps3)
+    check("removing the last one takes the playlist and RPCS3's entry out",
+          (sorted(os.listdir(lists)), read(yml)), ([theirs], "BLES00001: /mine/\n"))
+    g.pick_parser, g.load_parsers, g.ctl.running, g.read_library = real
+
+
+def test_open_emulator():
+    print("an emulator opened by itself asks which downloaded game")
+    import argparse
+    ran = []
+    real = (g.emulator_games, g.subprocess.call)
+    try:
+        g.subprocess.call = lambda argv, **kw: ran.append(argv) or 0
+        g.emulator_games = lambda key, *a, **k: []
+        code = g.cmd_open_emulator(argparse.Namespace(launcher="/x/roms/emulators/dolphin-emu.sh"))
+        check("no downloaded games: the emulator opens straight away", (code, ran),
+              (0, [["bash", "/x/roms/emulators/dolphin-emu.sh"]]))
+        ran.clear()
+        env = {k: os.environ.pop(k) for k in ("DISPLAY", "WAYLAND_DISPLAY") if k in os.environ}
+        g.emulator_games = lambda key, *a, **k: [{"id": "x", "title": "X", "system": "gc"}]
+        try:
+            g.cmd_open_emulator(argparse.Namespace(launcher="/x/a.AppImage"))
+        finally:
+            os.environ.update(env)
+        check("no screen to ask on: it still opens", ran, [["/x/a.AppImage"]])
+    finally:
+        g.emulator_games, g.subprocess.call = real
+    check("its key comes from EmuDeck's launcher name",
+          g.emulator_key("/x/roms/emulators/dolphin-emu.sh"), "dolphin")
+
+
+def test_gtk_versions():
+    print("GTK 3 loads even with GTK 4 installed")
+    code = ("import importlib.machinery, importlib.util\n"
+            f"l = importlib.machinery.SourceFileLoader('g', {TARGET!r})\n"
+            "g = importlib.util.module_from_spec(importlib.util.spec_from_loader('g', l))\n"
+            "l.exec_module(g)\n"
+            "try:\n    g._gtk()\n    print('ok')\n"
+            "except ImportError as e:\n    print('ok' if 'display' in str(e) else e)\n"
+            "except ValueError as e:\n    print(e)\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                         env=env, timeout=60).stdout.strip().splitlines()
+    check("no Gdk 4 beside Gtk 3 (the Game Library closing as it opened)",
+          out[-1] if out else "", "ok")
+
+
 for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
              test_gamepad, test_players, test_nas_shares, test_several_folders,
-             test_esde, test_pocket, test_saves_layout):
+             test_esde, test_pocket, test_saves_layout,
+             test_emulator_folders, test_more_emulator_lists,
+             test_gtk_versions, test_open_emulator):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

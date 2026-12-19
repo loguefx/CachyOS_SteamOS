@@ -272,9 +272,17 @@ ALL_SETTINGS = (
                 hint="Passed straight to gamescope, e.g. --hdr-itm-enabled"),
     )),
     ("emulators", "EmuDeck", (
-        Setting("EMUDECK", "bool", "Use EmuDeck's emulators in console mode", "on",
-                hint="Its emulators and ES-DE appear in Big Picture's \"Emulation\" "
-                     "collection. Set it up with: cachy-console emudeck install"),
+        Setting("EMUDECK", "bool", "Use EmuDeck with Cachy Console", "on",
+                hint="Its emulators and ES-DE in console mode, each emulator reading the "
+                     "games you download to this PC (~/Emulation/nas-games/<console>). Off: "
+                     "Cachy Console leaves EmuDeck's emulators alone. No EmuDeck yet: "
+                     "cachy-console emudeck install"),
+        Setting("EMUDECK_AUTOMAP", "choice", "Controller buttons in Dolphin, Cemu and Ryujinx",
+                "off", (("off", "Keep my buttons (AutoMap off; no popup)"),
+                        ("emudeck", "Let EmuDeck's AutoMap reset them at each start")),
+                hint="Off: once per emulator, the buttons AutoMap set are kept as the "
+                     "\"EmuDeck automatic\" layout, then AutoMap is switched off so they "
+                     "can be changed. Turning AutoMap on again in the EmuDeck app is kept."),
         Setting("EMUDECK_UPDATE_GAMES", "bool", "Add new ROMs to Steam when console mode starts",
                 "on", hint="Runs Steam ROM Manager while Steam is closed, and only when "
                            "the ROM folders changed, so a normal start does not wait."),
@@ -307,6 +315,10 @@ ALL_SETTINGS = (
         Setting("GAMES_IN_ESDE", "bool", "Show your NAS games in ES-DE", "on",
                 hint="A \"NAS Game Library\" system in ES-DE: pick a game to download it "
                      "with your save and play it."),
+        Setting("GAMES_IN_EMULATORS", "bool", "Show downloaded games in each emulator's own list",
+                "on", hint="Games you download from the Game Library are listed in Dolphin, Cemu, "
+                           "Ryujinx, DuckStation, PCSX2, Azahar, PPSSPP, RPCS3 and RetroArch "
+                           "playlists, and play from this PC, never from the NAS."),
         Setting("GAMES_ART_ONLINE", "bool", "Download box art when the NAS has none",
                 "on", hint="From libretro's free thumbnail collection, matched by the game's "
                            "file name. cover.png, hero.png or logo.png beside a game on the "

@@ -399,6 +399,9 @@ check("a second Xwayland holds the game, so opening Discord is not a focus loss"
       "2")
 check("and Steam is told to put games there",
       "STEAM_MULTIPLE_XWAYLANDS=1" in argv, True)
+check("file dialogs stay in the program's window, not the desktop's portal",
+      all(v in argv for v in ("QT_NO_XDG_DESKTOP_PORTAL=1", "GTK_USE_PORTAL=0",
+                              "GDK_DEBUG=no-portals")), True)
 w.clean()
 
 print()

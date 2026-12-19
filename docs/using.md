@@ -419,6 +419,31 @@ cachy-console-controllers use dolphin "Xbox style"
 cachy-console-controllers sync               to and from the NAS now
 ```
 
+#### In each emulator's own game list
+
+Games always play from this PC: download one first from the **Game Library**
+(its tile in Steam's Emulation collection: **Install** copies it here, **Play**
+copies it and starts it) or from ES-DE's **NAS Game Library**. Downloads go to
+`~/Emulation/nas-games/<console>/` (**Where downloaded games go on this PC**).
+
+Each emulator opened on its own lists that folder for its consoles: Dolphin
+(GameCube, Wii), Cemu (Wii U), Ryujinx (Switch), DuckStation (PlayStation),
+PCSX2 (PlayStation 2), Azahar (3DS), PPSSPP (PSP, pinned in its browser) and
+RPCS3 (PS3). RetroArch gets a "<console> (Downloaded)" playlist for each console
+it plays, each game opening with the core EmuDeck picked; a playlist you made
+is never touched. A game is listed as soon as it is downloaded, and gone once
+removed. File dialogs get "Downloaded games" in their side bar. Wii U disc
+images (`.wux`, `.wud`) need their key: a `keys.txt` anywhere in the Wii U
+folder on the NAS is added to Cemu's. A game started from an emulator's own
+list keeps its save on this PC only; start it from the Game Library or ES-DE
+for your save to follow you. (**Show downloaded games in each emulator's own
+list**, `GAMES_IN_EMULATORS`.)
+
+EmuDeck's AutoMap rewrites Dolphin's, Cemu's and Ryujinx's buttons each time
+one starts, and says so in a popup. Cachy Console switches it off once per
+emulator, keeping the buttons it had set as the "EmuDeck automatic" layout
+(**Controller buttons in Dolphin, Cemu and Ryujinx**, `EMUDECK_AUTOMAP`).
+
 #### Where saves go
 
 Every emulator's saves go into one folder on the NAS (**Where game saves go

@@ -48,6 +48,7 @@ game ever played through here.
     cachy-console-games nas-list                 the shares connected here
     cachy-console-games esde-sync [--art]        ES-DE's "NAS Game Library" system
     cachy-console-games controllers              who is which player, and button layouts
+    cachy-console-games emulator-folders         each console's NAS folder in its emulator's game list
     cachy-console-games pocket [--dry-run]       Analogue Pocket card saves to and from the NAS
     cachy-console-games nas-remove //NAS/Share
 """
@@ -55,6 +56,7 @@ game ever played through here.
 import argparse
 import fnmatch
 import hashlib
+import html
 import importlib.machinery
 import importlib.util
 import json
@@ -67,6 +69,7 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.parse
 
 NAME = "cachy-console"
@@ -1004,6 +1007,29 @@ def libretro_art(game):
     return out
 
 
+CARD_SIZE = (180, 270)
+
+
+def card_picture(game, src):
+    """The cover shrunk to the Game Library's card size, made once and remade
+    only when the cover changes: a card then loads a few KB from this PC instead
+    of a full-size picture (and no file on the NAS is looked at)."""
+    import gi
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import GdkPixbuf
+    out = os.path.join(ART_DIR, game["id"], "card.png")
+    meta = os.path.join(ART_DIR, game["id"], "card.json")
+    stamp = [src, os.path.getmtime(src)]
+    if os.path.exists(out) and read_json(meta, None) == stamp:
+        return out
+    pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(src, *CARD_SIZE, True)
+    os.makedirs(os.path.dirname(out), exist_ok=True)
+    pb.savev(out + ".tmp", "png", [], [])
+    os.replace(out + ".tmp", out)
+    write_json(meta, stamp)
+    return out
+
+
 def game_pictures(game, online=True):
     """The best picture of each kind: the NAS first, then libretro."""
     pics = {}
@@ -1193,6 +1219,7 @@ def copy_game(game, progress=None, cancel=None, cfg=None):
     rec = state["games"].setdefault(game["id"], {})
     rec.update(installed=True, installed_at=time.time(), title=game["title"])
     save_state(state)
+    refresh_emulator_lists(cfg)
 
 
 def remove_local(game, cfg=None):
@@ -1207,6 +1234,7 @@ def remove_local(game, cfg=None):
     rec = state["games"].setdefault(game["id"], {})
     rec["installed"] = False
     save_state(state)
+    refresh_emulator_lists(cfg)
 
 
 def game_mode(game, state=None, cfg=None):
@@ -1970,8 +1998,51 @@ def write_grid_art(obj, games, grid_dir):
                 shutil.copy2(src, dst)
 
 
+EXISTS_JS = "!!appStore.GetAppOverviewByAppID(%d)"
+
+
+def live_add_store(page=None):
+    """The Game Library tile in the running Steam, if it has none. Returns
+    its appid, or None when Steam cannot be reached."""
+    import base64
+    own = page is None
+    page = page or steam_page()
+    if page is None:
+        return None
+    try:
+        state = load_state()
+        old = state.get("store_appid")
+        if isinstance(old, int) and page.evaluate(EXISTS_JS % old):
+            return old
+        appid = page.evaluate(ADD_JS % {
+            "name": json.dumps(STORE_TITLE), "exe": json.dumps(launcher_exe()),
+            "dir": json.dumps(HOME), "opts": json.dumps("store"),
+            "coll": json.dumps(COLLECTION)})
+        if not isinstance(appid, int):
+            return None
+        for kind, path in store_art().items():
+            if kind in ASSET:
+                with open(path, "rb") as fh:
+                    data = base64.b64encode(fh.read()).decode()
+                page.evaluate(ART_JS % (appid, json.dumps(data), ASSET[kind]))
+        state = load_state()
+        state["store_appid"] = appid
+        save_state(state)
+        return appid
+    except Exception:  # noqa: BLE001 -- the tile then comes at the next start
+        return None
+    finally:
+        if own:
+            page.close()
+
+
 def cmd_steam_sync(args):
     if shortcut.steam_running() and not args.force:
+        # Steam rewrites shortcuts.vdf as it closes: the Game Library tile goes
+        # in through the running client instead, the rest at the next start.
+        if is_on(config().get("GAMES_IN_STEAM"), default=True) and live_add_store():
+            say(f"\"{STORE_TITLE}\" is in Steam's {COLLECTION} collection now.")
+            return 0
         warn("Steam is open; it rewrites its library when it closes, so the tiles "
              "are added the next time console mode starts.")
         return 1
@@ -2014,7 +2085,9 @@ ADD_JS = """(async () => {
     await new Promise(r => setTimeout(r, 600));
     const c = (collectionStore.userCollections || []).find(c => c.displayName === %(coll)s);
     const ov = appStore.GetAppOverviewByAppID(id);
-    if (c && ov) c.AsDragDropCollection().AddApps([ov]);
+    if (ov && c) c.AsDragDropCollection().AddApps([ov]);
+    // No such collection yet (EmuDeck has added no tiles): made, with this in it.
+    if (ov && !c) await collectionStore.NewUnsavedCollection(%(coll)s, undefined, [ov]).Save();
   } catch (e) {}
   return id;
 })()"""
@@ -2173,6 +2246,11 @@ def cmd_before_session(args):
     session the NAS missed, the library read again, and Steam's tiles."""
     cfg = config()
     if not library_root(cfg):
+        # No NAS: EmuDeck's emulators still look in this PC's games folders.
+        try:
+            sync_emulator_folders(cfg, games=[])
+        except Exception as exc:  # noqa: BLE001 -- a game list is not worth a session
+            warn(f"emulators' game lists not updated: {exc}")
         return 0
     code = 0
     if reachable(saves_root(cfg)) or any(reachable(r) for r in library_roots(cfg)):
@@ -2184,6 +2262,10 @@ def cmd_before_session(args):
         code |= cmd_scan(quiet=True)
     else:
         say("NAS game library not reachable; using the list from last time.")
+    try:
+        sync_emulator_folders(cfg)
+    except Exception as exc:  # noqa: BLE001 -- a game list is not worth a session
+        warn(f"emulators' game lists not updated: {exc}")
     if is_on(cfg.get("GAMES_IN_STEAM"), default=True):
         code |= cmd_steam_sync(argparse.Namespace(force=False))
     if is_on(cfg.get("GAMES_IN_ESDE"), default=True) and not esde_running():
@@ -2245,11 +2327,30 @@ ESDE_SYSTEM_XML = """  <system>
 """
 
 
+# ES-DE's own "Emulators" system, taken over (a custom system of the same name
+# replaces the built-in one): an emulator opened from it first asks which of
+# its downloaded games is being played, so the player and their saves are known.
+# EmuDeck's launcher scripts in roms/emulators are run as they are.
+ESDE_EMULATORS_XML = """  <system>
+\t<!-- {mark}: an emulator asks which downloaded game, then who is playing -->
+\t<name>emulators</name>
+\t<fullname>Emulators</fullname>
+\t<path>%ROMPATH%/emulators</path>
+\t<extension>.AppImage .desktop .sh</extension>
+\t<command label="Cachy Console">{exe} open-emulator %ROM%</command>
+\t<command label="Without Cachy Console">%ENABLESHORTCUTS% %EMULATOR_OS-SHELL% %ROM%</command>
+\t<platform>pcwindows</platform>
+\t<theme>emulators</theme>
+  </system>
+"""
+
+
 def esde_add_system(exe):
-    """Our system in ES-DE's custom_systems/es_systems.xml, beside EmuDeck's."""
+    """Our systems in ES-DE's custom_systems/es_systems.xml, beside EmuDeck's."""
     path = os.path.join(esde_home(), "custom_systems", "es_systems.xml")
     block = ESDE_SYSTEM_XML.format(mark=ESDE_MARK, name=ESDE_SYSTEM, ext=ESDE_EXT,
-                                   exe=shlex.quote(exe))
+                                   exe=shlex.quote(exe)) + \
+        ESDE_EMULATORS_XML.format(mark=ESDE_MARK, exe=shlex.quote(exe))
     try:
         with open(path) as fh:
             text = fh.read()
@@ -2405,6 +2506,57 @@ def cmd_esde_sync(args):
         return 0
     say(f"ES-DE: {n - 1} games in the NAS Game Library system.")
     return 0
+
+
+EMU_NAMES = {"dolphin": "Dolphin", "primehack": "PrimeHack", "duckstation": "DuckStation",
+             "pcsx2": "PCSX2", "ppsspp": "PPSSPP", "melonds": "melonDS", "azahar": "Azahar",
+             "rpcs3": "RPCS3", "ryujinx": "Ryujinx", "cemu": "Cemu", "retroarch": "RetroArch",
+             "xemu": "xemu", "xenia": "Xenia", "vita3k": "Vita3K", "shadps4": "shadPS4"}
+
+
+def emulator_games(emu_key, games=None, state=None):
+    """The downloaded games an emulator plays, by title."""
+    games = read_library() if games is None else games
+    state = state or load_state()
+    parsers = load_parsers()
+    out = []
+    for g in games:
+        if not is_installed(g, state):
+            continue
+        parser = pick_parser(g["system"], parsers)
+        launcher = launcher_path(parser["exe"]) if parser else None
+        if launcher and emulator_key(launcher) == emu_key:
+            out.append(g)
+    return sorted(out, key=lambda g: g["title"].lower())
+
+
+def emulator_argv(path):
+    if path.endswith(".desktop"):
+        return ["gio", "launch", path]
+    if path.endswith(".sh"):
+        return ["bash", path]
+    return [path]
+
+
+def cmd_open_emulator(args):
+    """An emulator opened by itself (ES-DE's Emulators list). With downloaded
+    games for it, which one is asked first and it is played as from its tile:
+    who is playing, their save, the save back to the NAS. Opened by itself,
+    nobody's save is followed, so it is said so."""
+    key = emulator_key(args.launcher)
+    games = emulator_games(key)
+    if games and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        try:
+            screens = ui_classes()[0].Emulator(key, args.launcher, games)
+        except (ImportError, ValueError):
+            screens = None
+        if screens is not None:
+            from gi.repository import GLib, Gtk
+            GLib.idle_add(lambda: screens.pick() and False)
+            Gtk.main()
+            if not screens.plain:
+                return screens.result
+    return subprocess.call(emulator_argv(args.launcher))
 
 
 def cmd_play_file(args):
@@ -2757,6 +2909,522 @@ def pocket_watch(cfg):
             fh.seek(0)
             fh.read()
             time.sleep(1.5)             # the desktop finishes mounting it
+
+
+# ---- the emulators' own game lists ---------------------------------------------------------
+# Each emulator opened on its own lists the games in the folders its settings
+# name: EmuDeck's ~/Emulation/roms/<console>. This PC's folder of games
+# downloaded from the NAS (GAMES_CACHE/<console>) is added there too, so a game
+# is listed as soon as it is downloaded and plays from the local disk, never
+# from the NAS. Only what was added here is ever taken out again (a NAS folder
+# from an older version, or GAMES_IN_EMULATORS off): what the user or EmuDeck
+# put there stays. An emulator that is open is left for next
+# time: it writes its settings as it closes.
+
+EMU_FOLDERS_STATE = os.path.join(STATE_DIR, "emulator-folders.json")
+
+
+def _ini_section(text, name):
+    """(start, end) of a section's lines (after its header), or None."""
+    m = re.search(rf"^\[{re.escape(name)}\][ \t]*$", text, re.MULTILINE)
+    if not m:
+        return None
+    start = m.end() + 1 if m.end() < len(text) else m.end()
+    nxt = re.search(r"^\[", text[start:], re.MULTILINE)
+    return start, start + nxt.start() if nxt else len(text)
+
+
+def _replace_lines(text, section, is_ours, new_lines):
+    """In one ini section, the lines is_ours matches replaced by new_lines, put
+    where the first of them was (else at the section's end). A missing section
+    is added."""
+    span = _ini_section(text, section)
+    if span is None:
+        sep = "" if not text or text.endswith("\n") else "\n"
+        return text + sep + f"\n[{section}]\n" + "".join(ln + "\n" for ln in new_lines)
+    start, end = span
+    lines = text[start:end].splitlines(keepends=True)
+    kept, at = [], None
+    for ln in lines:
+        if is_ours(ln.rstrip("\r\n")):
+            at = len(kept) if at is None else at
+            continue
+        kept.append(ln)
+    if at is None:
+        at = len(kept)
+        while at and not kept[at - 1].strip():
+            at -= 1                     # before the blank line ending the section
+    block = [ln + "\n" for ln in new_lines]
+    return text[:start] + "".join(kept[:at] + block + kept[at:]) + text[end:]
+
+
+def dolphin_folders(text):
+    span = _ini_section(text, "General")
+    body = text[span[0]:span[1]] if span else ""
+    found = sorted((int(i), v.strip()) for i, v in
+                   re.findall(r"^ISOPath(\d+)\s*=\s*(.*)$", body, re.MULTILINE))
+    return [v for _i, v in found]
+
+
+def dolphin_set(text, paths):
+    lines = [f"ISOPath{i} = {p}" for i, p in enumerate(paths)] + [f"ISOPaths = {len(paths)}"]
+    return _replace_lines(text, "General", lambda ln: re.match(r"ISOPaths?\d*\s*=", ln), lines)
+
+
+def gamelist_folders(text):
+    span = _ini_section(text, "GameList")
+    body = text[span[0]:span[1]] if span else ""
+    return [v.strip() for v in re.findall(r"^RecursivePaths\s*=\s*(.*)$", body, re.MULTILINE)]
+
+
+def gamelist_set(text, paths):
+    return _replace_lines(text, "GameList", lambda ln: re.match(r"RecursivePaths\s*=", ln),
+                          [f"RecursivePaths = {p}" for p in paths])
+
+
+def _azahar_dirs(text):
+    span = _ini_section(text, "UI")
+    body = text[span[0]:span[1]] if span else ""
+    dirs = {}
+    for i, key, value in re.findall(r"^Paths\\gamedirs\\(\d+)\\(\S+?)=(.*)$", body, re.MULTILINE):
+        dirs.setdefault(int(i), {})[key] = value
+    return [dirs[i] for i in sorted(dirs)]
+
+
+def azahar_folders(text):
+    return [d.get("path", "") for d in _azahar_dirs(text)]
+
+
+def azahar_set(text, paths):
+    old = {d.get("path"): d for d in _azahar_dirs(text)}
+    lines = []
+    for n, path in enumerate(paths, 1):
+        d = old.get(path) or {"deep_scan": "true", "deep_scan\\default": "false",
+                              "expanded": "true", "expanded\\default": "true", "path": path}
+        lines += [f"Paths\\gamedirs\\{n}\\{k}={v}" for k, v in d.items()]
+    lines.append(f"Paths\\gamedirs\\size={len(paths)}")
+    return _replace_lines(text, "UI", lambda ln: ln.startswith("Paths\\gamedirs\\"), lines)
+
+
+def cemu_folders(text):
+    m = re.search(r"<GamePaths>(.*?)</GamePaths>", text, re.DOTALL)
+    return [html.unescape(p) for p in re.findall(r"<Entry>(.*?)</Entry>", m.group(1))] if m else []
+
+
+def cemu_set(text, paths):
+    """The entries changed in place: Cemu's own lines and indents kept."""
+    m = re.search(r"([ \t]*)<GamePaths\s*/>", text)
+    if m:
+        if not paths:
+            return text
+        indent = m.group(1)
+        entries = "".join(f"\n{indent}\t<Entry>{html.escape(p, quote=False)}</Entry>"
+                          for p in paths)
+        return (text[:m.start()] + f"{indent}<GamePaths>{entries}\n{indent}</GamePaths>" +
+                text[m.end():])
+    m = re.search(r"([ \t]*)<GamePaths>(.*?)</GamePaths>", text, re.DOTALL)
+    if not m:
+        return None                     # not a settings file Cemu wrote: left alone
+    inner = m.group(2)
+    entries = list(re.finditer(r"\n([ \t]*)<Entry>(.*?)</Entry>", inner))
+    have = {html.unescape(e.group(2)): e.group(0) for e in entries}
+    tail = inner[entries[-1].end():] if entries else inner
+    indent = entries[0].group(1) if entries else m.group(1) + "\t"
+    body = "".join(have.get(p) or f"\n{indent}<Entry>{html.escape(p, quote=False)}</Entry>"
+                   for p in paths)
+    if not entries and not tail.startswith("\n"):
+        tail = "\n" + m.group(1) + tail
+    head = inner[:entries[0].start()] if entries else ""
+    return text[:m.start(2)] + head + body + tail + text[m.end(2):]
+
+
+def ryujinx_folders(text):
+    return list(json.loads(text).get("game_dirs") or [])
+
+
+def ryujinx_set(text, paths):
+    data = json.loads(text)
+    data["game_dirs"] = paths
+    return json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
+
+
+def ppsspp_folders(text):
+    span = _ini_section(text, "PinnedPaths")
+    body = text[span[0]:span[1]] if span else ""
+    found = sorted((int(i), v.strip()) for i, v in
+                   re.findall(r"^Path(\d+)\s*=\s*(.*)$", body, re.MULTILINE))
+    return [v for _i, v in found]
+
+
+def ppsspp_set(text, paths):
+    return _replace_lines(text, "PinnedPaths", lambda ln: re.match(r"Path\d+\s*=", ln),
+                          [f"Path{i} = {p}" for i, p in enumerate(paths)])
+
+
+# ---- RetroArch: a playlist for each console it plays --------------------------------------
+RA_DIR = os.path.join(HOME, ".var", "app", "org.libretro.RetroArch", "config", "retroarch")
+RA_MARK = "(Downloaded)"
+
+
+def ra_setting(key, default=""):
+    try:
+        text = ctl._read(os.path.join(RA_DIR, "retroarch.cfg"))
+    except OSError:
+        return default
+    m = re.search(rf'^{re.escape(key)}\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
+    return os.path.expanduser(m.group(1)) if m and m.group(1) else default
+
+
+def retroarch_playlists(games, parsers=None, cfg=None):
+    """{playlist file name: its JSON} for each console RetroArch plays here
+    (by the core EmuDeck's parser for it names), listing the games downloaded
+    to this PC, opened from there."""
+    parsers = parsers if parsers is not None else load_parsers()
+    cores = ra_setting("libretro_directory", RA_CORES)
+    state = load_state()
+    by_system = {}
+    for g in games:
+        if g.get("launch") and g.get("id") and is_installed(g, state, cfg):
+            by_system.setdefault(g["system"], []).append(g)
+    out = {}
+    for system, items in sorted(by_system.items()):
+        parser = pick_parser(system, parsers, cores=cores)
+        m = re.search(r"([A-Za-z0-9_+-]+_libretro)\.", _resolve_os(parser["args"])) \
+            if parser and "-L" in parser["args"] else None
+        if not m:
+            continue                    # not a RetroArch console here
+        core = os.path.join(cores, m.group(1) + ".so")
+        db = LIBRETRO_REPOS.get(system, "").replace("_-_", " - ").replace("_", " ")
+        name = f"{db or DISPLAY.get(system, system)} {RA_MARK}.lpl"
+        core_name = m.group(1).replace("_libretro", "")
+        out[name] = json.dumps({
+            "version": "1.5", "default_core_path": core, "default_core_name": core_name,
+            "label_display_mode": 0, "right_thumbnail_mode": 0, "left_thumbnail_mode": 0,
+            "sort_mode": 0,
+            "items": [{"path": local_launch(g, cfg), "label": g["title"], "core_path": core,
+                       "core_name": core_name, "crc32": "DETECT",
+                       "db_name": f"{db}.lpl" if db else ""}
+                      for g in sorted(items, key=lambda x: x["title"].lower())]},
+            indent=2, ensure_ascii=False) + "\n"
+    return out
+
+
+def sync_retroarch(games, want, state, log=say):
+    """RetroArch's playlists made here: written, kept up to date, or taken out.
+    A playlist RetroArch or the user made is never touched."""
+    folder = ra_setting("playlist_directory", os.path.join(RA_DIR, "playlists"))
+    if not os.path.isdir(RA_DIR):
+        return []
+    if _is_open("retroarch", "retroarch"):
+        log("RetroArch is open: its playlists are left for next time.")
+        return state.get("retroarch", [])
+    lists = retroarch_playlists(games) if want else {}
+    lists = {n: b for n, b in lists.items() if json.loads(b)["items"]}
+    for name in state.get("retroarch", []):
+        if name not in lists:
+            try:
+                os.remove(os.path.join(folder, name))
+            except OSError:
+                pass
+    mine = set(state.get("retroarch", []))
+    for name, body in lists.items():
+        path = os.path.join(folder, name)
+        if os.path.exists(path) and name not in mine:
+            continue                    # someone else's playlist by that name
+        try:
+            if ctl._read(path) == body:
+                continue
+        except OSError:
+            pass
+        os.makedirs(folder, exist_ok=True)
+        ctl._write(path, body)
+    return sorted(n for n in lists if n in mine or
+                  ctl._read(os.path.join(folder, n)) == lists[n])
+
+
+# ---- RPCS3: its list of games, by title id ------------------------------------------------
+
+def ps3_title_id(folder):
+    """The title id in a PS3 game folder's PARAM.SFO (BLUS30443), or None."""
+    for sub in ("PS3_GAME", ""):
+        path = os.path.join(folder, sub, "PARAM.SFO")
+        try:
+            with open(path, "rb") as fh:
+                data = fh.read(1 << 16)
+        except OSError:
+            continue
+        if data[:4] != b"\x00PSF":
+            return None
+        keys, values, count = (int.from_bytes(data[o:o + 4], "little") for o in (8, 12, 16))
+        for n in range(count):
+            e = 20 + n * 16
+            k_off = int.from_bytes(data[e:e + 2], "little")
+            length = int.from_bytes(data[e + 4:e + 8], "little")
+            v_off = int.from_bytes(data[e + 12:e + 16], "little")
+            key = data[keys + k_off:data.index(b"\0", keys + k_off)].decode("ascii", "replace")
+            if key == "TITLE_ID":
+                value = data[values + v_off:values + v_off + length].split(b"\0")[0]
+                return value.decode("ascii", "replace") or None
+    return None
+
+
+def rpcs3_games(games):
+    out = {}
+    state = load_state()
+    for g in games:
+        if g["system"] != "ps3" or not g.get("id") or not is_installed(g, state):
+            continue
+        folder = os.path.join(local_dir(g), g["launch"].split("/")[0])
+        tid = ps3_title_id(folder) if os.path.isdir(folder) else None
+        if tid:
+            out[tid] = folder.rstrip("/") + "/"
+    return out
+
+
+def sync_rpcs3(games, want, state, log=say):
+    path = os.path.join(ctl.CONFIG_HOME, "rpcs3", "games.yml")
+    if not os.path.isdir(os.path.dirname(path)):
+        return []
+    emu = ctl.EMULATORS.get("rpcs3")
+    if emu and ctl.running(emu):
+        log("RPCS3 is open: its game list is left for next time.")
+        return state.get("rpcs3", [])
+    wanted = rpcs3_games(games) if want else {}
+    mine = set(state.get("rpcs3", []))
+    try:
+        text = ctl._read(path)
+    except OSError:
+        text = ""
+    lines, have = [], set()
+    for ln in text.splitlines(keepends=True):
+        m = re.match(r"^([A-Z]{4}\d{5}):", ln)
+        if m and m.group(1) in mine and m.group(1) not in wanted:
+            continue                    # ours, and no longer on the NAS
+        if m and m.group(1) in mine and m.group(1) in wanted:
+            ln = f"{m.group(1)}: {wanted[m.group(1)]}\n"
+        if m:
+            have.add(m.group(1))
+        lines.append(ln)
+    added = [tid for tid in sorted(wanted) if tid not in have]
+    if lines and not lines[-1].endswith("\n"):
+        lines[-1] += "\n"
+    lines += [f"{tid}: {wanted[tid]}\n" for tid in added]
+    new = "".join(lines)
+    if new != text:
+        ctl._write(path, new)
+    return sorted(t for t in wanted if t in mine or t in added)
+
+
+def _is_open(key, process):
+    emu = ctl.EMULATORS.get(key)
+    return ctl.running(emu if emu else types.SimpleNamespace(key=key, process=process))
+
+
+# emulator -> (its settings file, the consoles it plays, read, write)
+def emulator_folder_settings():
+    home, conf = ctl.HOME, ctl.CONFIG_HOME
+    return {
+        "dolphin": (os.path.join(ctl.DOLPHIN, "Dolphin.ini"), ("gc", "wii"),
+                    dolphin_folders, dolphin_set),
+        "duckstation": (os.path.join(home, ".local", "share", "duckstation", "settings.ini"),
+                        ("psx",), gamelist_folders, gamelist_set),
+        "pcsx2": (os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"), ("ps2",),
+                  gamelist_folders, gamelist_set),
+        "cemu": (os.path.join(conf, "Cemu", "settings.xml"), ("wiiu",), cemu_folders, cemu_set),
+        "ryujinx": (os.path.join(conf, "Ryujinx", "Config.json"), ("switch",),
+                    ryujinx_folders, ryujinx_set),
+        "azahar": (os.path.join(conf, "azahar-emu", "qt-config.ini"), ("n3ds",),
+                   azahar_folders, azahar_set),
+        "ppsspp": (os.path.join(ctl.FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
+                                "SYSTEM", "ppsspp.ini"), ("psp",), ppsspp_folders, ppsspp_set),
+    }
+
+
+def console_folders(games=None):
+    """{console: [its folders on the NAS]}, from the library: the folder each
+    game sits in, without folders inside another already listed."""
+    out = {}
+    for g in games if games is not None else read_library():
+        root, rel = g.get("root"), g.get("rel")
+        if not isinstance(root, str) or not rel:
+            continue
+        out.setdefault(g["system"], set()).add(os.path.join(root, os.path.dirname(rel)))
+    return {system: sorted(p for p in paths
+                           if not any(p != q and p.startswith(q.rstrip("/") + "/")
+                                      for q in paths))
+            for system, paths in out.items()}
+
+
+CEMU_KEYS = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
+                         "Cemu", "keys.txt")
+
+
+def sync_cemu_keys(folders, keys_file=None):
+    """Wii U disc images (.wud, .wux) open only with their key in Cemu's
+    keys.txt. Keys in a keys.txt in the Wii U folder on the NAS are added to
+    Cemu's; none is ever taken out. Returns how many were added."""
+    keys_file = keys_file or CEMU_KEYS
+    if not os.path.isdir(os.path.dirname(keys_file)):
+        return 0
+    found = []
+    for folder in folders:
+        base = folder.rstrip("/").count("/")
+        for top, dirs, files in os.walk(folder):
+            if top.count("/") - base >= 2:
+                dirs[:] = []
+            found += [os.path.join(top, f) for f in files if f.lower() == "keys.txt"]
+    if not found:
+        return 0
+    try:
+        mine = ctl._read(keys_file)
+    except OSError:
+        mine = ""
+
+    def key(line):
+        m = re.match(r"\s*([0-9a-fA-F]{32})\b", line)
+        return m.group(1).lower() if m else None
+
+    have = {key(ln) for ln in mine.splitlines()} - {None}
+    new = []
+    for path in found:
+        try:
+            lines = ctl._read(path).splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for ln in lines:
+            k = key(ln)
+            if k and k not in have:
+                have.add(k)
+                new.append(ln.rstrip())
+    if new:
+        sep = "" if not mine or mine.endswith("\n") else "\n"
+        ctl._write(keys_file, mine + sep + "\n".join(new) + "\n")
+    return len(new)
+
+
+GTK_BOOKMARKS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                             "gtk-3.0", "bookmarks")
+
+
+def add_bookmarks(places, path=None):
+    """Places in the side bar of file dialogs (GTK's, as Cemu's): added once,
+    never taken out, the user's own kept."""
+    path = path or GTK_BOOKMARKS
+    try:
+        text = ctl._read(path)
+    except OSError:
+        text = ""
+    have = {ln.split(" ", 1)[0] for ln in text.splitlines()}
+    add = [f"file://{urllib.parse.quote(p)} {label}" for p, label in places
+           if p and os.path.isdir(p) and f"file://{urllib.parse.quote(p)}" not in have]
+    if add:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        sep = "" if not text or text.endswith("\n") else "\n"
+        ctl._write(path, text + sep + "\n".join(add) + "\n")
+    return len(add)
+
+
+def drop_bookmark(folder, path=None):
+    """The NAS bookmark an older version added, taken out again."""
+    path = path or GTK_BOOKMARKS
+    if not folder:
+        return
+    line = f"file://{urllib.parse.quote(folder)} Game Library (NAS)"
+    try:
+        text = ctl._read(path)
+    except OSError:
+        return
+    lines = text.splitlines()
+    if line in lines:
+        ctl._write(path, "".join(ln + "\n" for ln in lines if ln != line))
+
+
+def refresh_emulator_lists(cfg=None):
+    """After a game is downloaded or removed: RetroArch's playlists and RPCS3's
+    list follow at once (folder lists follow by themselves)."""
+    try:
+        sync_emulator_folders(cfg, log=lambda m: None)
+    except Exception as exc:  # noqa: BLE001 -- a list is not worth a download
+        warn(f"emulators' game lists not updated: {exc}")
+
+
+def sync_emulator_folders(cfg=None, games=None, log=say):
+    """Each emulator's game list: its own folders, and its consoles' on the NAS
+    while the NAS is there. Returns {emulator: folders added}."""
+    cfg = cfg or config()
+    games = games if games is not None else read_library()
+    # EmuDeck's emulators are changed only when the user said to use EmuDeck.
+    on = is_on(cfg.get("GAMES_IN_EMULATORS"), default=True) and \
+        is_on(cfg.get("EMUDECK"), default=True)
+    want_any = on
+    if library_roots(cfg) and any(reachable(r) for r in library_roots(cfg)):
+        try:
+            added_keys = sync_cemu_keys(console_folders(games).get("wiiu", []))
+            if added_keys:
+                log(f"Cemu: {added_keys} Wii U disc keys added from the NAS.")
+        except OSError as exc:
+            log(f"Cemu's keys not updated: {exc}")
+    if on:
+        try:
+            add_bookmarks([(cache_root(cfg), "Downloaded games")])
+            drop_bookmark(library_root(cfg))   # an older version's: games load locally
+        except OSError:
+            pass
+    state = read_json(EMU_FOLDERS_STATE, {})
+    added = {}
+    for key, (path, systems, read, write) in emulator_folder_settings().items():
+        ours = list(state.get(key, []))
+        # This PC's games folder for each console the emulator plays, made if
+        # missing, so a downloaded game is listed at once: with or without a NAS.
+        want = [os.path.join(cache_root(cfg), s) for s in systems] if on else []
+        if not os.path.isfile(path) or (not want and not ours):
+            continue
+        for folder in want:
+            try:
+                os.makedirs(folder, exist_ok=True)
+            except OSError:
+                pass
+        emu = ctl.EMULATORS.get(key)
+        if emu and ctl.running(emu):
+            log(f"{emu.name} is open: its game list is left for next time.")
+            continue
+        try:
+            text = ctl._read(path)
+            current = read(text)
+        except (OSError, ValueError):
+            continue
+        keep = [p for p in current if p not in ours or p in want]
+        new = keep + [p for p in want if p not in keep]
+        if new != current:
+            result = write(text, new)
+            if result is None:
+                continue
+            ctl._write(path, result)
+        state[key] = [p for p in want if p not in current or p in ours]
+        if want:
+            added[key] = want
+    for key, sync in (("retroarch", sync_retroarch), ("rpcs3", sync_rpcs3)):
+        try:
+            state[key] = sync(games, want_any, state, log)
+        except (OSError, ValueError) as exc:
+            log(f"{key}: game list not updated: {exc}")
+            continue
+        if state[key]:
+            added[key] = state[key]
+    write_json(EMU_FOLDERS_STATE, {k: v for k, v in state.items() if v})
+    return added
+
+
+def cmd_emulator_folders(args):
+    added = sync_emulator_folders()
+    for key, paths in added.items():
+        name = ctl.EMULATORS[key].name if key in ctl.EMULATORS else \
+            {"retroarch": "RetroArch playlists"}.get(key, key)
+        say(f"{name}: " + "; ".join(paths))
+    if not added:
+        say("No NAS folders in the emulators' game lists (no library, NAS not reachable, or "
+            "GAMES_IN_EMULATORS off).")
+    return 0
 
 
 # ---- NAS shares ----------------------------------------------------------------------
@@ -3178,8 +3846,12 @@ flowboxchild:selected, flowboxchild:focus { background-color: #1f6feb; }
 
 def _gtk():
     import gi
+    # Every version named: with GTK 4 installed too, an unnamed Gdk is GTK 4's,
+    # and GTK 3 then refuses to load beside it.
     gi.require_version("Gtk", "3.0")
-    from gi.repository import GdkPixbuf, GLib, Gdk, Gtk
+    gi.require_version("Gdk", "3.0")
+    gi.require_version("GdkPixbuf", "2.0")
+    from gi.repository import Gtk, Gdk, GdkPixbuf, GLib
     if Gdk.Screen.get_default() is None:
         raise ImportError("no display to show the screens on")
     return GLib, Gdk, Gtk, GdkPixbuf
@@ -3789,6 +4461,43 @@ def ui_classes():
                                   self.quit),
                 lambda: self.ask_player(self.game, self.chose_player, self.quit))
 
+    class EmulatorScreens(PlayScreens):
+        """An emulator opened by itself: which downloaded game, then Play's steps."""
+
+        def __init__(self, emu_key, launcher, games):
+            self.emu_name = EMU_NAMES.get(emu_key, emu_key.title())
+            TV.__init__(self, f"{self.emu_name} — Cachy Console")
+            self.launcher, self.games, self.plain = launcher, games, False
+
+        def pick(self):
+            self.page(f"What are you playing in {self.emu_name}?",
+                      "Pick the game so your player's saves are used and sent to the NAS.",
+                      "Ⓐ choose    Ⓑ back")
+            items = [(g["title"], DISPLAY.get(g["system"], g["system"]),
+                      (lambda g=g: self.chose_game(g))) for g in self.games]
+            items.append((f"Just open {self.emu_name}",
+                          "Games started from its own list keep their saves on this PC only",
+                          self.just_open))
+            self.choices(items)
+            self.handlers["b"] = self.quit
+            self.finish_page()
+
+        def chose_game(self, game):
+            self.game = game
+            self.args = argparse.Namespace(id=game["id"], player=None, save=None, no_ui=False)
+            self.win.set_title(f"{game['title']} — Cachy Console")
+            try:
+                self.session = Session(game, log=lambda m: print(m, flush=True))
+            except LookupError as exc:
+                return self.message("This game can't start", str(exc), code=1)
+            self.ask_player(game, self.chose_player, self.pick)
+
+        def just_open(self):
+            self.plain = True
+            self.quit()
+
+    PlayScreens.Emulator = EmulatorScreens
+
     class Store(TV):
         """The Game Library: every game on the NAS, by system, with its box art.
         Install copies a game with the save its player picks, put straight
@@ -3799,9 +4508,14 @@ def ui_classes():
             self.tab = 0
             self.games = read_library()
             self.covers = {}
+            self.pixbufs = {}           # game id -> its card picture, decoded once
             self.art_queue = []
             self.art_lock = threading.Lock()
+            self.art_gen = 0            # a redrawn grid: pictures for the old one dropped
             self.selected = None
+            # Each animation frame repaints the whole window: with a few hundred
+            # cards in gamescope that is what made moving between them lag.
+            Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
 
         def tabs(self):
             state = load_state()
@@ -3868,6 +4582,9 @@ def ui_classes():
             if self.tab == 0 and not tabs[0][1] and keep is None:
                 self.tab = 1                    # nothing installed yet: show everything
             name, items = tabs[self.tab]
+            with self.art_lock:
+                self.art_queue.clear()
+                self.art_gen += 1
             self.clear(wide=True)
             here = len(tabs[0][1])
             self.label("Game Library", "title")
@@ -3978,48 +4695,67 @@ def ui_classes():
             self.tab = (self.tab + step) % len(self.tabs())
             self.show_grid(keep=False)
 
-        # -- box art, fetched a few at a time in the background
+        # -- box art: never looked for or decoded while the grid is drawn
         def set_cover(self, image, game):
-            path = self.covers.get(game["id"])
-            if path is None:
-                pics = game_pictures(game, online=False)
-                cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
-                path = pics.get("cover") or (cached if os.path.exists(cached) else None)
-                if path:
-                    self.covers[game["id"]] = path
-            if path:
-                try:
-                    image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(
-                        path, 180, 270, True))
-                    return
-                except GLib.Error:
-                    pass
+            """A card's picture now if it is in memory or already made on this
+            PC; otherwise (and to see whether it changed) in the background."""
+            pb = self.pixbufs.get(game["id"])
+            if pb is None:
+                card = os.path.join(ART_DIR, game["id"], "card.png")
+                if os.path.exists(card):
+                    try:
+                        pb = GdkPixbuf.Pixbuf.new_from_file(card)
+                        self.pixbufs[game["id"]] = pb
+                    except GLib.Error:
+                        pb = None
+            if pb is not None:
+                image.set_from_pixbuf(pb)
             with self.art_lock:
-                self.art_queue.append((image, game))
+                self.art_queue.append((image, game, self.art_gen, pb is not None))
 
         def art_worker(self):
+            checked = set()             # games whose picture was looked at this time
             while not self.stop.is_set():
                 with self.art_lock:
                     job = self.art_queue.pop(0) if self.art_queue else None
                 if job is None:
-                    time.sleep(0.3)
+                    time.sleep(0.2)
                     continue
-                image, game = job
-                if not is_on(config().get("GAMES_ART_ONLINE"), default=True):
+                image, game, gen, shown = job
+                if shown and game["id"] in checked:
                     continue
+                checked.add(game["id"])
+                src = self.covers.get(game["id"])
+                if src is None:
+                    cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
+                    src = game_pictures(game, online=False).get("cover") or \
+                        (cached if os.path.exists(cached) else None)
+                if src is None and is_on(config().get("GAMES_ART_ONLINE"), default=True):
+                    try:
+                        src = libretro_art(game).get("cover")
+                    except OSError:
+                        src = None
+                if not src:
+                    continue
+                self.covers[game["id"]] = src
+                card = os.path.join(ART_DIR, game["id"], "card.png")
+                before = os.path.getmtime(card) if os.path.exists(card) else None
                 try:
-                    pics = libretro_art(game)
-                except OSError:
-                    pics = {}
-                if pics.get("cover"):
-                    self.covers[game["id"]] = pics["cover"]
-                    GLib.idle_add(self._show_cover, image, pics["cover"])
+                    card = card_picture(game, src)
+                except (OSError, GLib.Error):
+                    continue
+                if shown and before == os.path.getmtime(card):
+                    continue            # unchanged: what is on screen is right
+                try:
+                    pb = GdkPixbuf.Pixbuf.new_from_file(card)
+                except GLib.Error:
+                    continue
+                self.pixbufs[game["id"]] = pb
+                GLib.idle_add(self._show_cover, image, pb, gen)
 
-        def _show_cover(self, image, path):
-            try:
-                image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(path, 180, 270, True))
-            except GLib.Error:
-                pass
+        def _show_cover(self, image, pb, gen):
+            if gen == self.art_gen:
+                image.set_from_pixbuf(pb)
             return False
 
         # -- one game
@@ -4233,12 +4969,16 @@ def main(argv=None):
     p.add_argument("--art", action="store_true", help="fetch box art from libretro first")
     p.set_defaults(func=cmd_esde_sync)
     sub.add_parser("controllers").set_defaults(func=cmd_controllers)
+    sub.add_parser("emulator-folders").set_defaults(func=cmd_emulator_folders)
     p = sub.add_parser("pocket", help="Analogue Pocket saves to and from the NAS")
     p.add_argument("action", nargs="?", default="sync", choices=("sync", "watch"))
     p.add_argument("--card", help="the card's folder (default: every Pocket card mounted)")
     p.add_argument("--player")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_pocket)
+    p = sub.add_parser("open-emulator")
+    p.add_argument("launcher")
+    p.set_defaults(func=cmd_open_emulator)
     p = sub.add_parser("play-file")
     p.add_argument("file")
     p.set_defaults(func=cmd_play_file)

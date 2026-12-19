@@ -159,10 +159,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/loguefx/CachyOS_SteamOS/main
 
 That will:
 
-1. `sudo pacman -S --needed git steam gamescope sdl2 libpulse xorg-xprop tk`
+1. `sudo pacman -S --needed git steam gamescope sdl2 libpulse xorg-xprop tk python-gobject gtk3 python-pillow cifs-utils libnotify rsync`
 2. Clone this repo to `~/CachyOS_SteamOS` (or update it if it is already there)
-3. Run `./install.sh`, which copies the commands into `~/.local/bin`, enables
-   two user services, and walks you through choosing a display
+3. Run `./install.sh`, which checks for anything still missing (and offers to
+   install it), copies the commands into `~/.local/bin`, enables the user
+   services, walks you through choosing a display, and, if EmuDeck is
+   installed, asks whether to use it with Cachy Console: on yes, its emulators
+   run in console mode and each reads the games you download to this PC
+   (`~/Emulation/nas-games/<console>`)
 
 Root is used for pacman, and once more if you let it grant gamescope realtime
 scheduling. If you already have `paru` or `yay`, it will offer **libextest**
@@ -178,7 +182,8 @@ CACHY_CONSOLE_SRC=~/src/CachyOS_SteamOS bash <(curl -fsSL https://raw.githubuser
 ### Step by step
 
 ```bash
-sudo pacman -S --needed steam gamescope sdl2 libpulse xorg-xprop tk
+sudo pacman -S --needed steam gamescope sdl2 libpulse xorg-xprop tk \
+    python-gobject gtk3 python-pillow cifs-utils libnotify rsync
 # optional, AUR:  paru -S libextest-git
 git clone https://github.com/loguefx/CachyOS_SteamOS.git
 cd CachyOS_SteamOS

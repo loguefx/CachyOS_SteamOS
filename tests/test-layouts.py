@@ -66,6 +66,9 @@ write(SETTINGS_JSON, json.dumps({"automap": {"dolphin": True, "yuzu": True, "cem
                                  "other": 1}))
 
 dolphin, duck, ryu = (c.EMULATORS[k] for k in ("dolphin", "duckstation", "ryujinx"))
+# Never this PC's own programs: an emulator open on it must not change a test.
+REAL_RUNNING = c.running
+c.running = lambda emu, proc=None: False
 
 print("the controller part of a settings file")
 check("only the controller sections are taken",
@@ -195,7 +198,30 @@ check("no NAS, no sync", c.sync(""), None)
 print("\nthe emulator running")
 proc = os.path.join(HOME, "proc")
 write(os.path.join(proc, "77", "comm"), "dolphin-emu\n")
-check("seen", (c.running(dolphin, proc), c.running(duck, proc)), (True, False))
+check("seen", (REAL_RUNNING(dolphin, proc), REAL_RUNNING(duck, proc)), (True, False))
+
+print("\nEmuDeck's AutoMap handed over once")
+write(SETTINGS_SH, "autoMapCemu=true\nautoMapDolphin=true\nautoMapSwitch=true\n")
+write(SETTINGS_JSON, json.dumps({"automap": {"dolphin": True, "yuzu": True, "cemu": True}}))
+c.AUTOMAP_DONE = os.path.join(HOME, "automap-handed-over.json")
+real_installed, real_running = c.installed, c.running
+c.installed = lambda emu: True
+c.running = lambda emu: emu.key == "ryujinx"
+buttons = c.capture(dolphin)
+check("Dolphin's buttons kept, AutoMap off; Ryujinx open, so left for next time; "
+      "Cemu never opened, so left to AutoMap",
+      (c.hand_over_automap(), "autoMapDolphin=false" in read(SETTINGS_SH),
+       "autoMapSwitch=true" in read(SETTINGS_SH), "autoMapCemu=true" in read(SETTINGS_SH)),
+      (["Dolphin"], True, True, True))
+check("as the EmuDeck automatic layout", c.find_layout("dolphin", c.AUTOMAP_LAYOUT)["parts"],
+      buttons)
+check("Dolphin's buttons themselves untouched", c.capture(dolphin), buttons)
+c.running = lambda emu: False
+check("Ryujinx once it is closed", c.hand_over_automap(), ["Ryujinx"])
+c.set_automap(dolphin, True)
+check("AutoMap switched on again in the EmuDeck app stays on",
+      (c.hand_over_automap(), c.automap(dolphin)), ([], True))
+c.installed, c.running = real_installed, real_running
 
 shutil.rmtree(HOME, ignore_errors=True)
 print()

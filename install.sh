@@ -52,40 +52,65 @@ done
 
 say "== checking what you have =="
 
-missing=()
-for cmd in steam gamescope python3 pactl xprop; do
-    if have "$cmd"; then
-        printf '  %-12s yes\n' "$cmd"
+missing=()       # packages console mode cannot run without
+features=()      # packages a part of it needs (the Game Library, the NAS…)
+check() {        # check <label> <package> <required|feature> <test command…>
+    local label=$1 pkg=$2 kind=$3
+    shift 3
+    if "$@" >/dev/null 2>&1; then
+        printf '  %-22s yes\n' "$label"
+    elif [[ $kind == required ]]; then
+        printf '  %-22s MISSING\n' "$label"
+        missing+=("$pkg")
     else
-        printf '  %-12s MISSING\n' "$cmd"
-        missing+=("$cmd")
+        printf '  %-22s no\n' "$label"
+        features+=("$pkg")
     fi
-done
-
+}
+check steam steam required have steam
+check gamescope gamescope required have gamescope
+check python3 python required have python3
+check pactl libpulse required have pactl
+check xprop xorg-xprop required have xprop
 # SDL is loaded through ctypes rather than executed, so `have` cannot see it.
-if python3 -c 'import ctypes; ctypes.CDLL("libSDL2-2.0.so.0")' 2>/dev/null; then
-    printf '  %-12s yes\n' "sdl2"
-else
-    printf '  %-12s MISSING\n' "sdl2"
-    missing+=(sdl2)
+check sdl2 sdl2 required python3 -c 'import ctypes; ctypes.CDLL("libSDL2-2.0.so.0")'
+check "GTK (Game Library)" python-gobject feature \
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+check "gtk3" gtk3 feature python3 -c 'import ctypes; ctypes.CDLL("libgtk-3.so.0")'
+check "pillow (box art)" python-pillow feature python3 -c 'import PIL'
+check "cifs-utils (NAS)" cifs-utils feature have mount.cifs
+check "libnotify (Pocket)" libnotify feature have notify-send
+check "rsync (EmuDeck NAS)" rsync feature have rsync
+
+wanted=("${missing[@]}" "${features[@]}")
+if (( ${#wanted[@]} )); then
+    say
+    (( ${#missing[@]} )) && warn "missing: ${missing[*]}"
+    (( ${#features[@]} )) && say "  for the Game Library, the NAS, box art and the Pocket: ${features[*]}"
+    if have pacman; then
+        ask "  Install them now with sudo pacman? [Y/n] "
+        if [[ "${reply,,}" != n* ]]; then
+            sudo pacman -S --needed "${wanted[@]}" || warn "pacman did not finish"
+            missing=()
+            for pkg in "${wanted[@]}"; do
+                pacman -Q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+            done
+        fi
+    else
+        say "  install them with your package manager: ${wanted[*]}"
+    fi
 fi
 
-# Pillow only draws the library tiles, so its absence costs artwork rather
-# than a working install and it never joins the missing list.
-if python3 -c 'import PIL' 2>/dev/null; then
-    printf '  %-12s yes\n' "pillow"
-else
-    printf '  %-12s no (optional: pacman -S python-pillow, for library art)\n' "pillow"
-fi
-
-if (( ${#missing[@]} )); then
+# Only what console mode needs to start stops the install.
+required=()
+for pkg in "${missing[@]}"; do
+    case $pkg in
+        steam|gamescope|python|libpulse|xorg-xprop|sdl2) required+=("$pkg") ;;
+    esac
+done
+if (( ${#required[@]} )); then
     say
-    warn "missing: ${missing[*]}"
-    say "  install them with:"
-    say "    sudo pacman -S --needed gamescope sdl2 libpulse xorg-xprop"
-    say "  Steam comes from the same place if you do not have it:"
-    say "    sudo pacman -S steam"
-    say
+    warn "still missing: ${required[*]}"
     ask "Carry on anyway? [y/N] "
     [[ "${reply,,}" == y* ]] || exit 1
 fi
@@ -360,6 +385,25 @@ if (( WITH_SETUP )); then
     "$BIN_DIR/cachy-console" setup
 fi
 
+# EmuDeck found: asked, not assumed. On yes its emulators run in console mode
+# and each reads the games downloaded to this PC; on no they are left alone.
+EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
+if (( ! UPDATING )) && [[ -f "$EMUDECK_SETTINGS" ]]; then
+    say
+    say "== EmuDeck =="
+    say "  EmuDeck is installed. Cachy Console can use it: its emulators and ES-DE in"
+    say "  console mode, each emulator reading the games you download to this PC"
+    say "  (~/Emulation/nas-games/<console>), with your saves kept on a NAS if you add one."
+    ask "  Use EmuDeck with Cachy Console? [Y/n] "
+    if [[ "${reply,,}" == n* ]]; then
+        "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
+        say "  left alone; switch it on later in Cachy Console → Emulators."
+    else
+        "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
+        "$BIN_DIR/cachy-console-games" emulator-folders || true
+    fi
+fi
+
 # Not on an update: tiles someone removed, or declined in the setup guide,
 # must not come back every time a new version is installed.
 if (( ! UPDATING )); then
@@ -370,6 +414,9 @@ if (( ! UPDATING )); then
     "$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
 fi
 
+say
+say "Have a NAS with your games? Connect it in Cachy Console → Emulators → Connect a"
+say "NAS share, then download games from the Game Library tile in Steam."
 say
 say "Installed. Useful commands:"
     say "  cachy-console settings    open Cachy Console (pick or change the display)"

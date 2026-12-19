@@ -97,6 +97,11 @@ def connected_pads():
     return [names.get(k, k) for k in dict.fromkeys(kinds)], kinds
 
 
+def emudeck_installed():
+    home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.isfile(os.path.join(home, "EmuDeck", "settings.sh"))
+
+
 def build():
     """The assistant, ready to show; run() shows it, the tests walk it."""
     import gi
@@ -327,9 +332,21 @@ def build():
     hdr_initial = {"value": None}
     hdr = Gtk.CheckButton(label="Use HDR in console mode (the desktop stays SDR)")
     hdr_note = text(extras, "")
-    for widget in (steam_button, tiles, tray, hdr):
+    widgets = [steam_button, tiles, tray, hdr]
+    # EmuDeck found: asked, not assumed. Its emulators are only changed on yes.
+    emudeck = Gtk.CheckButton(
+        label="Use EmuDeck with Cachy Console: its emulators in console mode, each "
+              "reading the games you download to this PC")
+    emudeck.set_active(cs.is_active(config.get("EMUDECK", "on")))
+    emudeck.set_visible(emudeck_installed())
+    emudeck.set_no_show_all(not emudeck_installed())
+    widgets.append(emudeck)
+    for widget in widgets:
         extras.pack_start(widget, False, False, 0)
     extras.reorder_child(hdr_note, -1)
+    text(extras, "Have a NAS with your games? Connect it afterwards in the Cachy Console "
+                 "window (Emulators → Connect a NAS share) to download games and keep "
+                 "your saves there.", dim=True)
     text(extras, "Press Apply to save. Nothing is started yet.", dim=True)
 
     # -- 6. Done --
@@ -370,6 +387,8 @@ def build():
                    "TRAY_ICON": "on" if tray.get_active() else "off"}
         if answers["audio"]:
             updates["AUDIO_DEVICE"] = answers["audio"]
+        if emudeck_installed():
+            updates["EMUDECK"] = "on" if emudeck.get_active() else "off"
         # Only when the box was changed: "auto" someone chose stays "auto".
         if hdr.get_visible() and hdr.get_active() != hdr_initial["value"]:
             updates["HDR"] = "on" if hdr.get_active() else "off"
@@ -389,6 +408,11 @@ def build():
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=120)
                 result = (res.returncode, (res.stdout + res.stderr).strip())
+                if emudeck_installed() and emudeck.get_active():
+                    # EmuDeck's emulators pointed at this PC's games folders now.
+                    subprocess.run([os.path.join(HERE, "cachy-console-games"),
+                                    "emulator-folders"], stdin=subprocess.DEVNULL,
+                                   capture_output=True, timeout=120)
             except (OSError, subprocess.TimeoutExpired) as e:
                 result = (1, f"cachy-console first-run did not finish: {e}")
             GLib.idle_add(finished, *result)

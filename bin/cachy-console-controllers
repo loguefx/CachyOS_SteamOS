@@ -475,6 +475,42 @@ def set_automap(emu, on):
     return changed
 
 
+AUTOMAP_DONE = os.path.join(os.path.dirname(STATE_DIR), "automap-handed-over.json")
+AUTOMAP_LAYOUT = "EmuDeck automatic"
+
+
+def hand_over_automap():
+    """EmuDeck's AutoMap rewrites Dolphin's, Cemu's and Ryujinx's buttons each
+    time one starts, and says so in a popup when one is opened on its own. Once
+    per emulator, the buttons it last set are kept as a layout and AutoMap is
+    switched off, so the buttons stay as they were and can be changed. Done
+    only once: AutoMap switched on again in the EmuDeck app stays on.
+    Returns the emulators handed over."""
+    try:
+        with open(AUTOMAP_DONE) as fh:
+            done = set(json.load(fh))
+    except (OSError, ValueError, TypeError):
+        done = set()
+    moved = []
+    for emu in EMULATORS.values():
+        if not emu.automap or emu.key in done or automap(emu) is not True:
+            continue
+        if not installed(emu) or running(emu):
+            continue                    # tried again next time
+        parts = capture(emu)
+        if not parts:
+            continue                    # never opened: AutoMap sets it up first
+        if not find_layout(emu.key, AUTOMAP_LAYOUT):
+            store(emu.key, AUTOMAP_LAYOUT, parts)
+        set_automap(emu, False)
+        done.add(emu.key)
+        moved.append(emu.name)
+    if moved:
+        os.makedirs(os.path.dirname(AUTOMAP_DONE), exist_ok=True)
+        _write(AUTOMAP_DONE, json.dumps(sorted(done)))
+    return moved
+
+
 # ---- the emulator running ----------------------------------------------------------------
 
 def running(emu, proc="/proc"):

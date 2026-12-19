@@ -111,6 +111,8 @@ CFG = {
     "GAMES_IN_STEAM": "on",
     "GAMES_ART_ONLINE": "on",
     "GAMES_IN_ESDE": "on",
+    "GAMES_IN_EMULATORS": "on",
+    "EMUDECK_AUTOMAP": "off",
     "POCKET_SYNC": "on",
     "POCKET_PLAYER": "",
     "INSTRUMENTS": "on",
@@ -1271,6 +1273,10 @@ def gamescope_argv():
              "-u", "SDL_APP_ID", "-u", "SDL_VIDEO_X11_WMCLASS",
              "GDK_BACKEND=x11",
              "QT_QPA_PLATFORM=xcb",
+             # File dialogs inside the program's own window: a Flatpak
+             # emulator (Dolphin's Open) otherwise asks the desktop's portal,
+             # which draws the dialog on the desk instead of in gamescope.
+             "QT_NO_XDG_DESKTOP_PORTAL=1", "GTK_USE_PORTAL=0", "GDK_DEBUG=no-portals",
              "STEAM_MULTIPLE_XWAYLANDS=1"]
 
     # Proton hands games Steam Input's virtual pad as 28de:11ff, an id that
@@ -1564,7 +1570,8 @@ def start_emudeck():
 # again, and its Steam tiles -- written now because Steam is closed. Each step
 # gives up on a NAS that does not answer, so a NAS that is off costs seconds.
 def start_games():
-    if not CFG.get("GAMES_LIBRARY"):
+    # Without a NAS it still points EmuDeck's emulators at this PC's games folders.
+    if not CFG.get("GAMES_LIBRARY") and not emudeck_on():
         return
     helper = sibling(f"{NAME}-games")
     if not helper:
@@ -2486,6 +2493,11 @@ GAME_FIXES={GAME_FIXES}
 # save: sent there when a session ends, newer ones fetched when one starts
 # (EMUDECK_SAVES_TO, e.g. /mnt/nas/saves). Replaced saves are kept, dated.
 EMUDECK={EMUDECK}
+# EmuDeck's AutoMap rewrites Dolphin's, Cemu's and Ryujinx's buttons at each
+# start (and pops up a note saying they cannot be changed). off: switched off
+# once per emulator, its buttons kept as the "EmuDeck automatic" layout.
+# emudeck: left as the EmuDeck app sets it.
+EMUDECK_AUTOMAP={EMUDECK_AUTOMAP}
 EMUDECK_UPDATE_GAMES={EMUDECK_UPDATE_GAMES}
 EMUDECK_ROMS_FROM={EMUDECK_ROMS_FROM}
 EMUDECK_SAVES_TO={EMUDECK_SAVES_TO}
@@ -2514,6 +2526,10 @@ GAMES_ART_ONLINE={GAMES_ART_ONLINE}
 # ES-DE gets a "NAS Game Library" system with every game on the NAS; picking
 # one asks who is playing, copies it here with the save, and plays it.
 GAMES_IN_ESDE={GAMES_IN_ESDE}
+# Games downloaded from the NAS in each emulator's own game list (Dolphin, Cemu,
+# Ryujinx, DuckStation, PCSX2, Azahar, PPSSPP, RPCS3, RetroArch playlists),
+# played from this PC, never from the NAS.
+GAMES_IN_EMULATORS={GAMES_IN_EMULATORS}
 # Analogue Pocket: with its microSD card in this PC, each game's save on the
 # card and POCKET_PLAYER's save on the NAS are brought in step, the newer one
 # winning (Game Boy, GBC, GBA, NES, SNES, Master System, Game Gear).

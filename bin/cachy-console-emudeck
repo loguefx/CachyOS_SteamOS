@@ -179,7 +179,8 @@ def roms_signature(roms):
     return digest.hexdigest()
 
 
-def roms_changed(roms, stamp=ROMS_STAMP):
+def roms_changed(roms, stamp=None):
+    stamp = stamp or ROMS_STAMP
     try:
         with open(stamp) as fh:
             return fh.read().strip() != roms_signature(roms)
@@ -187,7 +188,8 @@ def roms_changed(roms, stamp=ROMS_STAMP):
         return True
 
 
-def write_stamp(roms, stamp=ROMS_STAMP):
+def write_stamp(roms, stamp=None):
+    stamp = stamp or ROMS_STAMP
     os.makedirs(os.path.dirname(stamp), exist_ok=True)
     tmp = stamp + ".new"
     with open(tmp, "w") as fh:
@@ -711,7 +713,26 @@ def cmd_before_session(args):
         name_esde_emulators()
     except Exception as exc:  # noqa: BLE001 -- a name is not worth a session
         warn(f"ES-DE emulator names not written: {exc}")
+    if (cfg.get("EMUDECK_AUTOMAP") or "off").strip().lower() != "emudeck":
+        try:
+            moved = load_tool("controllers").hand_over_automap()
+            if moved:
+                say("EmuDeck's AutoMap is off for " + ", ".join(moved) + "; their buttons "
+                    "are kept as the \"EmuDeck automatic\" layout.")
+        except Exception as exc:  # noqa: BLE001 -- buttons are not worth a session
+            warn(f"AutoMap left as it was: {exc}")
     return code
+
+
+def load_tool(name):
+    """Another of Cachy Console's tools, from beside this one, as a module."""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-{name}")
+    loader = importlib.machinery.SourceFileLoader(f"cc_{name}", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(f"cc_{name}", loader))
+    loader.exec_module(mod)
+    return mod
 
 
 def cmd_after_session(args):
