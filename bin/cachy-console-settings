@@ -298,7 +298,8 @@ ALL_SETTINGS = (
                 hint="One folder for every emulator's saves, sorted by console, then game, "
                      "then player: saves/snes/Super Metroid/Alex. Console folders already "
                      "there (psx, gamecube…) are used. Empty: the saves folder inside your "
-                     "games folder."),
+                     "games folder. Several drives: separate them with ; -- saves go on to "
+                     "the next when one is full."),
         Setting("GAMES_CACHE", "text", "Where downloaded games go on this PC", "",
                 hint="Games are copied here from the NAS to play, so they load fast: pick a "
                      "fast drive in this PC. Empty: ~/Emulation/nas-games"),

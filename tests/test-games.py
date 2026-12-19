@@ -16,6 +16,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import stat
 import struct
@@ -831,6 +832,16 @@ def test_esde():
     check("and still once after a second run",
           read(os.path.join(esde, "custom_systems", "es_systems.xml")).count("naslibrary</name>"), 1)
     systems = read(os.path.join(esde, "custom_systems", "es_systems.xml"))
+    snes_folder = g.safe_name(g.DISPLAY["snes"])
+    check("each console on ES-DE's first page too, with the theme's picture, once",
+          (systems.count("<name>nassnes</name>"), "<theme>snes</theme>" in systems,
+           f"%ROMPATH%/naslibrary/{snes_folder}</path>" in systems), (1, True, True))
+    sub = read(os.path.join(esde, "gamelists", "nassnes", "gamelist.xml"))
+    check("its own list of games, named as in the library",
+          ("<path>./Super Metroid.nasgame</path>" in sub, "<name>Super Metroid</name>" in sub,
+           "Controllers" not in sub), (True, True, True))
+    check("and the cover", os.path.isfile(os.path.join(media, "nassnes", "covers",
+                                                       "Super Metroid.png")), True)
     check("ES-DE's Emulators list taken over, once, asking which game first",
           (systems.count("<name>emulators</name>"),
            "'/opt/cc games' open-emulator %ROM%" in systems,
@@ -1946,6 +1957,257 @@ def test_full_nas_never_harms_a_save():
           (True, False))
 
 
+def test_real_save_folders():
+    print("save folders: the emulator's own settings win over EmuDeck's link")
+    conf = g.ctl.CONFIG_HOME
+    path = os.path.join(conf, "Cemu", "settings.xml")
+    old = read(path) if os.path.exists(path) else None
+    try:
+        write(path, "<content><mlc_path></mlc_path></content>")
+        check("Cemu without its own folder set: its default",
+              g.real_save_folder("cemu"),
+              os.path.realpath(os.path.join(HOME, ".local", "share", "Cemu", "mlc01", "usr",
+                                            "save")))
+        write(path, f"<content><mlc_path>{HOME}/mlc</mlc_path></content>")
+        check("set: that one, and it's where saves are looked for",
+              (g.real_save_folder("cemu"), g.save_roots("cemu")["saves"]),
+              (os.path.join(HOME, "mlc", "usr", "save"),) * 2)
+    finally:
+        if old is None:
+            os.unlink(path)
+        else:
+            write(path, old)
+    check("an emulator with no such setting goes by EmuDeck's links",
+          g.real_save_folder("dolphin"), None)
+
+
+def test_cut_off_files():
+    print("a game file cut off part way: found before it's copied or started")
+    import struct
+    d = os.path.join(HOME, "cutoff")
+    os.makedirs(d, exist_ok=True)
+    sector, usize = 0x8000, 0x8000 * 4
+    wux = struct.pack("<8sIIQQ", b"WUX0\x2e\xd0\x99\x10", sector, 0, usize, 0) + \
+        struct.pack("<4I", 0, 1, 2, 3)
+    whole = wux + b"\0" * (sector - len(wux)) + b"d" * (sector * 4)
+    with open(os.path.join(d, "Good.wux"), "wb") as fh:
+        fh.write(whole)
+    with open(os.path.join(d, "Cut.wux"), "wb") as fh:
+        fh.write(whole[:sector * 2])
+    check("a whole Wii U image is fine", g.file_problem(os.path.join(d, "Good.wux")), None)
+    check("a cut one is said, with how much is there",
+          g.file_problem(os.path.join(d, "Cut.wux")), "only 64 KB of 160 KB")
+    rvz = b"RVZ\x01" + b"\0" * 0x28 + struct.pack(">Q", 4096)
+    with open(os.path.join(d, "Cut.rvz"), "wb") as fh:
+        fh.write(rvz + b"\0" * 100)
+    check("RVZ too", g.file_problem(os.path.join(d, "Cut.rvz")) is not None, True)
+    fake_nsp(os.path.join(d, "Whole.nsp"), ["a.nca"])
+    check("an .nsp whose files are all there is fine",
+          g.file_problem(os.path.join(d, "Whole.nsp")), None)
+    with open(os.path.join(d, "Cut.zip"), "wb") as fh:
+        fh.write(b"PK\x03\x04" + b"\0" * 200)
+    check("a zip without its end", g.file_problem(os.path.join(d, "Cut.zip")),
+          "the end of the archive is missing")
+    check("a format that doesn't say its size is left alone", g.file_problem(__file__), None)
+    game = {"id": "cutgame", "title": "Cut Game", "system": "wiiu", "stem": "Cut",
+            "rel": "cutoff/Cut.wux", "files": ["Cut.wux"], "launch": "Cut.wux",
+            "size": os.path.getsize(os.path.join(d, "Cut.wux")), "root": HOME, "folder": False}
+    try:
+        g.copy_game(game)
+        copied = True
+    except g.GameFileProblem as exc:
+        copied = str(exc)
+    check("not copied, and why, in plain words",
+          isinstance(copied, str) and "incomplete" in copied and "Copy it to the NAS again"
+          in copied, True)
+    check("nothing left half there", os.path.exists(g.local_launch(game)), False)
+    state = g.load_state()
+    found = g.incomplete_games([game], state)
+    check("the Check tab lists it", [x["id"] for x, _w in found], ["cutgame"])
+    check("remembered by size and time",
+          state["file_checks"]["cutgame"]["why"] is not None, True)
+
+
+def test_controllers_matched():
+    print("controllers: an emulator set for a controller that isn't there gets the one that is")
+    vpad = lambda crc: {"name": "Steam Virtual Gamepad",
+                        "guid": f"0300{crc}de280000ff11000001000000"}
+    pads = [vpad("79f6"), vpad("f837"), {"name": "Xbox Series X Controller",
+                                          "guid": "03001234" "5e040000130b000017050000"}]
+    d = os.path.join(HOME, "padtest", "dolphin")
+    os.makedirs(d, exist_ok=True)
+    gc = "".join(f"[GCPad{i}]\nDevice = SDL/{i - 1}/Steam Deck Controller\n"
+                 f"Buttons/A = `Button E`\n" for i in range(1, 5))
+    write(os.path.join(d, "GCPadNew.ini"), gc)
+    write(os.path.join(d, "WiimoteNew.ini"),
+          "[Wiimote1]\nDevice = SDL/0/Steam Virtual Gamepad\nSource = 1\n"
+          "[Wiimote2]\nDevice = evdev/0/Keyboard\n"
+          "[BalanceBoard]\nDevice = XInput2/0/Virtual core pointer\n")
+    check("Dolphin: changed", g.fix_dolphin_pads(d, pads), True)
+    text = read(os.path.join(d, "GCPadNew.ini"))
+    check("each player its own pad, numbered as Dolphin numbers them",
+          re.findall(r"^Device = (.*)$", text, re.M),
+          ["SDL/0/Steam Virtual Gamepad", "SDL/1/Steam Virtual Gamepad",
+           "SDL/0/Xbox Series X Controller", "SDL/3/Steam Deck Controller"])
+    check("buttons left as they were", text.count("Buttons/A = `Button E`"), 4)
+    check("a pad that is there, and a keyboard, are left alone",
+          re.findall(r"^Device = (.*)$", read(os.path.join(d, "WiimoteNew.ini")), re.M),
+          ["SDL/0/Steam Virtual Gamepad", "evdev/0/Keyboard", "XInput2/0/Virtual core pointer"])
+    check("nothing to change: the file isn't written", g.fix_dolphin_pads(d, pads), False)
+
+    check("Ryujinx's id for an SDL pad", g.ryujinx_pad_id("030079f6de280000ff11000001000000", 1),
+          "1-00000003-28de-0000-ff11-000001000000")
+    rj = os.path.join(HOME, "padtest", "Config.json")
+    write(rj, json.dumps({"input_config": [
+        {"player_index": "Player1", "backend": "GamepadSDL3",
+         "id": "0-00000003-28de-0000-0413-000002006800", "name": "Steam Controller (0)"},
+        {"player_index": "Player2", "backend": "WindowKeyboard", "id": "0", "name": "Keyboard"},
+        {"player_index": "Player3", "backend": "GamepadSDL3", "id": "x", "name": "x"}]}))
+    g.fix_ryujinx_pads(rj, pads)
+    got = [(e["id"], e["name"]) for e in json.load(open(rj))["input_config"]]
+    check("Ryujinx: the hidden pad replaced, the keyboard kept, player 3 the Xbox pad", got,
+          [("0-00000003-28de-0000-ff11-000001000000", "Steam Virtual Gamepad (0)"),
+           ("0", "Keyboard"),
+           ("0-00000003-045e-0000-130b-000017050000", "Xbox Series X Controller (0)")])
+
+    cm = os.path.join(HOME, "padtest", "cemu")
+    os.makedirs(cm, exist_ok=True)
+    write(os.path.join(cm, "controller0.xml"),
+          "<emulated_controller><controller><api>SDLController</api>"
+          "<uuid>0_03002854de2800000413000002006800</uuid>"
+          "<display_name>Steam Controller</display_name></controller></emulated_controller>")
+    write(os.path.join(cm, "controller1.xml"),
+          "<controller><api>SDLController</api><uuid>0_0300f837de280000ff11000001000000</uuid>"
+          "<display_name>Steam Virtual Gamepad</display_name></controller>")
+    g.fix_cemu_pads(cm, pads)
+    check("Cemu: a missing pad replaced, one that is there kept",
+          [re.search(r"<uuid>(.*)</uuid>", read(os.path.join(cm, f"controller{i}.xml"))).group(1)
+           for i in (0, 1)],
+          ["0_030079f6de280000ff11000001000000", "0_0300f837de280000ff11000001000000"])
+
+    eden = os.path.join(HOME, "padtest", "qt-config.ini")
+    write(eden, "[Controls]\n"
+          'player_0_button_a="engine:sdl,port:0,guid:0300aaaa28de00000413000002006800,button:1"\n'
+          'player_1_button_a="engine:sdl,port:0,guid:0300f837de280000ff11000001000000,button:1"\n'
+          'player_2_button_a="engine:keyboard,code:65"\n')
+    g.fix_qt_pads(eden, pads, True)
+    check("Eden: per player, by guid and port",
+          re.findall(r"guid:([0-9a-f]+)", read(eden)),
+          ["030079f6de280000ff11000001000000", "0300f837de280000ff11000001000000"])
+    check("an emulator that goes by place is left alone (nothing to do)",
+          g.match_pads("pcsx2", pads=pads, log=lambda m: None), False)
+    check("SDL not there: nothing changed", g.match_pads("dolphin", pads=[], log=lambda m: None),
+          False)
+
+
+def test_nothing_to_send():
+    print("a game played without saving: nothing is written to the NAS")
+    game = snes()
+    before = os.path.exists(g.player_save_dir("Quiet", game))
+    sent = g.push_saves(game, "Quiet", "retroarch", {"saves": os.path.join(HOME, "nosaves")},
+                        set(), log=lambda m: None)
+    check("no save: nothing sent, nothing made on the NAS, nothing waiting",
+          (sent, before, os.path.exists(g.player_save_dir("Quiet", game)),
+           g.load_state()["games"][game["id"]]["pending"]), (set(), False, False, False))
+
+
+def test_saves_on_several_drives():
+    print("saves on several drives: a full drive moves a save on to the next")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    first = g.saves_root()
+    second = os.path.join(HOME, "nas2", "Game_Roms", "saves")
+    os.makedirs(second, exist_ok=True)
+    old_value = g.config().get("GAMES_SAVES", "")
+    g.set_config("GAMES_SAVES", f"{first};{second}")
+    try:
+        check("both drives listed, in order", g.saves_roots(), [first, second])
+        g.set_config("GAMES_SAVES", "")
+        check("a new drive's saves folder goes after the others",
+              (g.add_saves_folder(second), g.saves_roots(), g.add_saves_folder(second)),
+              (True, [first, second], False))
+        play(game, "Drive", save="new", fake="d-1")
+        check("a save starts on the first drive", g.save_home("Drive", game), first)
+        old_dir = g.player_save_dir("Drive", game)
+        real_copy = g.shutil.copy2
+
+        def full(src, dst, *a, **k):
+            if str(dst).startswith(first + "/"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy(src, dst, *a, **k)
+        g.shutil.copy2 = full
+        try:
+            code, out = play(game, "Drive", save="continue", fake="d-2")
+        finally:
+            g.shutil.copy2 = real_copy
+        check("the first drive full: the save went to the second",
+              g.save_home("Drive", game), second)
+        nas = os.path.join(g.save_files_dir("Drive", game, "retroarch"), "saves",
+                           game["stem"] + ".srm")
+        check("the new save is there", read(nas).endswith("d-2\n"), True)
+        check("its version follows on", g.read_save("Drive", game)["version"], 2)
+        check("its history came along",
+              os.path.isdir(os.path.join(g.player_save_dir("Drive", game), "history")), True)
+        check("nothing waits on this PC", g.load_state()["games"][game["id"]]["pending"], False)
+        check("the old folder is kept, out of sight",
+              (os.path.exists(old_dir),
+               any(n.startswith(".moved-Drive-") for n in os.listdir(os.path.dirname(old_dir)))),
+              (False, True))
+        check("no half copies anywhere",
+              [n for r in (first, second) for _h, _d, fs in os.walk(r) for n in fs
+               if n.endswith((".cc-new", ".cc-tmp"))], [])
+        play(game, "Drive", save="continue", fake="d-3")
+        check("and it stays on the second drive from then on",
+              (g.save_home("Drive", game), read(nas).endswith("d-3\n")), (second, True))
+        check("listed with the other saves",
+              any(who == "Drive" for who, _r in g.nas_saves(fresh=True)["players"].get(
+                  game["id"], [])), True)
+
+        print("every drive full: the save waits here, nothing harmed")
+        def all_full(src, dst, *a, **k):
+            if str(dst).startswith((first + "/", second + "/")):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy(src, dst, *a, **k)
+        before = read(nas)
+        g.shutil.copy2 = all_full
+        try:
+            play(game, "Drive", save="continue", fake="d-4")
+        finally:
+            g.shutil.copy2 = real_copy
+        check("the save is as it was", read(nas), before)
+        check("the new one waits on this PC", g.load_state()["games"][game["id"]]["pending"],
+              True)
+        quiet(g.cmd_send, argparse.Namespace())
+        check("room again: sent", read(nas).endswith("d-4\n"), True)
+
+        print("the shared players list moves on too")
+        real_write = g.write_json
+
+        def meta_full(path, data):
+            if str(path).startswith(first + "/"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(path, data)
+        names = g.load_players()
+        g.write_json = meta_full
+        try:
+            g.save_players(names + ["Newcomer"])
+        finally:
+            g.write_json = real_write
+        check("written on the second drive",
+              (g.meta_dir(), "Newcomer" in g.load_players()),
+              (os.path.join(second, g.META), True))
+    finally:
+        g.set_config("GAMES_SAVES", old_value)
+        # The rest of the tests use one drive: what moved comes back.
+        src = os.path.join(second, g.META)
+        if os.path.isdir(src):
+            shutil.rmtree(os.path.join(first, g.META), ignore_errors=True)
+            shutil.copytree(src, os.path.join(first, g.META))
+        shutil.rmtree(os.path.join(HOME, "nas2"), ignore_errors=True)
+
+
 def test_carry_on_and_coop():
     print("carry on where you stopped, on any device")
     game = snes()
@@ -2210,7 +2472,9 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_save_versions, test_room_and_tidy, test_download_queue, test_rom_ids,
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
-             test_switch_updates_dlc):
+             test_switch_updates_dlc, test_saves_on_several_drives,
+             test_nothing_to_send, test_controllers_matched, test_cut_off_files,
+             test_real_save_folders):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

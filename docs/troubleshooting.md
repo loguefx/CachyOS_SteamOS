@@ -280,3 +280,32 @@ in an Eco standby cannot be seen by the PC at all; set its standby to Active
 or Network. To wake the PC with a controller, its USB receiver has to be
 allowed to: `cat /sys/bus/usb/devices/*/power/wakeup` lists which are.
 
+
+## A controller does nothing in Dolphin, Ryujinx, Cemu, Eden or Azahar
+
+These emulators remember a controller by its name or id. Through Steam Input
+every controller (Steam Controller, DualSense, DualShock 4, Xbox) is a "Steam
+Virtual Gamepad"; EmuDeck's settings name a Steam Deck's controller; a pad set
+up on the desktop has its own name. A remembered controller that isn't there
+means no buttons at all. Each time a game starts from the Game Library, the
+controllers are listed the way the emulator will see them, and a player whose
+controller isn't among them gets the one in their place (player 1 the first,
+and so on). Button choices stay as they are, and so does a controller that is
+connected. The game's log says "Controllers set to the ones connected" when
+this happened. PCSX2, DuckStation, RetroArch, PPSSPP and RPCS3 go by place (or
+by Steam's own virtual pads) and need none of this.
+
+## A game crashes as it starts, or "can't launch the game path"
+
+Usually the game's file on the NAS was cut off while being copied (a NAS that
+filled up part way does this). `cachy-console-games check-files` lists every such
+file; copy those games to the NAS again. Cemu's log says "Failed to read hashed
+FST block" for a cut-off Wii U image.
+
+## A save never reaches the NAS
+
+Each emulator's saves are looked for where its own settings say (Cemu's
+mlc_path, RetroArch's savefile_directory, PCSX2's and DuckStation's memory card
+folders, Azahar's SD card, RPCS3's dev_hdd0), and where EmuDeck's links point
+otherwise. If an emulator was set to keep saves somewhere else, `cachy-console-games
+status` shows the folders it watches.

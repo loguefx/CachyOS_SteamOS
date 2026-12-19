@@ -453,6 +453,28 @@ questions. **Not now** opens the library and doesn't offer it again. Name each
 device with `GAMES_DEVICE_NAME` ("Living room TV"); otherwise its computer name
 is used (a Deck's is shown as "Steam Deck").
 
+**ES-DE.** Every game on the NAS is in ES-DE's **NAS Game Library**, a folder per
+console, and each console is also on ES-DE's first page with the theme's own
+picture for it (GameCube, Wii U, …): picking a game there copies it here and
+plays it, as the Game Library does.
+
+**A game file that was cut off.** A copy to a NAS that filled up part way leaves a
+file that looks fine but stops short; the game then can't be opened, or crashes
+when it reads past the end. Most game formats (Wii U .wux/.wud, Switch .nsp/.xci,
+3DS .3ds/.cia, GameCube/Wii .rvz/.gcz, .chd, .cso, PlayStation .iso, .7z and .zip)
+say in their header how big they are, so such a file is found before it is copied
+or started and said plainly ("only 2.3 GB of 2.7 GB -- copy it to the NAS
+again"); the Check tab lists them, and so does `cachy-console-games check-files`.
+
+**More than one drive.** When the NAS fills up, give the library and the saves
+another drive: make the same layout (a `Game_Roms` folder with console folders,
+and a `saves` folder) on another share and connect it with `cachy-console-games
+nas-add smb://nas/OtherShare/Game_Roms`. It uses the login of the share already
+set up on that NAS, adds the games folder to the library and the `saves` folder
+after the others. Games from every drive show together. A save whose drive is
+full moves on to the next drive with room, whole and checked first; if every
+drive is full, the save waits on this PC and is sent once there's room.
+
 **Switch updates and DLC.** Put a Switch game's update and DLC files anywhere
 in or under the Switch folder on the NAS (a "DLC" or "Updates" folder, or a
 folder per game). They're matched to the game by the title id in the file
