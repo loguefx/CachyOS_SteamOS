@@ -327,6 +327,12 @@ ALL_SETTINGS = (
                            "file name. cover.png, hero.png or logo.png beside a game on the "
                            "NAS always come first."),
     )),
+    ("achievements", "RetroAchievements", (
+        Setting("RETROACHIEVEMENTS", "bool", "Use RetroAchievements", "off",
+                hint="Optional. Your achievements in the Game Library's Achievements tab, "
+                     "and a popup over the game when you unlock one. Off: Cachy Console "
+                     "leaves achievements to the emulators."),
+    )),
     ("emulators", "Analogue Pocket", (
         Setting("POCKET_SYNC", "bool", "Sync saves when the Pocket's microSD card is put in",
                 "on", hint="Game Boy, GBC, GBA, NES, SNES, Master System and Game Gear: the "
@@ -350,7 +356,7 @@ ALL_SETTINGS = (
 # The window's tabs, in order. Each group of settings above names its tab.
 TABS = (("video", "Video"), ("audio", "Audio"), ("controllers", "Controllers"),
         ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"),
-        ("emulators", "Emulators"))
+        ("emulators", "Emulators"), ("achievements", "Achievements"))
 
 
 def groups_for(tab):
@@ -431,6 +437,67 @@ def save_all(values):
         except (OSError, subprocess.TimeoutExpired):
             pass
     return " Other settings saved; they apply the next time console mode starts."
+
+
+_RA = None
+
+
+def ra():
+    """The RetroAchievements helper, loaded when first needed."""
+    global _RA
+    if _RA is None:
+        ra_loader = importlib.machinery.SourceFileLoader(
+            "ccach", os.path.join(HERE, "cachy-console-achievements"))
+        _RA = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader("ccach", ra_loader))
+        ra_loader.exec_module(_RA)
+    return _RA
+
+
+RA_HINT = ("Your RetroAchievements username and Web API key: on retroachievements.org, "
+           "Settings > Keys. Save checks them with RetroAchievements and keeps them only "
+           "if they work. They are used to show your achievements; your password is "
+           "never asked for or kept.")
+RA_EMU_HINT = ("The emulators earn the achievements. Sign in once in RetroArch "
+               "(Settings > Achievements); Cachy Console then signs in Dolphin, PCSX2 and "
+               "PPSSPP for you. DuckStation asks once by itself.")
+RA_NAMES = (("retroarch", "RetroArch"), ("dolphin", "Dolphin"), ("pcsx2", "PCSX2"),
+            ("ppsspp", "PPSSPP"), ("duckstation", "DuckStation"))
+
+
+def ra_emulator_text(found):
+    parts = []
+    for key, label in RA_NAMES:
+        ok = found.get(key)
+        if ok is not None:
+            parts.append(f"{label} {'✓' if ok else '✗'}")
+    return "Signed in:  " + "   ".join(parts) if parts else "No emulators with achievements found."
+
+
+def save_achievements(on, was_on, user, key):
+    """What Save does on the Achievements tab: (ok, sentence). Runs off the
+    window's thread; it may ask RetroAchievements."""
+    helper = ra()
+    if not on:
+        if was_on:
+            helper.give_back_popups()
+            return True, "RetroAchievements off: the emulators show their own popups again."
+        return True, ""
+    user, key = user.strip(), "".join(key.split())
+    if not user or not key:
+        return False, "RetroAchievements: fill in your username and Web API key, then Save."
+    acct = helper.load_account()
+    if acct and acct["user"].lower() == user.lower() and acct["key"] == key:
+        helper.sync_emulators(log=lambda m: None)
+        return True, f"RetroAchievements: signed in as {acct['user']}."
+    try:
+        prof = helper.check_account(user, key)
+    except helper.RAError as exc:
+        return False, f"RetroAchievements: not saved. {exc}."
+    helper.save_account(prof.get("User") or user, key, prof)
+    helper.sync_emulators(log=lambda m: None)
+    return True, (f"RetroAchievements: signed in as {prof.get('User') or user} "
+                  f"({int(prof.get('TotalPoints') or 0):,} points). Saved.")
 
 
 def save_ha_token(token):
@@ -895,6 +962,8 @@ def run_gtk():
 
             self._settings(pages["tv"], "tv")
             self._settings(pages["emulators"], "emulators")
+            self._settings(pages["achievements"], "achievements")
+            self._achievements_rows(pages["achievements"])
 
             # Steam: the button, the client, Decky, the couch tiles.
             page = pages["steam"]
@@ -995,6 +1064,67 @@ def run_gtk():
 
             button.connect("clicked", clicked)
             refresh()
+
+        def _achievements_rows(self, page):
+            """Username and Web API key under the switch, checked on Save."""
+            self._hint(page, RA_HINT)
+            self.ra_user = Gtk.Entry()
+            self.ra_user.set_width_chars(26)
+            self.ra_key = Gtk.Entry()
+            self.ra_key.set_width_chars(26)
+            self.ra_key.set_visibility(False)
+            self._row(page, "Username", self.ra_user)
+            self._row(page, "Web API key", self.ra_key)
+            show = Gtk.CheckButton(label="Show key")
+            show.set_halign(Gtk.Align.END)
+            show.connect("toggled", lambda b: self.ra_key.set_visibility(b.get_active()))
+            page.pack_start(show, False, False, 0)
+            self.ra_result = Gtk.Label(xalign=0)
+            self.ra_result.set_line_wrap(True)
+            self.ra_result.set_max_width_chars(64)
+            page.pack_start(self.ra_result, False, False, 0)
+            self._heading(page, "Emulators")
+            self._hint(page, RA_EMU_HINT)
+            self.ra_emus = Gtk.Label(xalign=0)
+            self.ra_emus.set_line_wrap(True)
+            page.pack_start(self.ra_emus, False, False, 0)
+            switch = self.setting_widgets["RETROACHIEVEMENTS"][1]
+
+            def follow(*_):
+                for w in (self.ra_user, self.ra_key, show):
+                    w.set_sensitive(switch.get_active())
+            switch.connect("toggled", follow)
+            acct = ra().load_account()
+            if acct:
+                self.ra_user.set_text(acct["user"])
+                self.ra_key.set_text(acct["key"])
+            follow()
+            self.refresh_ra_emulators()
+
+        def refresh_ra_emulators(self):
+            in_background(lambda: ra_emulator_text(ra().status()),
+                          self.ra_emus.set_text, GLib.idle_add)
+
+        def apply_achievements(self, on, was_on):
+            user, key = self.ra_user.get_text(), self.ra_key.get_text()
+            if on and user.strip() and key.strip():
+                self.ra_result.set_text("Checking with RetroAchievements…")
+
+            def done(result):
+                ok, text = result
+                self.ra_result.set_markup(
+                    f"<b>{'✓' if ok else '✗'}</b>  {GLib.markup_escape_text(text)}"
+                    if text else "")
+                if text:
+                    self.status.set_text((self.status.get_text() + "  " + text).strip())
+                self.refresh_ra_emulators()
+
+            def work():
+                try:
+                    return save_achievements(on, was_on, user, key)
+                except OSError as exc:
+                    return False, f"RetroAchievements: not saved ({exc})."
+            in_background(work, done, GLib.idle_add)
 
         def _ha_token_row(self, box, entry):
             """Show / Save token, under the token box.
@@ -1627,6 +1757,7 @@ def run_gtk():
                 else:
                     values[key] = widget.get_text()
             emudeck_before = (load_all().get("EMUDECK") or "").strip().lower()
+            ra_was_on = before.get("RETROACHIEVEMENTS") == "on"
             others = save_all(values)
             applied = False
             if audio and console_running():
@@ -1638,6 +1769,7 @@ def run_gtk():
                                  + hidden + others)
             if values.get("EMUDECK") == "on" and emudeck_before != "on":
                 self.integrate_emudeck(True)
+            self.apply_achievements(values.get("RETROACHIEVEMENTS") == "on", ra_was_on)
 
         def integrate_emudeck(self, on):
             """EmuDeck set up (or left alone) by cachy-console-games, off this thread."""

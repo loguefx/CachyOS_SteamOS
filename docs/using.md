@@ -666,6 +666,30 @@ it is. You get:
 GTK for Python (`python-gobject`) is needed for the screens; the installer and
 `cachy-console-games health` say if it is missing. Not tried on a real Deck yet.
 
+#### RetroAchievements
+
+Optional, and off until you turn it on. With it on, the Game Library has an
+**Achievements** tab (your games, how far you are in each, and every
+achievement with its badge), and a popup shows over the game the moment you
+unlock one, with its name, description and points.
+
+1. **Cachy Console → Achievements**: tick **Use RetroAchievements**, fill in your
+   RetroAchievements username and **Web API key** (on retroachievements.org,
+   Settings → Keys), and press **Save**. It checks them with RetroAchievements
+   and says whether they worked; they're kept (readable only by you) only if
+   they did. Your password is never asked for or kept.
+2. **Sign in once in RetroArch** (Settings → Achievements). Cachy Console takes
+   that sign-in to Dolphin, PCSX2 and PPSSPP and turns achievements on in each;
+   DuckStation asks you to sign in once by itself. The Achievements tab in
+   Settings shows which emulators are signed in.
+
+The emulators earn the achievements themselves, as RetroAchievements asks; Cachy
+Console only reads your progress. Its popup replaces the emulators' own, so you
+don't see two; turn RetroAchievements off and theirs come back.
+
+From a terminal: `cachy-console-achievements status`, `sync`, `recent`, or
+`popup "Test"` to see the popup.
+
 #### Analogue Pocket
 
 Put the Pocket's microSD card in this PC and its saves are synced with the NAS

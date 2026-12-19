@@ -58,6 +58,7 @@ running, in which case that waits until you leave it.
 | `GAMES_IN_ESDE` | `on` | A "NAS Game Library" system in ES-DE: pick a game to copy it here with your save and play it |
 | `GAMES_IN_EMULATORS` | `on` | Games downloaded from the NAS listed in each emulator's own game list (Dolphin, Cemu, Ryujinx, DuckStation, PCSX2, Azahar, PPSSPP, RPCS3, RetroArch playlists), played from this PC, never from the NAS. Folders you added yourself are never touched |
 | `EMUDECK_AUTOMAP` | `off` | `off`: EmuDeck's AutoMap is switched off once per emulator (Dolphin, Cemu, Ryujinx), its buttons kept as the "EmuDeck automatic" layout, so they can be changed and its popup goes. `emudeck`: left as the EmuDeck app sets it |
+| `RETROACHIEVEMENTS` | `off` | The Game Library's Achievements tab and a popup over the game when one unlocks; the account is set on the Achievements tab of the settings window (kept in `~/.config/cachy-console/retroachievements.json`, readable only by you) |
 | `POCKET_SYNC` | `on` | An Analogue Pocket's microSD card going in syncs its saves (GB, GBC, GBA, NES, SNES, Master System, Game Gear) with the NAS, the newer winning |
 | `POCKET_PLAYER` | empty | Whose saves the Pocket has; empty means the only player, else the last who played |
 | `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch). See them with `cachy-console compat` |

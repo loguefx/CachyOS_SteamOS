@@ -2484,6 +2484,110 @@ def test_gtk_versions():
           out[-1] if out else "", "ok")
 
 
+def test_library_screen_and_achievements():
+    print("the Library draws a long list a batch at a time, and says what is selected")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    first, batch = g.GRID_FIRST, g.GRID_BATCH
+    orig_config, orig = g.config, {k: getattr(g.ach, k) for k in (
+        "load_account", "profile", "recent_games", "game_progress", "image")}
+    g.GRID_FIRST, g.GRID_BATCH = 2, 2
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+    try:
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        seen["tabs off"] = [t[0] for t in st.tabs()]
+        g.config = lambda: {**orig_config(), "RETROACHIEVEMENTS": "on"}
+        g.ach.load_account = lambda: {"user": "Player1", "key": "k"}
+        g.ach.image = lambda url: ""
+        g.ach.profile = lambda acct: {"User": "Player1", "TotalPoints": 1500}
+        g.ach.recent_games = lambda acct: [{"GameID": 9, "Title": "Fake Quest",
+                                            "ConsoleName": "SNES", "NumPossibleAchievements": 10,
+                                            "NumAchieved": 3, "ScoreAchieved": 25,
+                                            "PossibleScore": 100}]
+        g.ach.game_progress = lambda acct, gid: {"Title": "Fake Quest", "ConsoleName": "SNES",
+                                                 "List": [
+            {"ID": 1, "Title": "First Steps", "Description": "Start", "Points": 5,
+             "BadgeName": "1", "DateEarned": "2026-12-19 10:00:00"},
+            {"ID": 2, "Title": "Boss Down", "Description": "Win", "Points": 20,
+             "BadgeName": "2"}]}
+        seen["tabs on"] = [t[0] for t in st.tabs()]
+
+        def go():
+            st.win.show_all()
+            st.tab = 1
+            st.show_grid(keep=False)
+            seen["cards at once"] = len(st.flow.get_children())
+            seen["all"] = len(st.tabs()[1][1])
+            GLib.timeout_add(800, grid_done)
+            return False
+
+        def grid_done():
+            seen["cards later"] = len(st.flow.get_children())
+            seen["details"] = (st.detail_title.get_text(),
+                               st.card_title(st.flow.get_selected_children()[0].game))
+            st.tab = [t[0] for t in st.tabs()].index("Achievements")
+            st.show_grid(keep=False)
+            GLib.timeout_add(300, ach_wait)
+            return False
+
+        def ach_wait():
+            if getattr(st, "ach_games", None) is None:
+                return True
+            seen["games page"] = texts(st.win)
+            st.handlers["a"]()
+            GLib.timeout_add(300, game_wait)
+            return False
+
+        def game_wait():
+            words = texts(st.win)
+            if "Boss Down" not in words:
+                return True
+            seen["game page"] = words
+            st.handlers["b"]()
+            seen["back"] = st.tab_is("Achievements")
+            seen["finished"] = True
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(go)
+        # Another test's leftover timer may stop the loop: go on until done.
+        deadline = time.time() + 30
+        while not seen.get("finished") and time.time() < deadline:
+            GLib.timeout_add(1000, Gtk.main_quit)
+            Gtk.main()
+    finally:
+        g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
+        for k, v in orig.items():
+            setattr(g.ach, k, v)
+    check("no Achievements tab while it's off, one when on",
+          ("Achievements" in seen["tabs off"], "Achievements" in seen["tabs on"]), (False, True))
+    check("a few cards at once, the rest soon after",
+          (seen.get("cards at once"), seen.get("cards later")),
+          (min(2, seen.get("all", 0)), seen.get("all")))
+    d = seen.get("details", ("", "x"))
+    check("the bar says which game is selected", d[0], d[1])
+    gp = seen.get("games page", [])
+    check("your games with their progress",
+          ("Fake Quest" in gp, any("3 of 10 achievements" in t for t in gp), "Player1" in gp),
+          (True, True, True))
+    gm = seen.get("game page", [])
+    check("a game's achievements, unlocked first, with the date",
+          (gm.index("First Steps") < gm.index("Boss Down") if "First Steps" in gm else None,
+           "Unlocked 2026-12-19" in gm, any("1 of 2 unlocked" in t for t in gm)),
+          (True, True, True))
+    check("Ⓑ back to the list", seen.get("back"), True)
+
+
 for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
@@ -2497,7 +2601,7 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
              test_nothing_to_send, test_controllers_matched, test_cut_off_files,
-             test_real_save_folders):
+             test_real_save_folders, test_library_screen_and_achievements):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

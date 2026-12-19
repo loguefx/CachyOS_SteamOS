@@ -111,6 +111,7 @@ if (( GAMES_ONLY )); then
     mkdir -p "$BIN_DIR" "$LIB_DIR"
     for tool in cachy-console-games cachy-console-emudeck cachy-console-shortcut \
                 cachy-console-controllers cachy-console-art cachy-console-pads \
+                cachy-console-achievements \
                 cachy-console-display; do
         install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
         printf '  %s -> %s\n' "$tool" "$BIN_DIR"
@@ -252,7 +253,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
-            cachy-console-games cachy-console-controllers; do
+            cachy-console-games cachy-console-controllers cachy-console-achievements; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done

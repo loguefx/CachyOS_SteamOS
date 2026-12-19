@@ -87,6 +87,7 @@ def _load(module, filename):
 emudeck = _load("cc_emudeck", f"{NAME}-emudeck")
 shortcut = _load("cc_shortcut", f"{NAME}-shortcut")
 ctl = _load("cc_controllers", f"{NAME}-controllers")
+ach = _load("cc_achievements", f"{NAME}-achievements")
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
@@ -124,6 +125,16 @@ def config():
 
 def is_on(value, default=False):
     return emudeck.is_on(value, default)
+
+
+# Emulators that earn RetroAchievements with the sign-in Cachy Console gives them.
+RA_EMULATORS = ("retroarch", "dolphin", "pcsx2", "ppsspp", "duckstation")
+
+
+def achievements_on(cfg=None):
+    """RetroAchievements switched on in Settings, with an account that works."""
+    cfg = config() if cfg is None else cfg
+    return is_on(cfg.get("RETROACHIEVEMENTS"), False) and bool(ach.load_account())
 
 
 def expand(value):
@@ -1337,6 +1348,8 @@ def libretro_art(game):
 
 
 CARD_SIZE = (180, 270)
+GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
+GRID_BATCH = 36        # then this many each time GTK is idle
 
 
 def card_picture(game, src):
@@ -3538,10 +3551,19 @@ class Session:
         except (OSError, ValueError) as exc:
             self.log(f"The game's own buttons could not be put in place: {exc}")
         match_pads(self.emu, {**os.environ, **env}, log=self.log)
+        popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
+        if popups:
+            try:
+                ach.sync_emulators(log=lambda m: None)
+            except Exception as exc:  # noqa: BLE001 -- achievements never stop a game
+                self.log(f"Achievements not set up in the emulator: {exc}")
         self.log("Starting: " + " ".join(shlex.quote(a) for a in argv))
         started = time.time()
         try:
-            code = subprocess.call(argv, env={**os.environ, **env})
+            proc = subprocess.Popen(argv, env={**os.environ, **env})
+            if popups:
+                ach.start_watch(proc.pid, log=self.log)
+            code = proc.wait()
         finally:
             if buttons:
                 try:
@@ -6921,7 +6943,8 @@ def gamepad_actions(nodes, emit, stop, source=None):
 
 
 CSS = b"""
-window { background-color: #0e1116; }
+window { background-color: #0e1116;
+         background-image: linear-gradient(180deg, #141a23 0%, #0b0e13 100%); }
 .title { font-size: 34px; font-weight: bold; color: #ffffff; }
 .subtitle { font-size: 20px; color: #9aa4b2; }
 .hint { font-size: 18px; color: #9aa4b2; }
@@ -6947,19 +6970,40 @@ row:selected .save-yes, row:focus .save-yes { color: #ffffff; }
 progressbar trough { min-height: 18px; border-radius: 9px; }
 progressbar progress { min-height: 18px; border-radius: 9px; background-color: #1f6feb; }
 entry { font-size: 24px; padding: 10px; }
-.tab { font-size: 20px; color: #9aa4b2; padding: 6px 16px; border-radius: 18px; }
-.tab-on { font-size: 20px; color: #ffffff; padding: 6px 16px; border-radius: 18px;
+.tab { font-size: 20px; color: #9aa4b2; padding: 6px 18px; border-radius: 18px; }
+.tab-on { font-size: 20px; color: #ffffff; padding: 6px 18px; border-radius: 18px;
           background-color: #1f6feb; }
 flowbox { background-color: transparent; }
-flowboxchild { padding: 10px; border-radius: 12px; background-color: transparent; }
-flowboxchild:selected, flowboxchild:focus { background-color: #1f6feb; }
-.card-title { font-size: 16px; color: #ffffff; }
-.card-badge { font-size: 13px; color: #7ee787; }
-.cover { background-color: #161b22; border-radius: 8px; }
+flowboxchild { padding: 12px; border-radius: 14px; background-color: transparent; }
+flowboxchild:selected, flowboxchild:focus { background-color: rgba(255, 255, 255, 0.06); }
+.card-title { font-size: 16px; color: #c9d1d9; }
+flowboxchild:selected .card-title, flowboxchild:focus .card-title { color: #ffffff;
+                                                                     font-weight: bold; }
+.card-badge { font-size: 13px; color: #8b949e; padding: 1px 10px; border-radius: 10px; }
+.card-here { color: #0d1117; background-color: #3fb950; font-weight: bold; }
+.cover { background-color: #161b22; border-radius: 10px; border: 3px solid transparent; }
+flowboxchild:selected .cover, flowboxchild:focus .cover {
+    border-color: #ffffff; box-shadow: 0 0 22px rgba(88, 166, 255, 0.55); }
+.details { background-color: rgba(22, 27, 34, 0.92); border-radius: 14px;
+           padding: 14px 24px; border: 1px solid rgba(255, 255, 255, 0.06); }
+.details-title { font-size: 24px; font-weight: bold; color: #ffffff; }
+.details-facts { font-size: 17px; color: #9aa4b2; }
+.top-pill { font-size: 18px; color: #ffd25a; padding: 8px 18px; border-radius: 20px;
+            background-color: rgba(255, 210, 90, 0.10); }
 .cover-text { font-size: 18px; color: #c9d1d9; }
 .game-title { font-size: 40px; font-weight: bold; color: #ffffff; }
 .facts { font-size: 20px; color: #c9d1d9; }
 .saves { font-size: 18px; color: #9aa4b2; }
+.ach-user { font-size: 28px; font-weight: bold; color: #ffffff; }
+.ach-badge { border-radius: 8px; }
+.ach-locked { font-size: 24px; color: #8b949e; }
+.ach-points { font-size: 22px; font-weight: bold; color: #ffd25a; min-width: 48px; }
+.ach-mastered { font-size: 18px; font-weight: bold; color: #ffd25a; }
+.ach-bar trough { min-height: 8px; border-radius: 4px; }
+.ach-bar trough { background-image: none; background-color: rgba(255, 255, 255, 0.10);
+                 border: none; }
+.ach-bar progress { min-height: 8px; border-radius: 4px; background-color: #ffd25a;
+                   background-image: none; border: none; }
 """
 
 
@@ -7928,6 +7972,8 @@ def ui_classes():
             self.pixbufs = {}           # game id -> its card picture, decoded once
             self.art_queue = []
             self.art_lock = threading.Lock()
+            self.art_wake = threading.Event()
+            self.pending_cards = []
             self.art_gen = 0            # a redrawn grid: pictures for the old one dropped
             self.selected = None
             self.queue = []             # downloads waiting: {game, session, player, choice}
@@ -7957,6 +8003,8 @@ def ui_classes():
             report = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
             if report:
                 out.append(("Not recognised", report))
+            if achievements_on():
+                out.append(("Achievements", getattr(self, "ach_games", None) or []))
             checks = getattr(self, "checks", None)
             out.append(("Check", [c for c in checks if c["level"] != "ok"]
                         if checks is not None else []))
@@ -7979,6 +8027,7 @@ def ui_classes():
             GLib.timeout_add_seconds(LIBRARY_LOOK_EVERY, self.look_for_new_games)
             threading.Thread(target=self.read_saves, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
+            threading.Thread(target=self.warm_covers, daemon=True).start()
             threading.Thread(target=self.tidy_tiles, daemon=True).start()
 
         def look_for_new_games(self):
@@ -8245,6 +8294,185 @@ def ui_classes():
             self.checks = None
             self.show_grid()
 
+        # -- RetroAchievements: your games, then one game's achievements
+        def achievements_page(self, scroll):
+            games = getattr(self, "ach_games", None)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            scroll.add(inner)
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit)
+            if games is None:
+                self.label(getattr(self, "ach_error", "") or
+                           "Asking RetroAchievements for your games…", "facts", inner)
+                if not getattr(self, "ach_loading", False):
+                    self.ach_loading = True
+                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
+                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+                self.win.show_all()
+                return
+            prof = getattr(self, "ach_profile", None) or {}
+            head = Gtk.Box(spacing=18)
+            pic = prof.get("pic_path", "")
+            if pic:
+                head.pack_start(self.ach_picture(pic, 64), False, False, 0)
+            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            who.set_valign(Gtk.Align.CENTER)
+            self.label(prof.get("User") or ach.load_account()["user"], "ach-user", who)
+            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
+                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
+            head.pack_start(who, True, True, 0)
+            inner.pack_start(head, False, False, 0)
+            if not games:
+                self.label("No games with achievements played yet. Play one in RetroArch, "
+                           "Dolphin, PCSX2, PPSSPP or DuckStation and it shows here.",
+                           "facts", inner)
+            self.list = Gtk.ListBox()
+            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.list.connect("row-activated", lambda lb, row: row.callback())
+            for g in games:
+                total = int(g.get("NumPossibleAchievements") or 0)
+                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
+                row = Gtk.ListBoxRow()
+                row.callback = lambda g=g: self.open_achievement_game(g)
+                box = Gtk.Box(spacing=18)
+                if g.get("icon_path"):
+                    box.pack_start(self.ach_picture(g["icon_path"], 64), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                text.set_valign(Gtk.Align.CENTER)
+                self.label(g.get("Title", ""), "choice", text, wrap=False)
+                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements  ·  "
+                           f"{int(g.get('ScoreAchieved') or 0)} of "
+                           f"{int(g.get('PossibleScore') or 0)} points", "detail", text)
+                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
+                bar.get_style_context().add_class("ach-bar")
+                text.pack_start(bar, False, False, 0)
+                box.pack_start(text, True, True, 0)
+                if total and got == total:
+                    done = Gtk.Label(label="★ Mastered")
+                    done.get_style_context().add_class("ach-mastered")
+                    box.pack_end(done, False, False, 0)
+                row.add(box)
+                self.list.add(row)
+            inner.pack_start(self.list, False, False, 0)
+            self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            self.label("Ⓐ see achievements    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.win.show_all()
+            row = self.list.get_row_at_index(0)
+            if row:
+                self.list.select_row(row)
+                row.grab_focus()
+
+        def ach_picture(self, path, size):
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file_at_scale(path, size, size, True)
+            except GLib.Error:
+                return Gtk.Box()
+            img = Gtk.Image.new_from_pixbuf(pb)
+            img.get_style_context().add_class("ach-badge")
+            return img
+
+        def load_achievement_games(self):
+            acct = ach.load_account()
+            try:
+                prof = ach.profile(acct)
+                prof["pic_path"] = ach.image(ach.media_url(prof.get("UserPic")))
+                games = ach.recent_games(acct)
+                for g in games:
+                    g["icon_path"] = ach.image(ach.media_url(g.get("ImageIcon")))
+                err = ""
+            except ach.RAError as exc:
+                prof, games, err = None, None, str(exc)
+
+            def done():
+                self.ach_loading = False
+                self.ach_profile, self.ach_error = prof, err
+                if games is not None:
+                    self.ach_games = games
+                if self.tab_is("Achievements") and self.flow is None and \
+                        not getattr(self, "ach_open", None):
+                    self.show_grid()
+                return False
+            GLib.idle_add(done)
+
+        def ach_back(self):
+            self.ach_open = None
+            self.show_grid()
+
+        def open_achievement_game(self, g):
+            self.ach_open = g
+            self.page(g.get("Title", ""), f"{g.get('ConsoleName', '')}  ·  loading achievements…",
+                      "Ⓑ back")
+            self.handlers["b"] = self.ach_back
+            self.finish_page()
+
+            def work():
+                try:
+                    data = ach.game_progress(ach.load_account(), g["GameID"])
+                    for a in data["List"] if data else []:
+                        earned = bool(a.get("DateEarned") or a.get("DateEarnedHardcore"))
+                        a["badge_path"] = ach.image(ach.badge_url(a.get("BadgeName"),
+                                                                  locked=not earned))
+                    err = ""
+                except ach.RAError as exc:
+                    data, err = None, str(exc)
+                GLib.idle_add(lambda: self.ach_open is g and
+                              self.achievement_game_page(g, data, err) and False)
+            threading.Thread(target=work, daemon=True).start()
+
+        def achievement_game_page(self, g, data, err):
+            if not data:
+                self.message(g.get("Title", ""), err or "RetroAchievements has nothing for this "
+                             "game.", 1, self.ach_back)
+                return
+            achs = data["List"]
+            got = [a for a in achs if a.get("DateEarned") or a.get("DateEarnedHardcore")]
+            points = sum(int(a.get("Points") or 0) for a in got)
+            total = sum(int(a.get("Points") or 0) for a in achs)
+            self.page(data.get("Title") or g.get("Title", ""),
+                      f"{data.get('ConsoleName', '')}  ·  {len(got)} of {len(achs)} unlocked  ·  "
+                      f"{points} of {total} points", "Ⓑ back")
+            bar = Gtk.ProgressBar(fraction=len(got) / len(achs) if achs else 0)
+            bar.get_style_context().add_class("ach-bar")
+            self.box.pack_start(bar, False, False, 0)
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            scroll.set_min_content_height(560)
+            self.list = Gtk.ListBox()
+            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            # Unlocked first, newest at the top; then the rest in the game's order.
+            order = sorted(got, key=lambda a: a.get("DateEarnedHardcore") or
+                           a.get("DateEarned") or "", reverse=True) + \
+                [a for a in achs if a not in got]
+            for a in order:
+                earned = a.get("DateEarnedHardcore") or a.get("DateEarned")
+                row = Gtk.ListBoxRow()
+                row.callback = lambda: None
+                box = Gtk.Box(spacing=18)
+                if a.get("badge_path"):
+                    box.pack_start(self.ach_picture(a["badge_path"], 64), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
+                text.set_valign(Gtk.Align.CENTER)
+                self.label(a.get("Title", ""), "choice" if earned else "ach-locked", text,
+                           wrap=False)
+                self.label(a.get("Description", ""), "detail", text)
+                if earned:
+                    self.label("Unlocked " + earned[:10] +
+                               ("  ·  hardcore" if a.get("DateEarnedHardcore") else ""),
+                               "save-yes", text)
+                box.pack_start(text, True, True, 0)
+                pts = Gtk.Label(label=f"{a.get('Points', 0)}")
+                pts.get_style_context().add_class("ach-points")
+                box.pack_end(pts, False, False, 0)
+                row.add(box)
+                self.list.add(row)
+            scroll.add(self.list)
+            self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.box.pack_start(scroll, True, True, 0)
+            self.handlers["b"] = self.ach_back
+            self.finish_page()
+
         def run_fix(self, check):
             label, argv = check["fix"]
             self.page(f"{label}…", check["what"])
@@ -8354,9 +8582,20 @@ def ui_classes():
                 self.art_gen += 1
             self.clear(wide=True)
             here = len(tabs[0][1])
-            self.label("Game Library", "title")
+            top = Gtk.Box(spacing=24)
+            heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            top.pack_start(heading, True, True, 0)
+            self.label("Game Library", "title", heading)
             self.status_label = self.label(f"{len(self.games)} games on your NAS  ·  {here} on this "
-                                           "PC", "subtitle")
+                                           "PC", "subtitle", heading)
+            prof = getattr(self, "ach_profile", None)
+            if prof and achievements_on():
+                pts = Gtk.Label(label=f"🏆  {prof.get('User', '')}  ·  "
+                                      f"{int(prof.get('TotalPoints') or 0):,} points")
+                pts.get_style_context().add_class("top-pill")
+                pts.set_valign(Gtk.Align.CENTER)
+                top.pack_end(pts, False, False, 0)
+            self.box.pack_start(top, False, False, 0)
             self.status_label.base = self.status_label.get_text()
             self.badges = {}
             note = self.dl_text() or getattr(self, "ready_note", "")
@@ -8366,7 +8605,9 @@ def ui_classes():
             active = None
             for i, (tname, titems) in enumerate(tabs):
                 # The count in brackets: "PlayStation 6" read as a console.
-                lab = Gtk.Label(label=f"{tname} ({len(titems)})")
+                lab = Gtk.Label()
+                lab.set_markup(f"{GLib.markup_escape_text(tname)} "
+                               f"<span alpha='55%'>({len(titems)})</span>")
                 lab.get_style_context().add_class("tab-on" if i == self.tab else "tab")
                 strip.pack_start(lab, False, False, 0)
                 if i == self.tab:
@@ -8379,7 +8620,8 @@ def ui_classes():
                     a = active.get_allocation()
                     scroll_tabs.get_hadjustment().clamp_page(a.x - 40, a.x + a.width + 40)
             strip.connect("size-allocate", reveal)
-            scroll_tabs.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+            # Scrolls with the selection, without a bar drawn over the names.
+            scroll_tabs.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
             scroll_tabs.add(strip)
             scroll_tabs.set_min_content_height(48)
             self.box.pack_start(scroll_tabs, False, False, 0)
@@ -8399,6 +8641,10 @@ def ui_classes():
                 self.flow = None
                 scroll.destroy()
                 self.check_page()
+                return False
+            if name == "Achievements":
+                self.flow = None
+                self.achievements_page(scroll)
                 return False
             if name == "Not recognised":
                 self.flow = None
@@ -8422,36 +8668,41 @@ def ui_classes():
             self.flow.set_valign(Gtk.Align.START)
             self.flow.connect("child-activated", lambda fb, child: self.open_game(child.game))
             state = load_state()
-            first = None
-            for g in items:
-                child = Gtk.FlowBoxChild()
-                child.game = g
-                card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                image = Gtk.Image()
-                image.set_size_request(180, 270)
-                image.get_style_context().add_class("cover")
-                card.pack_start(image, False, False, 0)
-                t = Gtk.Label(label=self.card_title(g), xalign=0.5)
-                t.set_ellipsize(3)                  # Pango.EllipsizeMode.END
-                t.set_max_width_chars(18)
-                t.get_style_context().add_class("card-title")
-                card.pack_start(t, False, False, 0)
-                waiting = {q["game"]["id"] for q in self.queue}
-                busy = self.downloading and self.downloading["game"]["id"] == g["id"]
-                badge = Gtk.Label(label="Downloading" if busy else
-                                  "Waiting to download" if g["id"] in waiting else
-                                  "On this PC" if is_installed(g, state) else
-                                  human(g["size"]), xalign=0.5)
-                self.badges[g["id"]] = badge
-                badge.get_style_context().add_class("card-badge")
-                card.pack_start(badge, False, False, 0)
-                child.add(card)
-                self.flow.add(child)
-                self.set_cover(image, g)
-                if keep and g["id"] == keep:
-                    first = child
+            # The cards on screen now, the rest a batch at a time while idle:
+            # switching to a list of hundreds is as quick as to a short one.
+            self.grid_gen = getattr(self, "grid_gen", 0) + 1
+            self.pending_cards = list(items)
+            self.card_state = (state,)
+            upto = GRID_FIRST
+            if keep:
+                upto = max(upto, next((i + 1 for i, g in enumerate(items)
+                                       if g["id"] == keep), 0))
+            self.add_cards(upto)
+            first = next((c for c in self.flow.get_children()
+                          if keep and c.game["id"] == keep), None)
+            if self.pending_cards:
+                GLib.idle_add(self.more_cards, self.grid_gen,
+                              priority=GLib.PRIORITY_LOW)
             scroll.add(self.flow)
-            self.label("Ⓐ open    Ⓛ Ⓡ switch list    Ⓨ controllers    Ⓑ close", "hint")
+            # The selected game in words along the bottom, with the buttons.
+            bar = Gtk.Box(spacing=24)
+            bar.get_style_context().add_class("details")
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.detail_title = Gtk.Label(xalign=0)
+            self.detail_title.set_ellipsize(3)
+            self.detail_title.get_style_context().add_class("details-title")
+            self.detail_facts = Gtk.Label(xalign=0)
+            self.detail_facts.set_ellipsize(3)
+            self.detail_facts.get_style_context().add_class("details-facts")
+            words.pack_start(self.detail_title, False, False, 0)
+            words.pack_start(self.detail_facts, False, False, 0)
+            bar.pack_start(words, True, True, 0)
+            keys = Gtk.Label(label="Ⓐ open    Ⓛ Ⓡ switch list    Ⓨ controllers    Ⓑ close")
+            keys.get_style_context().add_class("hint")
+            keys.set_valign(Gtk.Align.CENTER)
+            bar.pack_end(keys, False, False, 0)
+            self.box.pack_start(bar, False, False, 0)
+            self.flow.connect("selected-children-changed", self.show_details)
             self.handlers.update(
                 y=lambda: self.controllers_page(lambda: self.show_grid()),
                 a=self.activate, b=self.quit, lb=lambda: self.switch(-1),
@@ -8466,12 +8717,73 @@ def ui_classes():
                 child.grab_focus()
             return False
 
+        def show_details(self, *_):
+            sel = self.flow.get_selected_children() if self.flow else []
+            if not sel or not getattr(self, "detail_title", None):
+                return
+            g = sel[0].game
+            facts = [DISPLAY.get(g["system"], g["system"]), human(g["size"])]
+            if is_installed(g, self.card_state[0]):
+                facts.append("On this PC")
+            vers = getattr(self, "versions", {}).get(g["id"])
+            if vers:
+                facts.append(f"{len(vers) + 1} versions")
+            self.detail_title.set_text(self.card_title(g))
+            self.detail_facts.set_text("  ·  ".join(facts))
+
+        def make_card(self, g):
+            state = self.card_state[0]
+            waiting = {q["game"]["id"] for q in self.queue}
+            child = Gtk.FlowBoxChild()
+            child.game = g
+            card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+            image = Gtk.Image()
+            image.set_size_request(*CARD_SIZE)
+            image.get_style_context().add_class("cover")
+            card.pack_start(image, False, False, 0)
+            t = Gtk.Label(label=self.card_title(g), xalign=0.5)
+            t.set_ellipsize(3)                  # Pango.EllipsizeMode.END
+            t.set_max_width_chars(18)
+            t.get_style_context().add_class("card-title")
+            card.pack_start(t, False, False, 0)
+            busy = self.downloading and self.downloading["game"]["id"] == g["id"]
+            here = is_installed(g, state)
+            badge = Gtk.Label(label="Downloading" if busy else
+                              "Waiting to download" if g["id"] in waiting else
+                              "On this PC" if here else human(g["size"]), xalign=0.5)
+            self.badges[g["id"]] = badge
+            badge.get_style_context().add_class("card-badge")
+            if here and not busy:
+                badge.get_style_context().add_class("card-here")
+            badge.set_halign(Gtk.Align.CENTER)
+            card.pack_start(badge, False, False, 0)
+            child.add(card)
+            self.set_cover(image, g)
+            return child
+
+        def add_cards(self, count):
+            """The next `count` cards of the list on screen."""
+            batch, self.pending_cards = self.pending_cards[:count], self.pending_cards[count:]
+            for g in batch:
+                child = self.make_card(g)
+                self.flow.add(child)
+                child.show_all()
+            return bool(batch)
+
+        def more_cards(self, gen):
+            if gen != getattr(self, "grid_gen", 0) or self.flow is None:
+                return False
+            self.add_cards(GRID_BATCH)
+            return bool(self.pending_cards)
+
         def move(self, dx, dy):
             """Move the selection by cards and rows. Done here rather than by
             GTK's own cursor keys, which need keyboard focus that a window in
             the TV session does not always have."""
             if not self.flow:
                 return
+            if dy > 0 and self.pending_cards:
+                self.add_cards(GRID_BATCH)      # going down faster than they are drawn
             kids = self.flow.get_children()
             if not kids:
                 return
@@ -8504,18 +8816,11 @@ def ui_classes():
             """A card's picture now if it is in memory or already made on this
             PC; otherwise (and to see whether it changed) in the background."""
             pb = self.pixbufs.get(game["id"])
-            if pb is None:
-                card = os.path.join(ART_DIR, game["id"], "card.png")
-                if os.path.exists(card):
-                    try:
-                        pb = GdkPixbuf.Pixbuf.new_from_file(card)
-                        self.pixbufs[game["id"]] = pb
-                    except GLib.Error:
-                        pb = None
             if pb is not None:
                 image.set_from_pixbuf(pb)
             with self.art_lock:
                 self.art_queue.append((image, game, self.art_gen, pb is not None))
+            self.art_wake.set()
 
         def art_worker(self):
             checked = set()             # games whose picture was looked at this time
@@ -8523,9 +8828,18 @@ def ui_classes():
                 with self.art_lock:
                     job = self.art_queue.pop(0) if self.art_queue else None
                 if job is None:
-                    time.sleep(0.2)
+                    self.art_wake.wait(1)
+                    self.art_wake.clear()
                     continue
                 image, game, gen, shown = job
+                if gen != self.art_gen:
+                    continue                    # a grid no longer on screen
+                if not shown:
+                    # A picture made before: decoded here, not while drawing.
+                    pb = self.pixbufs.get(game["id"]) or self.decode_card(game)
+                    if pb is not None:
+                        GLib.idle_add(self._show_cover, image, pb, gen)
+                        shown = True
                 if shown and game["id"] in checked:
                     continue
                 checked.add(game["id"])
@@ -8556,6 +8870,26 @@ def ui_classes():
                     continue
                 self.pixbufs[game["id"]] = pb
                 GLib.idle_add(self._show_cover, image, pb, gen)
+
+        def decode_card(self, game):
+            card = os.path.join(ART_DIR, game["id"], "card.png")
+            if not os.path.exists(card):
+                return None
+            try:
+                pb = GdkPixbuf.Pixbuf.new_from_file(card)
+            except GLib.Error:
+                return None
+            self.pixbufs[game["id"]] = pb
+            return pb
+
+        def warm_covers(self):
+            """Every picture already made, decoded while nothing is asked of it,
+            so a list opens with its pictures."""
+            for game in list(self.games):
+                if self.stop.is_set():
+                    return
+                if game["id"] not in self.pixbufs:
+                    self.decode_card(game)
 
         def _show_cover(self, image, pb, gen):
             if gen == self.art_gen:

@@ -114,6 +114,7 @@ CFG = {
     "GAMES_IN_EMULATORS": "on",
     "EMUDECK_AUTOMAP": "off",
     "POCKET_SYNC": "on",
+    "RETROACHIEVEMENTS": "off",
     "POCKET_PLAYER": "",
     "INSTRUMENTS": "on",
     "SHARE_DESK": "on",
