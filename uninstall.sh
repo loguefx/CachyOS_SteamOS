@@ -28,6 +28,13 @@ for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
         say "  removed $unit.service"
     fi
 done
+for unit in cachy-console-games-sync.timer cachy-console-games-sync.service; do
+    if [[ -e "$UNIT_DIR/$unit" ]]; then
+        systemctl --user disable --now "$unit" 2>/dev/null || true
+        rm -f "$UNIT_DIR/$unit"
+        say "  removed $unit"
+    fi
+done
 systemctl --user daemon-reload 2>/dev/null || true
 
 say "== commands =="
@@ -47,7 +54,7 @@ rm -f "$BIN_DIR/projector-exit"
 rm -rf "$HOME/.local/lib/cachy-console"
 
 rm -f "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop" \
-      "$APP_DIR/cachy-console-exit.desktop"
+      "$APP_DIR/cachy-console-exit.desktop" "$APP_DIR/cachy-console-games.desktop"
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/cachy-console.svg"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/cachy-console-session-env.desktop"
 

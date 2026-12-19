@@ -11,6 +11,9 @@
 #   ./install.sh --no-setup      skip the interactive display picker
 #   ./install.sh --update        what `cachy-console update` runs: no questions,
 #                                nothing needing sudo, services restarted
+#   ./install.sh --games-only    a second device (a Steam Deck): the Game Library
+#                                and saves only, nothing needing sudo; the default
+#                                on SteamOS (--full for everything there)
 set -euo pipefail
 
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
@@ -21,6 +24,7 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 WITH_SERVICES=1
 WITH_SETUP=1
 UPDATING=0
+GAMES_ONLY=auto
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'install: %s\n' "$*" >&2; }
@@ -44,11 +48,135 @@ while (( $# )); do
         --no-services) WITH_SERVICES=0 ;;
         --no-setup)    WITH_SETUP=0 ;;
         --update)      UPDATING=1; WITH_SETUP=0 ;;
-        -h|--help)     sed -n '2,10p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        --games-only)  GAMES_ONLY=1 ;;
+        --full)        GAMES_ONLY=0 ;;
+        -h|--help)     sed -n '2,16p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *)             warn "unknown option: $1"; exit 1 ;;
     esac
     shift
 done
+
+# SteamOS has Game Mode already, and a read-only system: there the Game
+# Library and saves are what is wanted, never console mode's own session.
+OS_RELEASE="${CACHY_OS_RELEASE:-/etc/os-release}"
+os_id=""
+if [[ -r "$OS_RELEASE" ]]; then
+    while IFS='=' read -r key value; do
+        [[ $key == ID ]] && { os_id="${value//\"/}"; break; }
+    done < "$OS_RELEASE"
+fi
+LIB_DIR="$HOME/.local/lib/cachy-console"
+if [[ $GAMES_ONLY == auto ]]; then
+    GAMES_ONLY=0
+    [[ $os_id == steamos ]] && GAMES_ONLY=1
+    # An update keeps whichever kind of install this is.
+    (( UPDATING )) && [[ -e "$LIB_DIR/games-only" ]] && GAMES_ONLY=1
+fi
+
+if (( GAMES_ONLY )); then
+    say "== Cachy Console games, for a second device${os_id:+ ($os_id)} =="
+    say "  The Game Library and saves on your NAS; Steam's own Game Mode stays as it is."
+    say
+    say "== checking what you have =="
+    gaps=()
+    probe() {    # probe <label> <what to install> <test command...>
+        local label=$1 pkg=$2
+        shift 2
+        if "$@" >/dev/null 2>&1; then
+            printf '  %-22s yes\n' "$label"
+        else
+            printf '  %-22s no\n' "$label"
+            gaps+=("$pkg")
+        fi
+    }
+    probe python3 python have python3
+    probe "GTK (Game Library)" python-gobject \
+        python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+    probe "pillow (box art)" python-pillow python3 -c 'import PIL'
+    probe "cifs-utils (NAS)" cifs-utils have mount.cifs
+    probe "libnotify (Pocket)" libnotify have notify-send
+    have python3 || { warn "python3 is needed"; exit 1; }
+    if (( ${#gaps[@]} )); then
+        say "  not found: ${gaps[*]}"
+        if [[ $os_id == steamos ]]; then
+            say "  SteamOS's system is read-only and an update resets it, so nothing is"
+            say "  installed into it here; what works without them still works."
+        else
+            say "  install them with your package manager for everything to work."
+        fi
+    fi
+
+    say
+    say "== installing =="
+    mkdir -p "$BIN_DIR" "$LIB_DIR"
+    for tool in cachy-console-games cachy-console-emudeck cachy-console-shortcut \
+                cachy-console-controllers cachy-console-art cachy-console-pads \
+                cachy-console-display; do
+        install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
+        printf '  %s -> %s\n' "$tool" "$BIN_DIR"
+    done
+    : > "$LIB_DIR/games-only"
+    ver="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
+    printf '%s\n' "$ver" > "$LIB_DIR/version"
+    printf '%s\n' "$SRC" > "$LIB_DIR/source"
+    mkdir -p "$APP_DIR"
+    install -m644 "$SRC/share/applications/cachy-console-games.desktop" "$APP_DIR/"
+    sed -i -E "s#^(Try)?Exec=cachy-console-games#\1Exec=$BIN_DIR/cachy-console-games#" \
+        "$APP_DIR/cachy-console-games.desktop"
+    ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+    install -Dm644 "$SRC/share/icons/cachy-console.svg" "$ICON_DIR/cachy-console.svg"
+    printf '  %s -> %s\n' "Game Library menu entry" "$APP_DIR"
+    # The Game Library tile goes into the running Steam through its DevTools
+    # port (local only), as console mode does; it opens at Steam's next start.
+    STEAM_DIR="$HOME/.local/share/Steam"
+    if [[ -d "$STEAM_DIR" && ! -e "$STEAM_DIR/.cef-enable-remote-debugging" ]]; then
+        : > "$STEAM_DIR/.cef-enable-remote-debugging"
+        say "  Steam's local DevTools port: on at its next start (for the Game Library tile)"
+    fi
+
+    if (( WITH_SERVICES )); then
+        say
+        say "== services =="
+        mkdir -p "$UNIT_DIR"
+        for unit in cachy-console-pocket.service cachy-console-games-sync.service \
+                    cachy-console-games-sync.timer; do
+            install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
+            printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
+        done
+        systemctl --user daemon-reload
+        if (( UPDATING )); then
+            systemctl --user try-restart cachy-console-pocket.service
+        else
+            systemctl --user enable --now cachy-console-pocket.service \
+                cachy-console-games-sync.timer
+            say "  enabled: an Analogue Pocket card is synced when it goes in, and saves"
+            say "           that could not reach the NAS are sent every few minutes."
+        fi
+    fi
+
+    EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
+    if (( ! UPDATING )) && [[ -f "$EMUDECK_SETTINGS" ]]; then
+        say
+        say "== EmuDeck =="
+        say "  Use EmuDeck's emulators with Cachy Console? Each then lists the games you"
+        say "  download, gets keys and BIOS from your NAS, and asks who's playing."
+        ask "  Use EmuDeck with Cachy Console? [Y/n] "
+        if [[ "${reply,,}" == n* ]]; then
+            "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
+        else
+            "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
+            "$BIN_DIR/cachy-console-games" emudeck-integrate || true
+        fi
+    fi
+    (( UPDATING )) || "$BIN_DIR/cachy-console-games" background >/dev/null 2>&1 || true
+
+    say
+    say "Installed. Next:"
+    say "  cachy-console-games setup                 connect your NAS and add players"
+    say "  cachy-console-games health                is everything OK?"
+    say "  Game Library: in Steam (after its next start) and in the app menu."
+    exit 0
+fi
 
 say "== checking what you have =="
 
@@ -231,6 +359,12 @@ if (( WITH_SERVICES )); then
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
+    new_sync=0
+    [[ -e "$UNIT_DIR/cachy-console-games-sync.timer" ]] || new_sync=1
+    for unit in cachy-console-games-sync.service cachy-console-games-sync.timer; do
+        install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
+        printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
+    done
     systemctl --user daemon-reload
     if (( UPDATING )); then
         # An update keeps whatever was chosen: a service someone switched off
@@ -238,11 +372,13 @@ if (( WITH_SERVICES )); then
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
             cachy-console-pocket.service
         (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
+        (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
         say "  updated; services left as they were, running ones restarted."
     else
         systemctl --user enable --now cachy-console-watch.service
         systemctl --user enable --now cachy-console-audio.service
         systemctl --user enable --now cachy-console-pocket.service
+        systemctl --user enable --now cachy-console-games-sync.timer
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi

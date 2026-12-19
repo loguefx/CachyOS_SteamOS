@@ -54,6 +54,7 @@ game ever played through here.
 """
 
 import argparse
+import errno
 import fnmatch
 import hashlib
 import html
@@ -680,6 +681,7 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
             launch = extra.get("launch")
             if g["folder"] and isinstance(launch, str) and launch and ".." not in launch:
                 g["launch"] = os.path.join(os.path.basename(g["rel"]), launch)
+    games = merge_discs(games)
     titles = {}
     for g in games:
         titles.setdefault((g["system"], g["title"]), []).append(g)
@@ -689,6 +691,39 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
                 if not g.get("named"):
                     g["title"] = g["stem"]
     return sorted(games, key=lambda g: (g["system"], g["title"].lower()))
+
+
+DISC_RE = re.compile(r"\s*[\(\[](?:disc|disk|cd)\s*(\d+)(?:\s*of\s*\d+)?[\)\]]", re.I)
+
+
+def merge_discs(games):
+    """"Game (USA) (Disc 1)" and "(Disc 2)" side by side become one game: every
+    disc is copied, and a playlist (.m3u) written on this PC is what the
+    emulator starts, so it can change discs by itself. Disc 1's id is kept."""
+    groups, out = {}, []
+    for g in games:
+        m = DISC_RE.search(g["stem"]) if not g["folder"] else None
+        if not m:
+            out.append(g)
+            continue
+        base = DISC_RE.sub("", g["stem"]).strip()
+        key = (g["system"], os.path.dirname(g["rel"]), base.lower())
+        groups.setdefault(key, []).append((int(m.group(1)), g))
+    for (_system, _folder, _base), discs in groups.items():
+        if len(discs) < 2:
+            out.extend(g for _, g in discs)
+            continue
+        discs.sort(key=lambda d: d[0])
+        first = dict(discs[0][1])
+        base = DISC_RE.sub("", first["stem"]).strip()
+        files = []
+        for _, g in discs:
+            files += [f for f in g["files"] if f not in files]
+        first.update(stem=base, title=nice_title(base), files=files,
+                     discs=[g["launch"] for _, g in discs], launch=base + ".m3u",
+                     size=sum(g["size"] for _, g in discs))
+        out.append(first)
+    return out
 
 
 def _has_game_files(folder):
@@ -750,6 +785,64 @@ def _system_games(root, folder, system, system_parsers):
                       "files": [name], "launch": os.path.join(name, launch),
                       "size": _size([path])})
     return games
+
+
+REGION_TAGS = {"usa": "USA", "u": "USA", "us": "USA", "ue": "USA", "world": "World",
+               "w": "World", "europe": "Europe", "e": "Europe", "eu": "Europe",
+               "japan": "Japan", "j": "Japan", "jp": "Japan", "uk": "Europe",
+               "germany": "Europe", "france": "Europe", "spain": "Europe", "italy": "Europe",
+               "australia": "Europe", "korea": "Korea", "asia": "Asia", "eurasia": "Europe"}
+DEFAULT_REGIONS = "USA, World, Europe, Japan"
+
+
+def game_regions(game):
+    """The regions a file is tagged with, e.g. {"USA", "Europe"}."""
+    out = set()
+    for tag in re.findall(r"\(([^)]*)\)", game.get("stem", "")):
+        for part in re.split(r"[,/]\s*", tag):
+            r = REGION_TAGS.get(part.strip().lower())
+            if r:
+                out.add(r)
+    return out
+
+
+def version_key(game):
+    """One key for every version of a game: its system and plain title."""
+    return (game["system"], nice_title(DISC_RE.sub("", game["stem"])).lower())
+
+
+def pick_version(versions, state=None, cfg=None):
+    """The version to show: one on this PC, else the first region in
+    GAMES_REGIONS, then a verified dump ([!]) or a later revision."""
+    state = state or load_state()
+    order = [r.strip().lower() for r in ((cfg or config()).get("GAMES_REGIONS")
+                                         or DEFAULT_REGIONS).split(",") if r.strip()]
+
+    def rank(g):
+        regions = {r.lower() for r in game_regions(g)}
+        best = min((order.index(r) for r in regions if r in order), default=len(order))
+        rev = re.search(r"\((?:rev|v)\s*([\d.]+)\)", g["stem"], re.I)
+        return (not is_installed(g, state, cfg), best, "[!]" not in g["stem"],
+                -float(rev.group(1).split(".")[0]) if rev else 0, g["stem"])
+    return min(versions, key=rank)
+
+
+def one_per_game(games, state=None, cfg=None):
+    """The library with each game once: (shown, {shown id: the other versions})."""
+    groups = {}
+    for g in games:
+        groups.setdefault(version_key(g), []).append(g)
+    shown, others = [], {}
+    for g in games:
+        group = groups[version_key(g)]
+        if len(group) == 1:
+            shown.append(g)
+            continue
+        best = pick_version(group, state, cfg)
+        if best is g:
+            shown.append(g)
+            others[g["id"]] = [x for x in group if x is not g]
+    return shown, others
 
 
 def read_library():
@@ -1213,6 +1306,10 @@ def copy_game(game, progress=None, cancel=None, cfg=None):
                 os.remove(final)
             os.makedirs(os.path.dirname(final), exist_ok=True)
             os.replace(os.path.join(partial, item), final)
+        if game.get("discs"):
+            # The discs in order: what the emulator starts, and changes discs from.
+            with open(os.path.join(dest, game["launch"]), "w") as fh:
+                fh.write("".join(d + "\n" for d in game["discs"]))
     finally:
         shutil.rmtree(partial, ignore_errors=True)
     state = load_state()
@@ -1591,7 +1688,7 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     return files
 
 
-def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
+def push_saves(game, player, emu_key, roots, files, cfg=None, log=say, partners=None):
     """Send a player's save for a game to the NAS. The NAS copy is made the
     same as `files`; anything it replaces or drops goes to history first."""
     cfg = cfg or config()
@@ -1621,26 +1718,51 @@ def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
     os.makedirs(fdir, exist_ok=True)
     have = set(snapshot({label: os.path.join(fdir, label)
                          for label in {*roots, *os.listdir(fdir)}}))
-    sent = 0
-    for key in sorted(want):
-        src = key_path(key, roots)
-        dst = os.path.join(fdir, key)
-        st = os.stat(src)
-        if os.path.isfile(dst):
-            dt = os.stat(dst)
-            if dt.st_size == st.st_size and int(dt.st_mtime) == int(st.st_mtime):
-                continue
-            keep = os.path.join(history, emu_key, key)
-            os.makedirs(os.path.dirname(keep), exist_ok=True)
-            shutil.move(dst, keep)
-        _copy_in(src, dst)
-        sent += 1
+    # All or nothing: first everything that needs room on the NAS -- each new
+    # file beside the old one, read back and checked, and a copy of each old
+    # one in history. Only when all of that worked are the new files swapped
+    # in (a rename, which can't half happen). A full NAS or a dropped network
+    # leaves the NAS save exactly as it was, and the save waits on this PC.
+    staged = []
+    try:
+        for key in sorted(want):
+            src = key_path(key, roots)
+            dst = os.path.join(fdir, key)
+            st = os.stat(src)
+            if os.path.isfile(dst):
+                dt = os.stat(dst)
+                if dt.st_size == st.st_size and int(dt.st_mtime) == int(st.st_mtime):
+                    continue
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            tmp = f"{dst}.cc-new"
+            staged.append((tmp, dst, key))
+            shutil.copy2(src, tmp)
+            if _sha1(tmp) != _sha1(src):
+                raise OSError(f"{key} did not arrive on the NAS intact")
+            if os.path.isfile(dst):
+                keep = os.path.join(history, emu_key, key)
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.copy2(dst, keep)
+    except OSError:
+        for tmp, _dst, _key in staged:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+        raise
+    for tmp, dst, _key in staged:
+        os.replace(tmp, dst)
+    sent = len(staged)
     for key in sorted(have - want):
         keep = os.path.join(history, emu_key, key)
         os.makedirs(os.path.dirname(keep), exist_ok=True)
         shutil.move(os.path.join(fdir, key), keep)
     updated = time.time()
     note_history(history, cur)
+    try:
+        note_recent(player, game, cfg, partners)
+    except OSError:
+        pass                    # where it stopped is a nicety; the save is what counts
     write_json(os.path.join(gdir, "save.json"), {
         "game": game["id"], "title": game["title"], "system": game["system"],
         "emulator": emu_key, "files": sorted(want), "updated": updated,
@@ -1677,8 +1799,47 @@ def _quiet_ids(game, cfg=None):
         return {}
 
 
+OS_RELEASE = "/etc/os-release"
+GAMES_ONLY_MARK = os.path.join(HOME, ".local", "lib", NAME, "games-only")
+
+
+def os_id(path=None):
+    try:
+        with open(path or os.environ.get("CACHY_OS_RELEASE", OS_RELEASE)) as fh:
+            for line in fh:
+                if line.startswith("ID="):
+                    return line.split("=", 1)[1].strip().strip('"').lower()
+    except OSError:
+        pass
+    return ""
+
+
+def games_only():
+    """Installed as a second device (a Steam Deck, say): the Game Library and
+    saves, with Steam's own Game Mode instead of console mode."""
+    return os.path.exists(GAMES_ONLY_MARK)
+
+
 def device_name():
-    return socket.gethostname() or "this PC"
+    """How this device is named in a save's history: its pretty name if one
+    is set, else "Steam Deck" for a Deck's default host name, else the name.
+    GAMES_DEVICE_NAME ("Living room TV") wins over all of them."""
+    named = (config().get("GAMES_DEVICE_NAME") or "").strip()
+    if named:
+        return named
+    try:
+        with open("/etc/machine-info") as fh:
+            for line in fh:
+                if line.startswith("PRETTY_HOSTNAME="):
+                    name = line.split("=", 1)[1].strip().strip('"')
+                    if name:
+                        return name
+    except OSError:
+        pass
+    host = socket.gethostname()
+    if host.lower() == "steamdeck":
+        return "Steam Deck"
+    return host or "this PC"
 
 
 def save_version(rec):
@@ -2279,6 +2440,209 @@ def cmd_saves(args):
 
 # ---- players -------------------------------------------------------------------------
 
+# ---- where each player stopped, shared by every device ---------------------------
+
+RECENT_DAYS = 14
+
+
+def recent_file(cfg=None):
+    meta = meta_dir(cfg)
+    return os.path.join(meta, "recent.json") if meta else ""
+
+
+def read_recent(cfg=None):
+    path = recent_file(cfg)
+    if not path or not reachable(os.path.dirname(path)):
+        return {}
+    data = read_json(path, {})
+    return data.get("players", {}) if isinstance(data, dict) else {}
+
+
+def note_recent(player, game, cfg=None, partners=None):
+    """A save reached the NAS: every other device can offer to carry on."""
+    path = recent_file(cfg)
+    if not path:
+        return
+    data = read_json(path, {})
+    players = data.get("players", {}) if isinstance(data, dict) else {}
+    players[player] = {"game": game["id"], "system": game["system"], "stem": game["stem"],
+                       "title": game["title"], "when": time.time(), "device": device_name(),
+                       "with": [p for p in (partners or []) if p != player]}
+    write_json(path, {"players": players})
+
+
+def carry_on_offers(games, cfg=None, state=None, now=None):
+    """Games a player stopped on another device lately, newest first, that
+    this device has not offered (or played since)."""
+    state = state or load_state()
+    now = now or time.time()
+    seen = state.get("carry_seen", {})
+    by_id = {g["id"]: g for g in games}
+    by_name = {(g["system"], g["stem"]): g for g in games}
+    out = []
+    for player, rec in read_recent(cfg).items():
+        when = rec.get("when", 0)
+        if rec.get("device") == device_name() or now - when > RECENT_DAYS * 86400:
+            continue
+        if when <= seen.get(player, 0):
+            continue
+        game = by_id.get(rec.get("game")) or by_name.get((rec.get("system"), rec.get("stem")))
+        if not game or state["games"].get(game["id"], {}).get("played", 0) >= when:
+            continue
+        out.append({"player": player, "game": game, "when": when,
+                    "device": rec.get("device") or "another device",
+                    "with": rec.get("with") or []})
+    return sorted(out, key=lambda o: -o["when"])
+
+
+def mark_carry_seen(offers):
+    state = load_state()
+    seen = state.setdefault("carry_seen", {})
+    for o in offers:
+        seen[o["player"]] = max(seen.get(o["player"], 0), o["when"])
+    save_state(state)
+
+
+def ago(when, now=None):
+    secs = max(0, (now or time.time()) - when)
+    if secs < 90:
+        return "just now"
+    if secs < 3600:
+        return f"{int(secs // 60)} minutes ago"
+    if secs < 7200:
+        return "an hour ago"
+    if secs < 86400:
+        return f"{int(secs // 3600)} hours ago"
+    days = int(secs // 86400)
+    return "yesterday" if days == 1 else f"{days} days ago"
+
+
+def set_quick_start(game, player, choice="continue"):
+    """The game's own tile, started next, plays straight away: no questions."""
+    state = load_state()
+    state["quick_start"] = {"id": game["id"], "player": player, "choice": choice,
+                            "until": time.time() + 300}
+    save_state(state)
+
+
+def take_quick_start(game):
+    state = load_state()
+    qs = state.pop("quick_start", None)
+    save_state(state)
+    if qs and qs.get("id") == game["id"] and qs.get("until", 0) > time.time():
+        return qs
+    return None
+
+
+# ---- co-op: whose controller is whose -------------------------------------------------
+
+def pad_info(node, sys_input="/sys/class/input"):
+    """What a controller is: its name, serial (Bluetooth address for most),
+    and whether it is a virtual one (Steam's own) rather than the pad itself."""
+    base = os.path.join(sys_input, os.path.basename(node), "device")
+
+    def attr(name):
+        try:
+            with open(os.path.join(base, name)) as fh:
+                return fh.read().strip()
+        except OSError:
+            return ""
+    real = os.path.realpath(base)
+    return {"node": node, "name": attr("name"), "uniq": attr("uniq"), "phys": attr("phys"),
+            "virtual": "/devices/virtual/" in real}
+
+
+def physical_pads(sys_input="/sys/class/input", dev_root="/dev/input"):
+    """Each controller in hand once (not Steam's virtual copies of them)."""
+    out, keys = [], set()
+    for node in gamepad_nodes(sys_input, dev_root):
+        info = pad_info(node, sys_input)
+        key = info["uniq"] or info["phys"] or info["node"]
+        if not info["virtual"] and key not in keys:
+            keys.add(key)
+            out.append(info)
+    return out
+
+
+def _serial(value):
+    return re.sub(r"[^0-9a-f]", "", (value or "").lower())
+
+
+def steam_slot_for(pad, controllers, taken=()):
+    """Steam's slot for a controller in hand: by its serial, else by its name
+    when only one of Steam's controllers has it. None when it can't be told."""
+    live = [c for c in controllers if isinstance(c.get("slot"), int) and c["slot"] >= 0
+            and c["slot"] not in taken]
+    if not pad:
+        return None
+    if _serial(pad.get("uniq")):
+        for c in live:
+            if _serial(c.get("serial")) == _serial(pad["uniq"]):
+                return c["slot"]
+    name = (pad.get("name") or "").lower()
+    same = [c for c in live if c.get("name") and
+            (c["name"].lower() in name or name in c["name"].lower())]
+    return same[0]["slot"] if len(same) == 1 else None
+
+
+def slot_swaps(current):
+    """current[i]: the Steam slot player i's controller is in (None: unknown).
+    The swaps, in order, that put player i's controller in slot i."""
+    pos = {i: s for i, s in enumerate(current) if s is not None}
+    at = {s: i for i, s in pos.items()}
+    swaps = []
+    for i in range(len(current)):
+        s = pos.get(i)
+        if s is None or s == i:
+            continue
+        other = at.get(i)
+        swaps.append((s, i))
+        at[i], pos[i] = i, i
+        if other is not None:
+            pos[other], at[s] = s, other
+        else:
+            at.pop(s, None)
+    return swaps
+
+
+def order_controllers(pads):
+    """Steam's controller slots in the order of the players who joined, so
+    each controller drives its own player. (placed, could not be told)."""
+    page = steam_page()
+    if page is None:
+        return 0, len([p for p in pads if p])
+    pads_mod = _load("cc_pads", f"{NAME}-pads")
+    try:
+        ctrls = pads_mod.controllers(page)
+        current, taken = [], set()
+        for pad in pads:
+            slot = steam_slot_for(pad, ctrls, taken)
+            if slot is not None:
+                taken.add(slot)
+            current.append(slot)
+        for a, b in slot_swaps(current):
+            page.evaluate(f"SteamClient.Input.SwapControllerOrder({a},{b})")
+        return sum(s is not None for s in current), sum(s is None for s in current)
+    except Exception:  # noqa: BLE001 -- the game still starts in Steam's order
+        return 0, len(pads)
+    finally:
+        page.close()
+
+
+# ---- online: Dolphin's NetPlay ----------------------------------------------------------
+
+ONLINE_EMULATORS = {"dolphin"}
+
+
+def netplay_command(launcher, player):
+    """Dolphin opened for NetPlay: the player's name as the nickname, and the
+    traversal server (a code to share, no router setup). Only for this run:
+    Dolphin's own settings are left as they were."""
+    nick = player.replace("=", "").strip() or "Player"     # Dolphin stops a value at "="
+    return [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
+            "-C", "Dolphin.NetPlay.TraversalChoice=traversal"]
+
+
 def players_file(cfg=None):
     meta = meta_dir(cfg)
     return os.path.join(meta, "players.json") if meta else ""
@@ -2453,8 +2817,9 @@ class Session:
         sent = False
         if self.roots:
             try:
-                ok, _ = with_timeout(push_saves, self.game, player, self.emu, self.roots,
-                                     files, self.cfg, self.log, timeout=300)
+                ok, _ = with_timeout(lambda: push_saves(
+                    self.game, player, self.emu, self.roots, files, self.cfg, self.log,
+                    partners=getattr(self, "party", None)), timeout=300)
                 sent = ok
                 if not ok:
                     self.log("The NAS did not answer; your save stays on this PC and is "
@@ -4740,6 +5105,271 @@ def nas_report(cfg=None):
     }
 
 
+# ---- is everything OK? ----------------------------------------------------------------
+
+def _n(count, word, words=None):
+    """'1 save', '3 saves'."""
+    return f"{count} {word if count == 1 else (words or word + 's')}"
+
+
+def _check(level, what, detail="", fix=None):
+    """level: ok, warn (works, but worth a look) or bad (something won't work).
+    fix: (button text, [games tool arguments]) when one command puts it right."""
+    return {"level": level, "what": what, "detail": detail,
+            "fix": list(fix) if fix else None}
+
+
+def saves_waiting(state=None):
+    state = state or load_state()
+    return [gid for gid, rec in state["games"].items() if rec.get("pending")]
+
+
+def all_conflicts(cfg=None, games=None):
+    """[(game, player)] whose save changed in two places, not yet chosen."""
+    root = saves_root(cfg)
+    if not root or not reachable(root):
+        return []
+    consoles, by_dir = {}, {}
+    for g in games if games is not None else read_library():
+        if g["system"] not in consoles:
+            consoles[g["system"]] = console_dir(g["system"], cfg)
+        by_dir[os.path.join(consoles[g["system"]], safe_name(g["stem"]))] = g
+    out = []
+    import glob
+    for path in glob.glob(os.path.join(glob.escape(root), "*", "*", "*", "conflicts")):
+        try:
+            if not os.listdir(path):
+                continue
+        except OSError:
+            continue
+        player_dir = os.path.dirname(path)
+        g = by_dir.get(os.path.dirname(player_dir))
+        if g:
+            out.append((g, os.path.basename(player_dir)))
+    return out
+
+
+def health(cfg=None):
+    """Everything Cachy Console needs for games, checked, in plain words."""
+    cfg = cfg or config()
+    out = []
+    shares = nas_shares()
+    roots = library_roots(cfg)
+    for sh in shares:
+        if reachable(sh["where"]):
+            out.append(_check("ok", f"NAS share {sh['what']} is connected"))
+        else:
+            out.append(_check("bad", f"NAS share {sh['what']} can't be reached",
+                              "Is the NAS switched on and on the network? Games already on "
+                              "this PC still play; their saves wait and are sent later."))
+    if not roots:
+        out.append(_check("bad", "No games folder on the NAS is set",
+                          "Cachy Console -> Emulators -> Games on the NAS."))
+        return out
+    up = [r for r in roots if reachable(r)]
+    if not up:
+        if not shares:
+            out.append(_check("bad", "The games folder can't be reached", ", ".join(roots)))
+        return out
+    games = read_library()
+    out.append(_check("ok" if games else "warn",
+                      f"{len(games)} games in your library" if games else
+                      "No games found in the games folder", ", ".join(up)))
+    unrec = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
+    if unrec:
+        out.append(_check("warn", f"{_n(len(unrec), 'folder')} on the NAS left out",
+                          "; ".join(u["folder"] for u in unrec[:4]) +
+                          " -- rename them after the console, or name them in library.json."))
+    # Saves
+    root = saves_root(cfg)
+    if root and reachable(root):
+        probe = os.path.join(root, f".cc-write-test-{os.getpid()}")
+        why = None
+        try:
+            done, _ = with_timeout(lambda: open(probe, "w").close() or os.unlink(probe))
+            if not done:
+                why = "the NAS didn't answer in time"
+        except OSError as exc:
+            why = ("the NAS is full" if exc.errno == errno.ENOSPC else
+                   "the share doesn't allow it (check its permissions on the NAS)"
+                   if exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS) else str(exc))
+        try:
+            st = os.statvfs(root)
+            nas_free, nas_size = st.f_bavail * st.f_frsize, st.f_blocks * st.f_frsize
+        except OSError:
+            nas_free = nas_size = 0
+        if why:
+            out.append(_check("bad", "Saves can't be written to the NAS: " + why,
+                              f"{root}. Saves stay on this PC and are sent once they can be."
+                              + (f" The share reports {human(nas_free)} free of "
+                                 f"{human(nas_size)}; a NAS keeps the last bit for itself, "
+                                 "so free some space there." if why.endswith("full") else "")))
+        else:
+            out.append(_check("ok", "Saves folder is ready", root))
+            if nas_size and (nas_free < 100 * 1024 ** 3 or nas_free < nas_size * 0.02):
+                out.append(_check("warn", f"The NAS is nearly full: {human(nas_free)} free",
+                                  "Saves and new games need room there."))
+    else:
+        out.append(_check("bad", "The saves folder can't be reached", root or "(not set)"))
+    waiting = saves_waiting()
+    if waiting:
+        names = [g["title"] for g in games if g["id"] in waiting]
+        out.append(_check("warn", f"{_n(len(waiting), 'save')} not on the NAS yet",
+                          ", ".join(names[:4]) + " -- they're sent by themselves when the "
+                          "NAS is back.", ("Send them now", ["send"])))
+    for g, player in all_conflicts(cfg, games):
+        out.append(_check("warn", f"{player}'s save for {g['title']} changed in two places",
+                          "Kept both: you're asked which to keep the next time you play it, "
+                          "or on its screen in the Game Library (Saves)."))
+    # This PC
+    free = space_free(cfg)
+    if free < DISK_SPARE * 5:
+        old = removable_games(games)
+        out.append(_check("bad" if free < DISK_SPARE else "warn",
+                          f"Only {human(free)} free on this PC",
+                          "New games may not fit." + (f" {_n(len(old), 'downloaded game')} "
+                                                      "can go; their saves are on the NAS."
+                                                      if old else ""),
+                          ("Remove games not played for 60 days", ["tidy", "--days", "60"])
+                          if old else None))
+    else:
+        out.append(_check("ok", f"{human(free)} free on this PC"))
+    # The screens: the Game Library, and who's playing
+    try:
+        os.environ.setdefault("NO_AT_BRIDGE", "1")     # no accessibility-bus noise
+        import gi
+        gi.require_version("Gtk", "3.0")
+        from gi.repository import Gtk  # noqa: F401
+    except (ImportError, ValueError):
+        out.append(_check("bad", "The Game Library's screens can't open: GTK for Python is "
+                          "missing", "Install python-gobject and gtk3 with your package manager."))
+    # Emulators
+    if emudeck_pending(cfg):
+        out.append(_check("warn", "EmuDeck is installed but not used yet",
+                          "Its emulators would list your games and ask who's playing.",
+                          ("Use EmuDeck with Cachy Console", ["emudeck-integrate"])))
+    parsers = load_parsers()
+    no_emu = sorted({DISPLAY.get(g["system"], g["system"]) for g in games
+                     if not pick_parser(g["system"], parsers)})
+    if no_emu:
+        out.append(_check("warn", "No emulator for: " + ", ".join(no_emu),
+                          "Those games can't start yet: add the emulator in EmuDeck."))
+    try:
+        rep_ = nas_report(cfg)
+    except Exception:  # noqa: BLE001 -- the other checks still count
+        rep_ = None
+    if rep_:
+        if rep_["keys_ready"]:
+            out.append(_check("warn", f"{_n(rep_['keys_ready'], 'key, BIOS or firmware file')} "
+                              "on the NAS not in place yet", "",
+                              ("Put them in place", ["system-files", "--install-firmware"])))
+        for need in rep_["still_needed"][:6]:
+            out.append(_check("warn", need, "Put it in any folder of your NAS library."))
+        if rep_["this_pc_only"]:
+            n = sum(rep_["this_pc_only"].values())
+            out.append(_check("warn", f"{_n(n, 'game')} only on this PC",
+                              "In EmuDeck's ROM folders, not on the NAS: other devices can't "
+                              "play them.", ("Copy them to the NAS", ["nas-upload"])))
+    return out
+
+
+def health_summary(checks):
+    bad = sum(c["level"] == "bad" for c in checks)
+    warn_ = sum(c["level"] == "warn" for c in checks)
+    if bad:
+        return _n(bad, "problem") + (f", {warn_} to look at" if warn_ else "")
+    return f"{_n(warn_, 'thing')} to look at" if warn_ else "Everything is OK"
+
+
+def cmd_health(args):
+    checks = health()
+    if args.json:
+        print(json.dumps(checks, indent=2))
+    else:
+        mark = {"ok": "ok  ", "warn": "look", "bad": "BAD "}
+        for c in checks:
+            say(f"[{mark[c['level']]}] {c['what']}")
+            if c["detail"]:
+                say(f"       {c['detail']}")
+            if c["fix"]:
+                say(f"       fix: cachy-console-games {' '.join(c['fix'][1])}")
+        say(health_summary(checks))
+    return 1 if any(c["level"] == "bad" for c in checks) else 0
+
+
+def cmd_background(_args):
+    """Every few minutes (a user timer): saves that could not reach the NAS
+    are sent; on a games-only device the Game Library tile is put in Steam,
+    since there is no console mode start to do it."""
+    if saves_waiting():
+        if all(reachable(r) for r in [saves_root()] if r):
+            push_pending(config(), log=lambda m: None)
+    if games_only() and library_root() and is_on(config().get("GAMES_IN_STEAM"), default=True):
+        state = load_state()
+        if not state.get("store_appid_checked") or time.time() - state.get(
+                "store_appid_checked", 0) > 3600:
+            if live_add_store():
+                state = load_state()
+                state["store_appid_checked"] = time.time()
+                save_state(state)
+    return 0
+
+
+REPORT_SECRETS = ("PASSWORD", "TOKEN", "SECRET", "KEY", "PASS")
+
+
+def cmd_report(args):
+    """A bug report for the games side alone (a games-only device has no
+    `cachy-console report`): checks, status and settings, secrets left out."""
+    path = os.path.abspath(os.path.expanduser(
+        args.path or f"~/cachy-console-games-report-{time.strftime('%Y%m%d-%H%M%S')}.txt"))
+    parts = []
+
+    def section(title, fn):
+        import contextlib
+        import io
+        buf = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                fn()
+        except Exception as exc:  # noqa: BLE001 -- the report still comes
+            buf.write(f"(failed: {exc})")
+        parts.append(f"===== {title} =====\n{buf.getvalue().rstrip()}\n")
+    section("device", lambda: print(f"{os_id() or '?'}  ·  "
+                                    f"{'games only' if games_only() else 'console mode'}"))
+    section("is everything OK", lambda: cmd_health(argparse.Namespace(json=False)))
+    section("status", lambda: cmd_status(argparse.Namespace()))
+
+    def settings():
+        for k, v in sorted(config().items()):
+            if k.startswith(("GAMES", "EMUDECK", "POCKET")):
+                print(f"{k}=" + ("<removed>" if any(w in k.upper() for w in REPORT_SECRETS)
+                                 else v))
+    section("settings", settings)
+    text = "\n".join(parts).replace(HOME, "~")
+    host = socket.gethostname()
+    if host and len(host) > 3:
+        text = text.replace(host, "<host>")
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    say(f"Saved {path}")
+    return 0
+
+
+def cmd_send(_args):
+    """Saves that could not reach the NAS, sent now."""
+    waiting = saves_waiting()
+    if not waiting:
+        say("Every save is on the NAS.")
+        return 0
+    code = push_pending(config())
+    left = saves_waiting()
+    say(f"{_n(len(waiting) - len(left), 'save')} sent" + (
+        f"; {len(left)} still waiting (is the NAS reachable?)" if left else "."))
+    return 1 if left else code
+
+
 def report_lines(r):
     out = []
     if not r["shares"]:
@@ -5033,6 +5663,207 @@ def cmd_nas_add(args):
     return 0
 
 
+# ---- first-run setup: the NAS found, a share picked, players -----------------------
+
+def discover_nas(timeout=4):
+    """File servers on this network: [{name, host, address}], found the way a
+    file manager finds them (mDNS, i.e. the NAS announcing itself)."""
+    found = {}
+    if shutil.which("avahi-browse"):
+        try:
+            out = subprocess.run(["avahi-browse", "-rpt", "_smb._tcp"], capture_output=True,
+                                 text=True, timeout=timeout + 4).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            out = ""
+        for line in out.splitlines():
+            f = line.split(";")
+            # =;iface;IPv4;name;_smb._tcp;local;host.local;address;port;txt
+            if len(f) >= 9 and f[0] == "=" and f[2] == "IPv4":
+                name = re.sub(r"\\(\d{3})", lambda m: chr(int(m.group(1))), f[3])
+                found.setdefault(f[6].lower(), {"name": name, "host": f[6].lower(),
+                                                "address": f[7]})
+    if not found:
+        for item in _mdns_smb(timeout):
+            found.setdefault(item["host"], item)
+    return sorted(found.values(), key=lambda x: x["name"].lower())
+
+
+def _mdns_smb(timeout=3):
+    """A bare mDNS search for _smb._tcp.local, for systems with no avahi:
+    asked on the mDNS port and group (as avahi does; a firewall lets that
+    through), then each server's host and address asked for if not given."""
+    import struct
+
+    def encode(name):
+        return b"".join(bytes([len(p)]) + p.encode() for p in name.split(".")) + b"\0"
+
+    def ask(sock, name, rtype):
+        sock.sendto(struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + encode(name) +
+                    struct.pack(">HH", rtype, 1), ("224.0.0.251", 5353))
+
+    def name_at(data, i):
+        labels, jumped, end = [], False, i
+        for _ in range(64):
+            n = data[i]
+            if n == 0:
+                i += 1
+                break
+            if n & 0xC0 == 0xC0:
+                if not jumped:
+                    end = i + 2
+                i, jumped = ((n & 0x3F) << 8) | data[i + 1], True
+                continue
+            labels.append(data[i + 1:i + 1 + n].decode(errors="replace"))
+            i += 1 + n
+        return ".".join(labels), (end if jumped else i)
+
+    instances, hosts, addrs = set(), {}, {}
+
+    def read(sock, until):
+        while time.monotonic() < until:
+            try:
+                data, _ = sock.recvfrom(9000)
+            except (socket.timeout, OSError):
+                continue
+            try:
+                if not struct.unpack(">H", data[2:4])[0] & 0x8000:
+                    continue                          # a question, not an answer
+                qd, an, ns, ar = struct.unpack(">HHHH", data[4:12])
+                i = 12
+                for _ in range(qd):
+                    _, i = name_at(data, i)
+                    i += 4
+                for _ in range(an + ns + ar):
+                    rname, i = name_at(data, i)
+                    rtype, _cls, _ttl, rlen = struct.unpack(">HHIH", data[i:i + 10])
+                    i += 10
+                    rdata, i = i, i + rlen
+                    if rtype == 12 and rname.lower() == "_smb._tcp.local":
+                        instances.add(name_at(data, rdata)[0])
+                    elif rtype == 33:
+                        hosts[rname] = name_at(data, rdata + 6)[0].lower()
+                    elif rtype == 1 and rlen == 4:
+                        addrs[rname.lower()] = socket.inet_ntoa(data[rdata:rdata + 4])
+            except (struct.error, IndexError):
+                continue
+    try:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        if hasattr(socket, "SO_REUSEPORT"):
+            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+        sock.bind(("", 5353))
+        sock.setsockopt(socket.IPPROTO_IP, socket.IP_ADD_MEMBERSHIP,
+                        socket.inet_aton("224.0.0.251") + socket.inet_aton("0.0.0.0"))
+        sock.settimeout(0.3)
+    except OSError:
+        return []
+    step = max(timeout / 3, 0.8)
+    try:
+        ask(sock, "_smb._tcp.local", 12)
+        read(sock, time.monotonic() + step)
+        for inst in instances - set(hosts):
+            ask(sock, inst, 33)
+        read(sock, time.monotonic() + step)
+        for host in set(hosts.values()) - set(addrs):
+            ask(sock, host, 1)
+        if set(hosts.values()) - set(addrs):
+            read(sock, time.monotonic() + step)
+    except OSError:
+        pass
+    finally:
+        sock.close()
+    return [{"name": inst.split("._smb")[0], "host": hosts[inst],
+             "address": addrs.get(hosts[inst], "")} for inst in instances if inst in hosts]
+
+
+def list_shares(host, user="", password=""):
+    """The shares a NAS offers: (names, None) or ([], why). Needs smbclient;
+    the password goes through its environment, never the command line."""
+    if not shutil.which("smbclient"):
+        return [], "no smbclient here to ask the NAS"
+    argv = ["smbclient", "-L", f"//{host}", "-g"] + (["-U", user] if user else ["-N"])
+    env = dict(os.environ, PASSWD=password) if user else None
+    try:
+        res = subprocess.run(argv, capture_output=True, text=True, timeout=20, env=env,
+                             stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return [], str(exc)
+    names = [f[1] for f in (line.split("|") for line in res.stdout.splitlines())
+             if len(f) >= 2 and f[0] == "Disk" and not f[1].endswith("$")]
+    if names:
+        return names, None
+    text = res.stdout + res.stderr
+    if "LOGON_FAILURE" in text or "ACCESS_DENIED" in text:
+        return [], "login"
+    return [], (text.strip().splitlines() or ["no shares"])[-1]
+
+
+def connect_share(share, user="", password="", log=say):
+    """nas-add, run as its own process so polkit can ask for the password."""
+    argv = [sys.executable, os.path.abspath(__file__), "nas-add", share] + \
+        (["--username", user, "--password-stdin"] if user else [])
+    try:
+        res = subprocess.run(argv, input=(password + "\n") if user else None,
+                             capture_output=True, text=True, timeout=600)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return False, str(exc)
+    text = (res.stdout + res.stderr).strip()
+    for line in text.splitlines():
+        log(line)
+    return res.returncode == 0, text
+
+
+def cmd_setup(args):
+    """First run: the NAS found on the network, a share picked, players. On a
+    screen it is the Game Library's own setup; in a terminal it asks here."""
+    if not args.text and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        try:
+            _, Store, _ = ui_classes()
+            from gi.repository import GLib, Gtk
+            store = Store()
+            GLib.idle_add(lambda: store.setup(store.start) and False)
+            Gtk.main()
+            return store.result
+        except (ImportError, ValueError):
+            pass
+    import getpass
+    if library_roots():
+        say(f"Games folder already set: {', '.join(library_roots())}")
+        if input("Connect another NAS share too? [y/N] ").strip().lower()[:1] != "y":
+            return cmd_health(argparse.Namespace(json=False))
+    say("Looking for a NAS on this network…")
+    found = discover_nas()
+    for i, n in enumerate(found, 1):
+        say(f"  {i}. {n['name']}  ({n['host']}{', ' + n['address'] if n['address'] else ''})")
+    pick = input("Number, or type its name or address: " if found else
+                 "None found. Type its name or address: ").strip()
+    host = found[int(pick) - 1]["host"] if pick.isdigit() and 0 < int(pick) <= len(found) \
+        else pick.strip("/\\")
+    if not host:
+        return 1
+    user = password = ""
+    shares, why = list_shares(host)
+    if why == "login" or not shares:
+        user = input("Username on the NAS (empty if it needs none): ").strip()
+        if user:
+            password = getpass.getpass(f"Password for {user}: ")
+            shares, why = list_shares(host, user, password)
+    for i, sh in enumerate(shares, 1):
+        say(f"  {i}. {sh}")
+    pick = input("Which share holds your games (number or name)? " if shares else
+                 "Type the share's name: ").strip()
+    share = shares[int(pick) - 1] if pick.isdigit() and 0 < int(pick) <= len(shares) else pick
+    if not share:
+        return 1
+    ok, _ = connect_share(f"//{host}/{share}", user, password)
+    if not ok:
+        return 1
+    players = load_players()
+    say("Players: " + (", ".join(players) if players else "none yet -- you're asked who's "
+                       "playing the first time a game starts"))
+    return cmd_health(argparse.Namespace(json=False))
+
+
 def cmd_nas_list(args):
     shares = nas_shares()
     if getattr(args, "json", False):
@@ -5104,7 +5935,7 @@ def gamepad_nodes(sys_input="/sys/class/input", dev_root="/dev/input"):
     return nodes
 
 
-def gamepad_actions(nodes, emit, stop):
+def gamepad_actions(nodes, emit, stop, source=None):
     """Turn presses on any controller into "a", "b", "y", "up", "down"...
     The same press often arrives twice (the pad itself and Steam's virtual
     one), so a repeat within 150 ms is dropped."""
@@ -5132,8 +5963,10 @@ def gamepad_actions(nodes, emit, stop):
     last = {"name": None, "at": 0.0}
     stick = {}
 
-    def fire(name):
+    def fire(name, fd=None):
         now = time.monotonic()
+        if source and fd is not None:
+            source(fds.get(fd), now)          # every copy, to find the pad in hand
         if name == last["name"] and now - last["at"] < 0.15:
             return
         last.update(name=name, at=now)
@@ -5154,7 +5987,7 @@ def gamepad_actions(nodes, emit, stop):
                 for i in range(0, len(data) - size + 1, size):
                     _, _, etype, code, value = struct.unpack(fmt, data[i:i + size])
                     if etype == EV_KEY and value == 1 and code in BUTTONS:
-                        fire(BUTTONS[code])
+                        fire(BUTTONS[code], fd)
                     elif etype == EV_ABS and code == ABS_HAT0Y and value:
                         fire("up" if value < 0 else "down")
                     elif etype == EV_ABS and code == ABS_HAT0X and value:
@@ -5322,9 +6155,10 @@ def ui_classes():
             self.win.add(self.outer)
             self.box = None
             self.win.fullscreen()
+            self.press = {"at": 0.0, "nodes": set()}
             threading.Thread(target=gamepad_actions,
                              args=(gamepad_nodes(), lambda a: GLib.idle_add(self.on_action, a),
-                                   self.stop), daemon=True).start()
+                                   self.stop, self.note_press), daemon=True).start()
 
         # -- pages
         def clear(self, wide=False):
@@ -5503,6 +6337,7 @@ def ui_classes():
 
         # -- input
         def on_action(self, action):
+            self.touched = True
             if action == "a" and self.entry is not None:
                 self.entry.activate()
                 return False
@@ -5539,6 +6374,18 @@ def ui_classes():
             return False
 
         # -- the steps shared by Play and the store
+        def note_press(self, node, now):
+            if now - self.press["at"] > 0.15:
+                self.press = {"at": now, "nodes": set()}
+            if node:
+                self.press["nodes"].add(node)
+
+        def pressing_pad(self):
+            """The controller in hand that pressed last (not Steam's copy of it)."""
+            infos = [pad_info(n) for n in sorted(getattr(self, "press", {}).get("nodes", ()))]
+            real = [i for i in infos if not i["virtual"]]
+            return (real or [None])[0]
+
         def small_cover(self, game, height=220):
             """The game's box art if this PC already has it (never fetched here)."""
             for path in (os.path.join(ART_DIR, game["id"], "card.png"),
@@ -5573,7 +6420,10 @@ def ui_classes():
                 if p == here:
                     return ("Save on this PC", "save-yes")
                 return "No save for this game yet"
-            items = [(p, about(p), (lambda p=p: then(p)),
+            def pick(p):
+                self.p1_pad = self.pressing_pad()     # player one's controller
+                then(p)
+            items = [(p, about(p), (lambda p=p: pick(p)),
                       ((p.strip()[:1] or "?").upper(), f"avatar-{i % 6}"))
                      for i, p in enumerate(players)]
             items.append(("New player", "Your own saves for every game",
@@ -5736,7 +6586,67 @@ def ui_classes():
                 GLib.idle_add(then)
             threading.Thread(target=work, daemon=True).start()
 
+        def ask_coop(self, game, player, then):
+            """Two or more controllers: anyone else playing? Each presses Ⓐ on
+            their own controller to join; Steam's controller order then
+            follows the players, so each controller drives its own player."""
+            pads = physical_pads()
+            if len(pads) < 2:
+                return then([player])
+            party = [(player, getattr(self, "p1_pad", None))]
+
+            def start():
+                names = [n for n, _ in party]
+                self.page("Starting…", "  ·  ".join(f"Player {i + 1}: {n}"
+                                                     for i, n in enumerate(names)))
+                self.finish_page()
+
+                def work():
+                    placed, unknown = order_controllers([p for _, p in party])
+                    if unknown:
+                        print(f"{unknown} controller(s) could not be told apart; "
+                              "they keep Steam's order", flush=True)
+                    GLib.idle_add(lambda: then(names) and False)
+                threading.Thread(target=work, daemon=True).start()
+
+            def join(name):
+                pad = self.pressing_pad()
+                mine = [p for _, p in party if p]
+                if pad and any(pad["node"] == p["node"] or (pad["uniq"] and
+                                                         pad["uniq"] == p["uniq"])
+                               for p in mine):
+                    pad = None               # picked for someone else on a taken pad
+                party.append((name, pad))
+                page()
+
+            def page():
+                names = [n for n, _ in party]
+                others = [p for p in load_players() if p not in names]
+                if len(party) >= 4 or not others:
+                    return start()
+                lines = "\n".join(f"Player {i + 1}: {n}" + ("  ·  their save" if i == 0
+                                                             else "")
+                                   for i, n in enumerate(names))
+                self.page("Anyone else playing?",
+                          f"{lines}\nTo join, pick your name and press Ⓐ on your own "
+                          "controller. Saves are player 1's.", "Ⓐ choose")
+                items = [("Start the game", f"{len(party)} playing", start, ("▶", "avatar-new"))]
+                items += [(p, f"Join as player {len(party) + 1}", lambda p=p: join(p),
+                           ((p.strip()[:1] or "?").upper(), f"avatar-{i % 6}"))
+                          for i, p in enumerate(others)]
+                self.choices(items)
+                self.handlers["b"] = start
+                self.finish_page()
+            page()
+
         def play_now(self, game, session, player, choice, done):
+            """Who else is playing, then the game."""
+            def go(names):
+                session.party = names
+                self.run_game(game, session, player, choice, done)
+            self.ask_coop(game, player, go)
+
+        def run_game(self, game, session, player, choice, done):
             """Hide, run the game, then send the save and say how it went."""
             self.page(f"Starting {game['title']}…", f"{player}  ·  "
                       f"{'continuing your save' if choice == 'continue' else 'new save'}")
@@ -6001,6 +6911,10 @@ def ui_classes():
                 self.session = Session(self.game, log=lambda m: print(m, flush=True))
             except LookupError as exc:
                 return self.message("This game can't start", str(exc), code=1)
+            qs = take_quick_start(self.game)
+            if qs:
+                # Carry on, picked in the Game Library: no questions.
+                self.args.player, self.args.save = qs["player"], qs["choice"]
             if self.args.player:
                 return self.chose_player(self.args.player)
             self.ask_player(self.game, self.chose_player, self.quit)
@@ -6102,10 +7016,11 @@ def ui_classes():
 
         def tabs(self):
             state = load_state()
+            shown, self.versions = one_per_game(self.games, state)
             out = [("On this PC", [g for g in self.games if is_installed(g, state)]),
-                   ("All games", list(self.games))]
+                   ("All games", shown)]
             systems = {}
-            for g in self.games:
+            for g in shown:
                 systems.setdefault(g["system"], []).append(g)
             for system in sorted(systems, key=lambda s: DISPLAY.get(s, s)):
                 out.append((DISPLAY.get(system, system), systems[system]))
@@ -6117,13 +7032,14 @@ def ui_classes():
             report = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
             if report:
                 out.append(("Not recognised", report))
+            checks = getattr(self, "checks", None)
+            out.append(("Check", [c for c in checks if c["level"] != "ok"]
+                        if checks is not None else []))
             return out
 
         def start(self):
             if not library_root():
-                return self.message("No NAS library yet",
-                                    "Set \"Games on the NAS\" in Cachy Console → Emulators, "
-                                    "then open the Game Library again.", 1)
+                return self.setup(self.start)
             if emudeck_pending():
                 self.ask_emudeck(lambda: self.show_grid() if self.games else None)
             elif not self.games:
@@ -6131,6 +7047,7 @@ def ui_classes():
                 self.finish_page()
             else:
                 self.show_grid()
+                threading.Thread(target=self.look_for_carry_on, daemon=True).start()
             threading.Thread(target=self.refresh, daemon=True).start()
             threading.Thread(target=self.read_saves, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
@@ -6161,6 +7078,241 @@ def ui_classes():
             GLib.idle_add(lambda: not getattr(self, "asking", False) and
                           (self.flow is not None or self.tab_is("Saves")) and
                           self.show_grid(keep=self.current_id()) and False)
+
+        # -- carry on where a player stopped, on another device
+        def look_for_carry_on(self):
+            try:
+                offers = carry_on_offers(self.games)
+            except Exception:  # noqa: BLE001 -- the library works without it
+                offers = []
+            if offers:
+                GLib.idle_add(lambda: not getattr(self, "touched", False) and
+                              self.carry_on_page(offers) and False)
+
+        def carry_on_page(self, offers):
+            self.page("Carry on where you stopped?", None, "Ⓐ choose    Ⓑ the library")
+            items = []
+            for i, o in enumerate(offers[:4]):
+                sub = f"{o['player']}  ·  {ago(o['when'])} on {o['device']}"
+                if o["with"]:
+                    sub += f"  ·  with {', '.join(o['with'])}"
+                items.append((o["game"]["title"], sub, lambda o=o: self.carry_on(o),
+                              ((o["player"].strip()[:1] or "?").upper(), f"avatar-{i % 6}")))
+
+            def later():
+                mark_carry_seen(offers)
+                self.show_grid()
+            items.append(("Not now", "Open the library", later, ("›", "avatar-new")))
+            self.choices(items)
+            self.handlers["b"] = later
+            self.finish_page()
+            return False
+
+        def carry_on(self, offer):
+            mark_carry_seen([offer])
+            game, player = offer["game"], offer["player"]
+            state = load_state()
+            state["last_player"] = player
+            save_state(state)
+            if state["games"].get(game["id"], {}).get("appid") and is_installed(game, state):
+                set_quick_start(game, player)
+                return self.play(game)
+            self.play(game, player, "continue")
+
+        # -- first-run setup
+        def ask_text(self, title, sub, default, then, back, secret=False):
+            self.page(title, sub, "Ⓐ done    Ⓑ back    (Steam + X: keyboard)")
+            self.entry = Gtk.Entry()
+            self.entry.set_text(default)
+            self.entry.set_visibility(not secret)
+            self.entry.connect("activate", lambda e: then(e.get_text().strip()))
+            self.box.pack_start(self.entry, False, False, 0)
+            self.handlers["b"] = back
+            self.finish_page()
+            self.entry.grab_focus()
+
+        def busy(self, title, sub, work, done):
+            """A page while `work` runs in the background; `done(result)` after."""
+            self.page(title, sub)
+            self.finish_page()
+            threading.Thread(target=lambda: GLib.idle_add(
+                lambda r=work(): done(r) and False), daemon=True).start()
+
+        def setup(self, finished):
+            """No NAS yet: find it, pick its games share, log in, connect."""
+            def leave():
+                self.result = 1
+                self.quit()
+
+            def found(nases):
+                items = [(n["name"], f"{n['host']}" + (f"  ·  {n['address']}"
+                                                       if n["address"] else ""),
+                          lambda n=n: shares_of(n["host"])) for n in nases]
+                items.append(("Type its address", "A name like mynas.local, or 192.168.1.20",
+                              typed))
+                items.append(("Look again", None, look))
+                self.page("Where are your games?" if nases else "No NAS found yet",
+                          "Pick the NAS that holds your games and saves." if nases else
+                          "Is it switched on and on this network? Or type its address.",
+                          "Ⓐ choose    Ⓑ close")
+                self.choices(items)
+                self.handlers["b"] = leave
+                self.finish_page()
+
+            def look():
+                self.busy("Looking for your NAS…", "On this network, the way a file "
+                          "manager finds it.", discover_nas, found)
+
+            def typed():
+                self.ask_text("The NAS's address", "Its name or address, e.g. mynas.local",
+                              "", lambda h: shares_of(h.strip("/\\")) if h else look(), look)
+
+            def shares_of(host, user="", password=""):
+                self.busy(f"Asking {host} for its shares…", "",
+                          lambda: list_shares(host, user, password),
+                          lambda r: got_shares(host, user, password, *r))
+
+            def got_shares(host, user, password, names, why):
+                if not names and (why == "login" or not user):
+                    return self.ask_text(f"Log in to {host}", "Its username (leave it empty "
+                                         "if it needs none)", user,
+                                         lambda u: ask_pass(host, u) if u else
+                                         pick_share(host, "", "", [], why), look)
+                pick_share(host, user, password, names, why)
+
+            def ask_pass(host, user):
+                self.ask_text(f"Password for {user}", f"On {host}. It is kept only in a "
+                              "root-only file on this device.", "",
+                              lambda pw: shares_of(host, user, pw), look, secret=True)
+
+            def pick_share(host, user, password, names, why):
+                if not names:
+                    return self.ask_text("Which share holds your games?",
+                                         f"Its name on {host}" +
+                                         (f" (couldn't list them: {why})" if why else ""),
+                                         "", lambda sh: connect(host, sh, user, password)
+                                         if sh else look(), look)
+                self.page("Which share holds your games?", host, "Ⓐ choose    Ⓑ back")
+                self.choices([(n, None, lambda n=n: connect(host, n, user, password))
+                              for n in names])
+                self.handlers["b"] = look
+                self.finish_page()
+
+            def connect(host, share, user, password):
+                self.busy(f"Connecting //{host}/{share}…", "Your password may be asked "
+                          "for, to set it up on this device. If nothing appears, run "
+                          "cachy-console-games setup --text in a terminal.",
+                          lambda: connect_share(f"//{host}/{share}", user, password,
+                                                log=lambda m: None),
+                          lambda r: connected(host, share, *r))
+
+            def connected(host, share, ok, text):
+                if not ok:
+                    return self.message("Not connected", text.splitlines()[-1] if text else
+                                        "Check the name, username and password.", 1, look)
+                folder = ", ".join(library_roots()) or "no games folder found yet"
+                players = load_players()
+                self.page("Connected", f"//{host}/{share}  ·  games in {folder}",
+                          "Ⓐ choose")
+                sub = (f"Players on your NAS: {', '.join(players)}" if players else
+                       "You're asked who's playing the first time a game starts")
+                self.choices([("Open the Game Library", sub, lambda: (
+                    setattr(self, "games", read_library()) or finished()))])
+                self.handlers["b"] = lambda: finished()
+                self.finish_page()
+            look()
+
+        def run_checks(self):
+            try:
+                checks = health()
+            except Exception as exc:  # noqa: BLE001 -- shown on the TV
+                checks = [_check("bad", "The check could not finish", str(exc))]
+            self.checks = checks
+            GLib.idle_add(lambda: self.tab_is("Check") and
+                          self.show_grid() and False)
+
+        def check_page(self):
+            """Is everything OK: each check, with its fix as the choice."""
+            checks = getattr(self, "checks", None)
+            if checks is None:
+                self.label("Checking the NAS, saves, space and emulators…", "facts")
+                if not getattr(self, "checking", False):
+                    self.checking = True
+                    threading.Thread(target=lambda: (self.run_checks(),
+                                                     setattr(self, "checking", False)),
+                                     daemon=True).start()
+            else:
+                self.label(health_summary(checks), "card-title")
+                mark = {"ok": "✓", "warn": "!", "bad": "✗"}
+                style = {"ok": "avatar-1", "warn": "avatar-5", "bad": "avatar-3"}
+                order = {"bad": 0, "warn": 1, "ok": 2}
+                items = []
+                for c in sorted(checks, key=lambda c: order[c["level"]]):
+                    detail = c["detail"]
+                    if c["fix"]:
+                        detail = (detail + "  " if detail else "") + f"Ⓐ {c['fix'][0]}"
+                    items.append((c["what"], detail or None,
+                                  (lambda c=c: self.run_fix(c)) if c["fix"] else
+                                  (lambda: None), (mark[c["level"]], style[c["level"]])))
+                items.append(("Check again", None, self.recheck, ("↻", "avatar-new")))
+                items.append(("Make a bug report", "A text file with what went wrong, "
+                              "passwords left out, to attach to an issue",
+                              self.bug_report, ("?", "avatar-new")))
+                self.choices(items)
+            self.label("Ⓐ fix    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit)
+            self.win.show_all()
+            if self.list:
+                row = self.list.get_row_at_index(0)
+                if row:
+                    self.list.select_row(row)
+                    row.grab_focus()
+
+        def recheck(self):
+            self.checks = None
+            self.show_grid()
+
+        def run_fix(self, check):
+            label, argv = check["fix"]
+            self.page(f"{label}…", check["what"])
+            self.finish_page()
+
+            def work():
+                try:
+                    res = subprocess.run([sys.executable, os.path.abspath(__file__), *argv],
+                                         capture_output=True, text=True, timeout=1800)
+                    ok, text = res.returncode == 0, (res.stdout + res.stderr).strip()
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    ok, text = False, str(exc)
+                lines = text.splitlines()[-8:]
+                self.checks = None
+
+                def done():
+                    self.message("Done" if ok else "That didn't fully work",
+                                 "\n".join(lines) or label, 0 if ok else 1, self.show_grid)
+                    return False
+                GLib.idle_add(done)
+            threading.Thread(target=work, daemon=True).start()
+
+        def bug_report(self):
+            self.page("Making a bug report…", "This takes a few seconds.")
+            self.finish_page()
+
+            def work():
+                tool = os.path.join(os.path.dirname(os.path.abspath(__file__)), NAME)
+                argv = [tool, "report"] if os.access(tool, os.X_OK) and not games_only() \
+                    else [sys.executable, os.path.abspath(__file__), "report"]
+                try:
+                    res = subprocess.run(argv, capture_output=True, text=True, timeout=300)
+                    m = re.search(r"Saved (\S+)", res.stdout)
+                    text = (f"Saved to {m.group(1)}. Passwords are left out, and your home "
+                            "folder and computer name replaced -- read it before posting it."
+                            if m else (res.stdout + res.stderr).strip()[-400:])
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    text = str(exc)
+                GLib.idle_add(self.message, "Bug report", text, 0, self.show_grid)
+            threading.Thread(target=work, daemon=True).start()
 
         def tab_is(self, name):
             tabs = self.tabs()
@@ -6270,6 +7422,11 @@ def ui_classes():
                                      down=lambda: self.scroll_by(scroll, 1))
                 self.win.show_all()
                 return False
+            if name == "Check":
+                self.flow = None
+                scroll.destroy()
+                self.check_page()
+                return False
             if name == "Not recognised":
                 self.flow = None
                 inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
@@ -6301,7 +7458,7 @@ def ui_classes():
                 image.set_size_request(180, 270)
                 image.get_style_context().add_class("cover")
                 card.pack_start(image, False, False, 0)
-                t = Gtk.Label(label=g["title"], xalign=0.5)
+                t = Gtk.Label(label=self.card_title(g), xalign=0.5)
                 t.set_ellipsize(3)                  # Pango.EllipsizeMode.END
                 t.set_max_width_chars(18)
                 t.get_style_context().add_class("card-title")
@@ -6433,6 +7590,64 @@ def ui_classes():
             return False
 
         # -- one game
+        def play_online(self, game):
+            """Who's playing, the game on this PC, then Dolphin's NetPlay with
+            the player's name in it. Online play doesn't touch anyone's saves."""
+            try:
+                session = Session(game, log=lambda m: print(m, flush=True))
+            except LookupError as exc:
+                return self.message("This game can't start", str(exc), 1, self.back_to(game))
+            launcher = launcher_path(session.parser["exe"])
+
+            def chose(player):
+                self.copy(game, session, lambda: self.ask_coop(
+                    game, player, lambda names: steps(player)), self.back_to(game))
+
+            def steps(player):
+                self.page(f"Play {game['title']} online", f"{player}  ·  Dolphin's NetPlay",
+                          "Ⓐ choose    Ⓑ back")
+                self.label("In Dolphin: Tools → Start NetPlay, then\n"
+                           f"  •  to host: Host → pick {game['title']} → Host, and send your "
+                           "friends the code it shows\n"
+                           "  •  to join: Join → enter a friend's code → Connect\n"
+                           "Everyone needs the same game file and the same Dolphin version. "
+                           "Online play doesn't change your saves.", "facts")
+                self.choices([("Open Dolphin", f"As {player}", lambda: launch(player)),
+                              ("Back", None, self.back_to(game))])
+                self.handlers["b"] = self.back_to(game)
+                self.finish_page()
+
+            def launch(player):
+                self.page("Dolphin is open", "The Game Library comes back when it closes.")
+                self.finish_page()
+                self.win.hide()
+
+                def work():
+                    try:
+                        subprocess.call(netplay_command(launcher, player),
+                                        stdin=subprocess.DEVNULL)
+                    except OSError as exc:
+                        print(f"Dolphin did not start: {exc}", flush=True)
+                    GLib.idle_add(lambda: (self.win.show_all(), self.win.fullscreen(),
+                                           self.open_game(game)) and False)
+                threading.Thread(target=work, daemon=True).start()
+            self.ask_player(game, chose, self.back_to(game))
+
+        def pick_other(self, game, others):
+            self.page(f"Versions of {nice_title(DISC_RE.sub('', game['stem']))}",
+                      "Each version keeps its own saves.", "Ⓐ open    Ⓑ back")
+            self.choices([(x["stem"], f"{human(x['size'])}" +
+                           ("  ·  On this PC" if is_installed(x) else ""),
+                           lambda x=x: self.open_game(x)) for x in others])
+            self.handlers["b"] = lambda: self.open_game(game)
+            self.finish_page()
+
+        def card_title(self, g):
+            """A game shown once for all its versions goes by its plain title."""
+            if getattr(self, "versions", {}).get(g["id"]):
+                return nice_title(DISC_RE.sub("", g["stem"]))
+            return g["title"]
+
         def open_game(self, game):
             self.selected = game
             state = load_state()
@@ -6481,8 +7696,17 @@ def ui_classes():
                               f"{ctl.EMULATORS[emu_key].name} has more than one layout",
                               lambda: self.ask_buttons(game, emu_key, self.back_to(game),
                                                        self.back_to(game), force=True)))
+            if emu_key in ONLINE_EMULATORS:
+                items.append(("Play online", "With friends over the internet, through "
+                              "Dolphin's NetPlay", lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
+            key = version_key(game)
+            others = [x for x in self.games if x["id"] != game["id"] and version_key(x) == key]
+            if others:
+                items.append(("Other versions", ", ".join(
+                    "/".join(sorted(game_regions(x))) or x["stem"] for x in others),
+                    lambda: self.pick_other(game, others)))
             items.append(("Back", None, lambda: self.show_grid(keep=game["id"])))
             self.choices(items, box=right)
             right.pack_start(self.mode_label, False, False, 0)
@@ -6807,6 +8031,16 @@ def main(argv=None):
     p = sub.add_parser("nas-upload", help="copy games only on this PC to the NAS")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_nas_upload)
+    p = sub.add_parser("health", help="is everything OK? the NAS, saves, space, emulators, keys")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_health)
+    p = sub.add_parser("send", help="send saves that could not reach the NAS")
+    p.set_defaults(func=cmd_send)
+    p = sub.add_parser("background", help="what the timer runs: waiting saves, the Steam tile")
+    p.set_defaults(func=cmd_background)
+    p = sub.add_parser("report", help="save a bug report for the games side")
+    p.add_argument("path", nargs="?")
+    p.set_defaults(func=cmd_report)
     p = sub.add_parser("tidy", help="remove games not played for a while (saves stay on the NAS)")
     p.add_argument("--days", type=int, default=60)
     p.add_argument("--dry-run", action="store_true")
@@ -6878,6 +8112,9 @@ def main(argv=None):
         p.add_argument("--print", action="store_true",
                        help="write a script to run with sudo instead of asking polkit")
         p.set_defaults(func=cmd_nas_add)
+    p = sub.add_parser("setup", help="first run: find the NAS, pick its share, players")
+    p.add_argument("--text", action="store_true", help="ask in the terminal, not on screen")
+    p.set_defaults(func=cmd_setup)
     p = sub.add_parser("nas-list")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_nas_list)

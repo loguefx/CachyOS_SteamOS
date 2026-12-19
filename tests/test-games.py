@@ -9,6 +9,7 @@ the real EmuDeck or a real NAS.
 """
 
 import argparse
+import errno
 import contextlib
 import importlib.machinery
 import importlib.util
@@ -1632,6 +1633,475 @@ def test_save_screens():
     g.resolve_conflict("Vic", game, None)
 
 
+def test_health():
+    print("is everything OK: the NAS, saves, space, emulators")
+    game = snes()
+    checks = g.health()
+    whats = [c["what"] for c in checks]
+    check("the library is counted", any(w.endswith("games in your library") for w in whats), True)
+    check("the saves folder is ready", "Saves folder is ready" in whats, True)
+    state = g.load_state()
+    state["games"].setdefault(game["id"], {})["pending"] = True
+    g.save_state(state)
+    other = os.path.join(HOME, "hc.srm")
+    write(other, "x\n")
+    play_rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(play_rom):
+        write(play_rom, "rom-sm\n")
+    if not g.read_save("Hc", game):
+        play(game, "Hc", save="new", fake="hc-1")
+        state = g.load_state()
+        state["games"][game["id"]]["pending"] = True
+        g.save_state(state)
+    g.keep_conflict("Hc", game, "retroarch", {f"saves/{game['stem']}.srm": other}, "Handheld",
+                    1, g.config())
+    real_free, real_wt = g.space_free, g.with_timeout
+    g.space_free = lambda cfg=None: 3 * 1024 ** 3
+
+    def full(func, *a, **k):
+        if getattr(func, "__name__", "") == "<lambda>":      # only the write test
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_wt(func, *a, **k)
+    g.with_timeout = full
+    try:
+        checks = g.health()
+    finally:
+        g.space_free, g.with_timeout = real_free, real_wt
+    by = {c["what"]: c for c in checks}
+    waiting = next((c for c in checks if c["what"].endswith("not on the NAS yet")), None)
+    check("a save waiting is said, with a fix", (waiting or {}).get("fix"),
+          ["Send them now", ["send"]])
+    check("a save changed in two places is said",
+          f"Hc's save for {game['title']} changed in two places" in by, True)
+    check("a full NAS is said in plain words",
+          any(w == "Saves can't be written to the NAS: the NAS is full" for w in by), True)
+    low = next((c for c in checks if c["what"].startswith("Only ")), {})
+    check("little space on this PC: a warning, and old games offered",
+          (low.get("level"), (low.get("fix") or [None])[0]),
+          ("warn", "Remove games not played for 60 days"))
+    check("the summary counts problems first", g.health_summary(checks).split(" ")[:2],
+          ["1", "problem,"])
+    code, out = quiet(g.cmd_health, argparse.Namespace(json=True))
+    check("as JSON for other tools", isinstance(json.loads(out), list), True)
+    g.resolve_conflict("Hc", game, None)
+    state = g.load_state()
+    state["games"][game["id"]]["pending"] = False
+    g.save_state(state)
+
+    print("the Check tab in the Game Library")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    seen = []
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def go():
+        st.win.show_all()
+        st.show_grid()
+        st.tab = len(st.tabs()) - 1
+        st.show_grid()
+        GLib.timeout_add(300, wait)
+        return False
+
+    def wait():
+        if getattr(st, "checks", None) is None:
+            return True
+        GLib.timeout_add(500, done)
+        return False
+
+    def done():
+        seen.extend(texts(st.win))
+        shots = os.environ.get("CC_SHOTS")
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, "check.png"), "png", [])
+        Gtk.main_quit()
+        return False
+    GLib.idle_add(go)
+    GLib.timeout_add(30000, Gtk.main_quit)
+    Gtk.main()
+    check("the last tab is Check, and it ends with a bug report",
+          ("Make a bug report" in seen, "Check again" in seen), (True, True))
+
+
+def test_second_device():
+    print("a second device: setup finds the NAS, the Deck's name, the timer's job")
+    fake = os.path.join(HOME, "fakebin")
+    os.makedirs(fake, exist_ok=True)
+    write(os.path.join(fake, "avahi-browse"),
+          "#!/bin/sh\necho '+;wlan0;IPv4;My\\032NAS;_smb._tcp;local'\n"
+          "echo '=;wlan0;IPv4;My\\032NAS;_smb._tcp;local;mynas.local;192.168.1.20;445;'\n"
+          "echo '=;wlan0;IPv6;My\\032NAS;_smb._tcp;local;mynas.local;fe80::1;445;'\n", 0o755)
+    write(os.path.join(fake, "smbclient"),
+          "#!/bin/sh\ncase \"$*\" in *-N*) echo 'session setup failed: "
+          "NT_STATUS_LOGON_FAILURE' >&2; exit 1;; esac\n"
+          "[ \"$PASSWD\" = right ] || { echo NT_STATUS_LOGON_FAILURE >&2; exit 1; }\n"
+          "echo 'Disk|Games|'; echo 'Disk|Media|'; echo 'IPC|IPC$|'; echo 'Disk|admin$|'\n",
+          0o755)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = fake + os.pathsep + old_path
+    try:
+        check("the NAS found on the network, by its own name",
+              g.discover_nas(), [{"name": "My NAS", "host": "mynas.local",
+                                  "address": "192.168.1.20"}])
+        check("a NAS that needs a login says so", g.list_shares("mynas.local"), ([], "login"))
+        check("logged in: its shares, without the hidden ones",
+              g.list_shares("mynas.local", "sam", "right"), (["Games", "Media"], None))
+        check("the password goes through the environment, never the command line",
+              "right" in open(os.path.join(fake, "smbclient")).read().split("PASSWD")[0],
+              False)
+    finally:
+        os.environ["PATH"] = old_path
+    real_host = g.socket.gethostname
+    g.socket.gethostname = lambda: "steamdeck"
+    try:
+        check("a Deck's default name reads as Steam Deck in a save's history",
+              g.device_name(), "Steam Deck")
+    finally:
+        g.socket.gethostname = real_host
+    rel = os.path.join(HOME, "os-release")
+    write(rel, 'NAME="SteamOS"\nID=steamos\n')
+    check("SteamOS is known", g.os_id(rel), "steamos")
+    code, out = quiet(g.cmd_report, argparse.Namespace(path=os.path.join(HOME, "rep.txt")))
+    text = read(os.path.join(HOME, "rep.txt"))
+    check("a games bug report, with the check in it and the home folder hidden",
+          ("===== is everything OK =====" in text, HOME in text), (True, False))
+    calls = []
+    real_push, real_add = g.push_pending, g.live_add_store
+    g.push_pending = lambda cfg=None, log=None: calls.append("push") or 0
+    g.live_add_store = lambda page=None: calls.append("tile") or 5
+    state = g.load_state()
+    game = snes()
+    state["games"].setdefault(game["id"], {})["pending"] = True
+    g.save_state(state)
+    try:
+        quiet(g.cmd_background, argparse.Namespace())
+        check("the timer: a waiting save is sent; no Steam tile on a full install", calls,
+              ["push"])
+        os.makedirs(os.path.dirname(g.GAMES_ONLY_MARK), exist_ok=True)
+        write(g.GAMES_ONLY_MARK, "")
+        calls.clear()
+        quiet(g.cmd_background, argparse.Namespace())
+        quiet(g.cmd_background, argparse.Namespace())
+        check("games-only: the Game Library tile too, then not again for an hour",
+              calls, ["push", "tile", "push"])
+    finally:
+        g.push_pending, g.live_add_store = real_push, real_add
+        os.unlink(g.GAMES_ONLY_MARK)
+        state = g.load_state()
+        state["games"][game["id"]]["pending"] = False
+        g.save_state(state)
+
+    print("the setup screens")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    real = (g.discover_nas, g.list_shares, g.connect_share)
+    g.discover_nas = lambda timeout=4: [{"name": "My NAS", "host": "mynas.local",
+                                         "address": "192.168.1.20"}]
+    g.list_shares = lambda host, user="", password="": (["Games", "Media"], None)
+    asked = []
+    g.connect_share = lambda share, user="", password="", log=None: (
+        asked.append(share) or (True, "Connected"))
+    shots = os.environ.get("CC_SHOTS")
+    seen = {}
+    finished = []
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def shoot(name):
+        seen[name] = texts(st.win)
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, name + ".png"), "png", [])
+
+    steps = [("find", lambda: st.on_action("a")),           # the NAS
+             ("share", lambda: st.on_action("a")),          # the first share
+             ("done", lambda: st.on_action("a"))]
+
+    def go():
+        st.win.show_all()
+        st.setup(lambda: finished.append(True) or Gtk.main_quit())
+        GLib.timeout_add(900, step)
+        return False
+
+    def step():
+        if not steps:
+            return False
+        name, act = steps.pop(0)
+        shoot(name)
+        act()
+        GLib.timeout_add(900, step)
+        return False
+    GLib.idle_add(go)
+    GLib.timeout_add(20000, Gtk.main_quit)
+    Gtk.main()
+    g.discover_nas, g.list_shares, g.connect_share = real
+    check("the NAS found is offered first", "My NAS" in seen.get("find", []), True)
+    check("then its shares", "Games" in seen.get("share", []), True)
+    check("picked: connected through nas-add, then into the library",
+          (asked, bool(finished)), (["//mynas.local/Games"], True))
+
+
+def test_tidy_library():
+    print("the library tidied: discs as one game, each game once")
+    ps1 = os.path.join(NAS, "playstation", "PlayStation 1")
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 1).cue"),
+          'FILE "Final Fantasy VII (USA) (Disc 1).bin" BINARY\n')
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 1).bin"), "d1")
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 2).cue"),
+          'FILE "Final Fantasy VII (USA) (Disc 2).bin" BINARY\n')
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 2).bin"), "d2")
+    snes_dir = os.path.join(NAS, "Nintendo", "SNES")
+    write(os.path.join(snes_dir, "Super Mario Kart (USA).sfc"), "smk-u")
+    write(os.path.join(snes_dir, "Super Mario Kart (Europe).sfc"), "smk-e")
+    quiet(g.cmd_scan)
+    games = g.read_library()
+    ff = [x for x in games if x["stem"].startswith("Final Fantasy VII")]
+    check("two discs are one game", [(x["title"], x["launch"]) for x in ff],
+          [("Final Fantasy VII", "Final Fantasy VII (USA).m3u")])
+    check("with every disc and its tracks", sorted(ff[0]["files"]), sorted([
+        "Final Fantasy VII (USA) (Disc 1).cue", "Final Fantasy VII (USA) (Disc 1).bin",
+        "Final Fantasy VII (USA) (Disc 2).cue", "Final Fantasy VII (USA) (Disc 2).bin"]))
+    g.copy_game(ff[0])
+    check("downloaded: a playlist of the discs, in order, is what starts",
+          read(g.local_launch(ff[0])),
+          "Final Fantasy VII (USA) (Disc 1).cue\nFinal Fantasy VII (USA) (Disc 2).cue\n")
+    check("and it counts as on this PC", g.is_installed(ff[0]), True)
+    smk = sorted((x for x in games if "Mario Kart" in x["stem"]), key=lambda x: x["stem"])
+    shown, others = g.one_per_game(games)
+    pick = [x["stem"] for x in shown if "Mario Kart" in x["stem"]]
+    check("two regions: one card, the first region in the order", pick,
+          ["Super Mario Kart (USA)"])
+    check("the other version is kept for its screen",
+          [x["stem"] for x in others[next(x["id"] for x in smk if "USA" in x["stem"])]],
+          ["Super Mario Kart (Europe)"])
+    check("GAMES_REGIONS changes the order",
+          g.pick_version(smk, cfg={"GAMES_REGIONS": "Europe, USA"})["stem"],
+          "Super Mario Kart (Europe)")
+    europe = next(x for x in smk if "Europe" in x["stem"])
+    _installed(europe)
+    check("a version already on this PC is the one shown", g.pick_version(smk)["stem"],
+          "Super Mario Kart (Europe)")
+    g.remove_local(europe)
+    check("a game's regions read from its tags",
+          (g.game_regions({"stem": "Zelda (USA, Europe) (Rev 2)"}),
+           g.game_regions({"stem": "Star Wars (U) (V1.1) [!]"})),
+          ({"USA", "Europe"}, {"USA"}))
+
+
+def test_full_nas_never_harms_a_save():
+    print("a NAS that fills up mid-save: its save untouched, the new one waits here")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    play(game, "Full", save="new", fake="full-1")
+    nas = os.path.join(g.save_files_dir("Full", game, "retroarch"), "saves",
+                       game["stem"] + ".srm")
+    before = read(nas)
+    real_copy = g.shutil.copy2
+
+    def full(src, dst, *a, **k):
+        if str(dst).endswith(".cc-new"):
+            with open(dst, "w") as fh:
+                fh.write("half")                       # a copy cut off part way
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst, *a, **k)
+    g.shutil.copy2 = full
+    try:
+        code, out = play(game, "Full", save="continue", fake="full-2")
+    finally:
+        g.shutil.copy2 = real_copy
+    folder = os.path.dirname(nas)
+    check("the NAS save is exactly as it was", read(nas), before)
+    check("no half-copied file left beside it",
+          [n for n in os.listdir(folder) if n.endswith(".cc-new")], [])
+    check("the new save waits on this PC, to be sent later",
+          g.load_state()["games"][game["id"]]["pending"], True)
+    code, out = quiet(g.cmd_send, argparse.Namespace())
+    check("room again: it is sent", (read(nas).endswith("full-2\n"),
+                                     g.load_state()["games"][game["id"]]["pending"]),
+          (True, False))
+
+
+def test_carry_on_and_coop():
+    print("carry on where you stopped, on any device")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    play(game, "Alex", save="continue", fake="carry-1")
+    rec = g.read_recent()["Alex"]
+    check("a save on the NAS notes where it stopped",
+          (rec["game"], rec["device"]), (game["id"], g.device_name()))
+    check("the device it was played on isn't offered its own game",
+          [o["player"] for o in g.carry_on_offers(g.read_library())], [])
+    data = g.read_json(g.recent_file(), {})
+    data["players"]["Alex"].update(device="Steam Deck", when=time.time() + 5,
+                                   **{"with": ["Sam"]})
+    g.write_json(g.recent_file(), data)
+    offers = g.carry_on_offers(g.read_library())
+    check("played on the Deck since: offered here, with who played along",
+          [(o["player"], o["game"]["id"], o["device"], o["with"]) for o in offers],
+          [("Alex", game["id"], "Steam Deck", ["Sam"])])
+    g.mark_carry_seen(offers)
+    check("'Not now': not offered again", g.carry_on_offers(g.read_library()), [])
+    data["players"]["Alex"]["when"] = time.time() - 20 * 86400
+    g.write_json(g.recent_file(), data)
+    g.save_state({**g.load_state(), "carry_seen": {}})
+    check("nor two weeks later", g.carry_on_offers(g.read_library()), [])
+    g.set_quick_start(game, "Alex")
+    other = next(x for x in g.read_library() if x["id"] != game["id"])
+    check("carry on: the tile starts straight into the save, once, and only that game",
+          (g.take_quick_start(other), g.take_quick_start(game) is None),
+          (None, True))
+    g.set_quick_start(game, "Alex")
+    check("", (g.take_quick_start(game) or {}).get("player"), "Alex")
+    check("when it was", (g.ago(time.time() - 600), g.ago(time.time() - 90000)),
+          ("10 minutes ago", "yesterday"))
+
+    print("co-op: whose controller is whose")
+    sysfs = os.path.join(HOME, "sys")
+    devs = os.path.join(HOME, "sysdevices")
+    caps = "1000000000000000 0 0 0 0 0 0 0 0 0\n".replace("1000000000000000",
+                                                         format(1 << (0x130 % 64), "x"))
+    words = ["0"] * 12
+    words[-1 - 0x130 // 64] = format(1 << (0x130 % 64), "x")
+    for ev, name, uniq, virtual in (("event3", "DualSense Wireless Controller",
+                                     "a0:ab:51:11:22:33", False),
+                                    ("event4", "Xbox Wireless Controller", "", False),
+                                    ("event9", "Microsoft X-Box 360 pad 0", "", True)):
+        real = os.path.join(devs, "devices", "virtual" if virtual else "pci0000", "input", ev)
+        write(os.path.join(real, "name"), name + "\n")
+        write(os.path.join(real, "uniq"), uniq + "\n")
+        write(os.path.join(real, "phys"), "" if virtual else f"usb-{ev}\n")
+        write(os.path.join(real, "capabilities", "key"), " ".join(words) + "\n")
+        os.makedirs(os.path.join(sysfs, ev), exist_ok=True)
+        os.symlink(real, os.path.join(sysfs, ev, "device"))
+    pads = g.physical_pads(sysfs, "/dev/input")
+    check("the controllers in hand, not Steam's virtual copies",
+          [p["name"] for p in pads], ["DualSense Wireless Controller",
+                                      "Xbox Wireless Controller"])
+    steam = [{"slot": 0, "name": "Xbox Wireless Controller", "serial": ""},
+             {"slot": 1, "name": "DualSense", "serial": "A0AB51112233"}]
+    check("matched to Steam's slots: by serial, else by a name only one has",
+          (g.steam_slot_for(pads[0], steam), g.steam_slot_for(pads[1], steam)), (1, 0))
+    check("two of the same kind with no serial can't be told apart",
+          g.steam_slot_for({"name": "Xbox Wireless Controller", "uniq": ""},
+                           steam + [{"slot": 2, "name": "Xbox Wireless Controller"}]), None)
+
+    def apply(current, swaps):
+        slots = {s: i for i, s in enumerate(current) if s is not None}
+        for a, b in swaps:
+            slots[a], slots[b] = slots.get(b), slots.get(a)
+        return [next((s for s, who in slots.items() if who == i), None)
+                for i in range(len(current))]
+    for current in ([1, 0], [2, None], [2, 0, 1], [0, 1], [3, 2, 1, 0]):
+        want = [i if s is not None else None for i, s in enumerate(current)]
+        check(f"slots {current}: each player's controller in their own slot",
+              apply(current, g.slot_swaps(current)), want)
+    calls = []
+
+    class Page:
+        def evaluate(self, expr):
+            if "SwapControllerOrder" in expr:
+                calls.append(expr.split("(")[1].rstrip(")"))
+                return None
+            return steam
+
+        def close(self):
+            pass
+    real_page = g.steam_page
+    g.steam_page = lambda wait=2: Page()
+    try:
+        placed = g.order_controllers([pads[0], pads[1]])
+    finally:
+        g.steam_page = real_page
+    check("Steam's order changed so player 1's DualSense is player 1",
+          (placed, calls), ((2, 0), ["1,0"]))
+
+    if not broadway():
+        print("  (skipped the screens: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    shots = os.environ.get("CC_SHOTS")
+    real = (g.physical_pads, g.order_controllers, g.load_players)
+    g.physical_pads = lambda *a, **k: pads
+    ordered, started = [], []
+    g.order_controllers = lambda p: ordered.append(p) or (len(p), 0)
+    g.load_players = lambda cfg=None: ["Alex", "Sam", "Vic"]
+    st.p1_pad = pads[0]
+    st.pressing_pad = lambda: pads[1]
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def shoot(name):
+        seen[name] = texts(st.win)
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, name + ".png"), "png", [])
+    steps = [lambda: (st.win.show_all(), st.carry_on_page([{
+                 "player": "Alex", "game": game, "when": time.time() - 600,
+                 "device": "Steam Deck", "with": ["Sam"]}])),
+             lambda: shoot("carry"),
+             lambda: st.ask_coop(game, "Alex", lambda names: started.append(names)),
+             lambda: shoot("coop"),
+             lambda: (st.on_action("down"), st.on_action("a")),   # Sam joins
+             lambda: shoot("coop2"),
+             lambda: st.on_action("a"),                           # Start the game
+             lambda: None, lambda: Gtk.main_quit()]
+
+    def step():
+        steps.pop(0)()
+        return bool(steps)
+    GLib.timeout_add(600, step)
+    GLib.timeout_add(20000, Gtk.main_quit)
+    Gtk.main()
+    g.physical_pads, g.order_controllers, g.load_players = real
+    check("the offer names the game, the player, where and when",
+          [t for t in seen.get("carry", []) if "Steam Deck" in t],
+          ["Alex  ·  10 minutes ago on Steam Deck  ·  with Sam"])
+    check("asked who else is playing", "Anyone else playing?" in seen.get("coop", []), True)
+    check("Play online: Dolphin opened with the player's name and a code to share",
+          g.netplay_command("/l/dolphin-emu.sh", "Sam=1"),
+          ["/l/dolphin-emu.sh", "-C", "Dolphin.NetPlay.Nickname=Sam1",
+           "-C", "Dolphin.NetPlay.TraversalChoice=traversal"])
+    check("Sam joined on their own controller, and the game starts with both",
+          (started, ordered), ([["Alex", "Sam"]], [[pads[0], pads[1]]]))
+
+
 def test_gtk_versions():
     print("GTK 3 loads even with GTK 4 installed")
     code = ("import importlib.machinery, importlib.util\n"
@@ -1657,7 +2127,8 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_gtk_versions, test_open_emulator, test_found_saves,
              test_system_files, test_nas_setup, test_emudeck_question,
              test_save_versions, test_room_and_tidy, test_download_queue, test_rom_ids,
-             test_save_screens):
+             test_save_screens, test_health, test_second_device, test_tidy_library,
+             test_full_nas_never_harms_a_save, test_carry_on_and_coop):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

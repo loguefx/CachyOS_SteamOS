@@ -1,0 +1,11 @@
+[Unit]
+Description=Send saves that could not reach the NAS; keep the Game Library tile in Steam
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cachy-console-games background
+Nice=10
+# A NAS that went away mid-copy must not keep this running for ever.
+TimeoutStartSec=15min

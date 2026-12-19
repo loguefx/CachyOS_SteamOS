@@ -190,6 +190,19 @@ cd CachyOS_SteamOS
 ./install.sh
 ```
 
+### On a Steam Deck (games and saves only)
+
+```bash
+git clone https://github.com/loguefx/CachyOS_SteamOS.git
+cd CachyOS_SteamOS
+./install.sh            # on SteamOS this is --games-only: nothing needs sudo
+cachy-console-games setup
+```
+
+The Game Library and every player's saves, shared with your other devices
+through the NAS; Steam's Game Mode stays as it is. See
+[docs/using.md](docs/using.md#on-a-steam-deck-or-another-device).
+
 ## Using it
 
 Press the Steam, PlayStation, Xbox or Home button twice on a controller. That

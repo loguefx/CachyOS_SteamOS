@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-Start with `cachy-console status`: it checks the things most likely to be wrong and says how to fix them. If that does not explain it, `cachy-console report` (or **Save a bug report** in the Cachy Console window) saves everything an issue needs into one file, with passwords left out.
+Start with `cachy-console status`: it checks the things most likely to be wrong and says how to fix them. For games, saves and the NAS, the Game Library's **Check** tab (or `cachy-console games health`) does the same: whether the NAS is connected and has room, whether saves can be written there, saves still waiting to be sent, saves changed in two places, space on this PC, emulators missing for games you have, and keys or BIOS still needed. A problem with a fix has it as the choice (Ⓐ); `cachy-console games send` sends waiting saves now. If that does not explain it, `cachy-console report` (or **Save a bug report** in the Cachy Console window, or **Make a bug report** on the Game Library's Check tab) saves everything an issue needs into one file, with passwords left out.
 
 **A controller I plugged in does nothing (a PS5 controller works as a headset
 but not as a gamepad).** A system update probably installed a new kernel and

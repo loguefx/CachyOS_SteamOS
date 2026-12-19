@@ -3819,6 +3819,10 @@ def report(args):
     section("status", capture([*me, "status"]))
     section("displays", capture([HELPER_DISPLAY, "list"]))
     section("controllers", capture([HELPER_DISPLAY, "controllers"]))
+    games_tool = find_helper(f"{NAME}-games", required=False)
+    if games_tool:
+        section("games: is everything OK", capture([games_tool, "health"], timeout=120))
+        section("games: status", capture([games_tool, "status"], timeout=60))
     section("services", capture(
         ["systemctl", "--user", "status", "--no-pager", "-n", "0",
          f"{NAME}-watch.service", f"{NAME}-audio.service"]))

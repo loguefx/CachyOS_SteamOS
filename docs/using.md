@@ -402,7 +402,12 @@ gets a tile of its own. Each player's saves live on the NAS.
    Emulation).
 
 **In the Game Library**: Ⓛ Ⓡ switch between *On this PC*, *All games*, each
-system, and *Not recognised*; Ⓐ opens a game. A game shows who has saves for it.
+system, and *Not recognised*; Ⓐ opens a game. A game shows who has saves for it. A game in
+more than one region shows once (the region order is `GAMES_REGIONS`), with
+the others under **Other versions**; a game on several discs (`(Disc 1)`,
+`(Disc 2)` side by side) is one game, downloaded with every disc and started
+from a playlist, so the emulator changes discs by itself. The **Check** tab says
+whether everything is OK.
 **Install** asks who's playing and which save (**Continue my save** from the
 NAS, or **Start a new save**), then downloads the game in the background: keep
 browsing and install more, they wait their turn. The library's top line shows
@@ -433,7 +438,36 @@ cachy-console games list            # every game, its id, and whether it is on t
 cachy-console games players rename "Player 2" Sam
 cachy-console games remove ID       # delete a game's copy now (its saves stay on the NAS)
 cachy-console games tidy --days 60  # remove games not played for 60 days (--dry-run to see)
+cachy-console games health         # is everything OK? (the Game Library's Check tab)
+cachy-console games send           # send saves that couldn't reach the NAS
+cachy-console games setup          # find the NAS on the network and connect it
 ```
+
+#### Carry on anywhere, and co-op
+
+**Carry on where you stopped.** Each save that reaches the NAS notes who played
+what, when and on which device. Open the Game Library on another device and it
+first offers **Carry on with Super Metroid — Alex, 10 minutes ago on Steam
+Deck**: one press downloads the game if needed and starts it with that save, no
+questions. **Not now** opens the library and doesn't offer it again. Name each
+device with `GAMES_DEVICE_NAME` ("Living room TV"); otherwise its computer name
+is used (a Deck's is shown as "Steam Deck").
+
+**Play online.** A GameCube or Wii game's screen in the Game Library has **Play
+online**: it asks who's playing, downloads the game if needed, and opens Dolphin
+with that player's name as the NetPlay nickname and the traversal server set
+(friends join with a code, no router setup) -- for that run only. In Dolphin:
+Tools → Start NetPlay, then Host (pick the game, share the code) or Join (enter
+a friend's code). Everyone needs the same game file and Dolphin version. Online
+play doesn't change saves. The Game Library comes back when Dolphin closes.
+
+**Co-op.** With two or more controllers connected, a game asks **Anyone else
+playing?** before it starts. Whoever picked their name is player 1, on the
+controller they pressed with; to join, pick your name and press Ⓐ on *your own*
+controller. Steam's controller order is then set to match, so each controller
+drives its own player in the game. The save is player 1's. A controller that
+can't be told apart from another of the same kind (no serial, same name) keeps
+Steam's order. Its last co-op partners are shown with a carry-on offer.
 
 #### Controllers: players and buttons
 
@@ -561,6 +595,39 @@ and games that are only on this PC -- and offers the next step as a button:
 
 From a terminal: `cachy-console-games nas-check`, `nas-prepare <folder>`,
 `nas-upload [--dry-run]`.
+
+**No NAS set yet?** The Game Library starts with its own setup: it finds the
+NAS on your network by itself (as a file manager does), lists its shares, asks
+for the login if it needs one, connects it and finds the games folder on it.
+Players already on the NAS are there straight away. In a terminal:
+`cachy-console-games setup --text`. Connecting asks for this device's own
+password once, to set the share up; that window can't show inside Steam's
+Game Mode, so do the first setup on the desktop.
+
+#### On a Steam Deck, or another device
+
+The same Game Library and saves work on a second device, so you can carry on
+a game where you left it:
+
+```
+./install.sh --games-only     # the default on SteamOS
+cachy-console-games setup     # find the NAS, pick its share
+```
+
+That installs only the games part, in your home folder: nothing needs sudo,
+and SteamOS's read-only system is left alone. Steam's own Game Mode stays as
+it is. You get:
+
+- **Game Library** in Steam's library (after Steam's next start) and in the app menu
+- the same players, saves and save history as every other device, with saves
+  shown as made on "Steam Deck"
+- saves made offline (on a trip, say) sent by themselves every few minutes once
+  the NAS is reachable again; played elsewhere meanwhile, both are kept and
+  you're asked which to keep
+- the Analogue Pocket sync when its card goes in
+
+GTK for Python (`python-gobject`) is needed for the screens; the installer and
+`cachy-console-games health` say if it is missing. Not tried on a real Deck yet.
 
 #### Analogue Pocket
 
