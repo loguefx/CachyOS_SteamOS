@@ -690,6 +690,30 @@ don't see two; turn RetroAchievements off and theirs come back.
 From a terminal: `cachy-console-achievements status`, `sync`, `recent`, or
 `popup "Test"` to see the popup.
 
+#### Who plays on this device, and the newest saves
+
+**Who plays on this device** (Cachy Console → Emulators → Games on your NAS,
+`DEVICE_PLAYER`): pick a player and their games start without the Who's
+playing? screen, and their saves are the ones this device keeps up to date.
+Someone else playing: press Ⓑ on the next screen for the full list. "Ask each
+time" suits a device everyone shares.
+
+**The newest saves, kept on each device** (`GAMES_FETCH_AHEAD`, on). Every few
+minutes, while the NAS is reachable, each game on the device gets its player's
+newest save from the NAS: a Deck picked up for a trip carries on from what you
+played on the TV last night, without the NAS. A save is never lost doing it:
+
+- Versions decide, never file times: each save on the NAS has a number that
+  goes up by one each time it's sent, and each device remembers the number it
+  last had. Only a higher number is fetched.
+- A save that changed on the device and never reached the NAS (played offline,
+  or in the emulator outside Cachy Console) is sent first. If the NAS moved on
+  meanwhile, both are kept and you pick one the next time you play.
+- A game whose emulator is open is left until it closes, and whatever a fetch
+  replaces is put aside first, as at the start of a game.
+
+`cachy-console-games fetch` does it now.
+
 #### Analogue Pocket
 
 Put the Pocket's microSD card in this PC and its saves are synced with the NAS
@@ -706,8 +730,14 @@ the Pocket's openFPGA cores and RetroArch keep those saves as the same bytes.
 - Saves are matched by ROM name, or by the ROM's checksum when the Pocket's
   copy (`Assets/<console>/common/`) is named differently. A save for a game the NAS
   does not have yet is kept under its name, ready for when it is added.
-- Whose saves: **Cachy Console → Emulators → Whose saves the Pocket has**
-  (`POCKET_PLAYER`); empty means the only player, else the last who played.
+- Whose saves: **Cachy Console → Emulators → Whose saves are on the Pocket**,
+  a list of your players (`POCKET_PLAYER`). "Whoever plays on this device"
+  follows **Who plays on this device** below.
+- Which save is newer is never decided by the Pocket's clock (it can be
+  anything after time away, and the card's file times carry no time zone).
+  For each save, the PC remembers what the card and the NAS held the last
+  time the card was here; whichever side changed since then goes to the
+  other. Only when both changed is it a choice, and then both are kept.
 - `cachy-console games pocket --dry-run` shows what a sync would do;
   `cachy-console games pocket` syncs now.
 

@@ -2171,7 +2171,8 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     rec = state["games"].setdefault(game["id"], {})
     rec.update(owner=player, emulator=emu_key, files=sorted(files),
                synced=nas.get("updated", 0) if choice == "continue" and nas_ok else 0,
-               synced_version=save_version(nas), pending=False, new_save=(choice == "new"))
+               synced_version=save_version(nas), pending=False, new_save=(choice == "new"),
+               synced_hash=nas.get("hash") if choice == "continue" and nas_ok else None)
     save_state(state)
     return files
 
@@ -2228,6 +2229,8 @@ def _push_saves(game, player, emu_key, roots, files, cfg, log, partners, home):
         rec = state["games"].setdefault(game["id"], {})
         rec.update(owner=player, emulator=emu_key, files=sorted(want), pending=False,
                    new_save=not want and rec.get("new_save", False))
+        if cur:
+            rec["synced_hash"] = cur.get("hash")
         save_state(state)
         log(f"No save to send for {player}: nothing changed." if want else
             f"No save yet for {player} in {game['title']}: nothing to send.")
@@ -2295,17 +2298,18 @@ def _push_saves(game, player, emu_key, roots, files, cfg, log, partners, home):
         note_recent(player, game, cfg, partners)
     except OSError:
         pass                    # where it stopped is a nicety; the save is what counts
+    new_hash = save_hash({k: os.path.join(fdir, k) for k in want})
     write_json(os.path.join(gdir, "save.json"), {
         "game": game["id"], "title": game["title"], "system": game["system"],
         "emulator": emu_key, "files": sorted(want), "updated": updated,
         "from": device_name(), "version": cur_v + 1, "base": cur_v,
-        "hash": save_hash({k: os.path.join(fdir, k) for k in want}),
+        "hash": new_hash,
         "conflicts": (cur or {}).get("conflicts", []), **_quiet_ids(game, cfg)})
     prune_history(gdir)
     state = load_state()
     rec = state["games"].setdefault(game["id"], {})
     rec.update(owner=player, emulator=emu_key, files=sorted(want), synced=updated,
-               synced_version=cur_v + 1, pending=False, new_save=False)
+               synced_version=cur_v + 1, pending=False, new_save=False, synced_hash=new_hash)
     rec["known"] = sorted(set(rec.get("known", [])) | want)
     save_state(state)
     log(f"Saved {len(want)} file(s) to the NAS for {player}" +
@@ -2600,6 +2604,76 @@ def push_pending(cfg=None, log=say):
             warn(f"{game['title']}: saves still not sent ({exc})")
             code = 1
     return code
+
+
+# Emulators the controllers helper doesn't know, by the name their process runs as.
+OPEN_PROCESS = {"retroarch": "retroarch", "eden": "eden"}
+
+
+def fetch_ahead(cfg=None, log=say):
+    """While the NAS is here: each game on this device gets its player's
+    newest save from the NAS, so it starts from the latest progress even
+    when the device is taken offline. Returns the titles brought up to date.
+
+    Never at the cost of a save: a game whose save changed here without
+    reaching the NAS is sent instead (both kept if the NAS moved on too); a
+    game whose emulator is open waits; whatever is replaced is put aside
+    first, as at the start of a game. Versions decide, never file times."""
+    cfg = cfg or config()
+    state = load_state()
+    games = read_library()
+    done = []
+    for gid, rec in list(state["games"].items()):
+        owner, emu_key = rec.get("owner"), rec.get("emulator")
+        emu = EMULATORS.get(emu_key or "")
+        if not owner or not emu or emu.tree or rec.get("pending") or \
+                "synced_version" not in rec:
+            continue        # whole-folder emulators hold every game's saves: at start only
+        game = find_game(gid, games)
+        if not game or not is_installed(game, state):
+            continue
+        process = OPEN_PROCESS.get(emu_key)
+        if ctl.EMULATORS.get(emu_key) is None and not process:
+            continue                    # can't tell whether it is open: at start only
+        if _is_open(emu_key, process):
+            continue
+        try:
+            nas = read_save(owner, game, cfg)
+        except OSError:
+            continue
+        if not nas or nas.get("emulator") != emu_key or \
+                save_version(nas) <= rec["synced_version"]:
+            continue
+        roots = save_roots(emu_key)
+        here = {k: key_path(k, roots) for k in rec.get("files", [])
+                if key_path(k, roots) and os.path.isfile(key_path(k, roots))}
+        if rec.get("synced_hash") is not None and here and \
+                save_hash(here) != rec["synced_hash"]:
+            # Played here outside Cachy Console since: this save goes up first.
+            try:
+                push_saves(game, owner, emu_key, roots, rec.get("files", []), cfg, log)
+            except OSError as exc:
+                log(f"{game['title']}: {exc}")
+            continue
+        try:
+            prepare_saves(game, owner, "continue", emu_key, roots, cfg, log=lambda m: None)
+        except OSError as exc:
+            log(f"{game['title']}: newest save not fetched ({exc})")
+            continue
+        done.append(game["title"])
+        log(f"{game['title']}: {owner}'s newest save is on this device.")
+    return done
+
+
+def cmd_fetch(_args):
+    if not saves_root() or not reachable(saves_root()):
+        warn("the NAS is not reachable")
+        return 1
+    push_pending(config())
+    done = fetch_ahead(config())
+    if not done:
+        say("Every game here already has its newest save.")
+    return 0
 
 
 # ---- saves found on the NAS in other layouts -----------------------------------------
@@ -3464,6 +3538,9 @@ def cmd_players(args):
             return 2
         rename_player_saves(args.name, args.new)
         names = save_players([args.new if n == args.name else n for n in names])
+    if getattr(args, "json", False):
+        say(json.dumps(names))
+        return 0
     for n in names:
         say(n)
     if not names:
@@ -4617,9 +4694,17 @@ def nas_to_pocket(player, game, src, dst, cfg=None):
     os.replace(tmp, dst)
 
 
+def device_player(cfg=None):
+    """Who plays on this device (DEVICE_PLAYER), if that player still exists;
+    "" means ask each time."""
+    cfg = cfg or config()
+    name = (cfg.get("DEVICE_PLAYER") or "").strip()
+    return name if name and name in load_players(cfg) else ""
+
+
 def pocket_player(cfg=None):
     cfg = cfg or config()
-    name = (cfg.get("POCKET_PLAYER") or "").strip()
+    name = (cfg.get("POCKET_PLAYER") or "").strip() or device_player(cfg)
     if name:
         return name
     players = load_players(cfg)
@@ -6193,9 +6278,14 @@ def cmd_background(_args):
     """Every few minutes (a user timer): saves that could not reach the NAS
     are sent; on a games-only device the Game Library tile is put in Steam,
     since there is no console mode start to do it."""
-    if saves_waiting():
-        if all(reachable(r) for r in [saves_root()] if r):
+    if saves_root() and reachable(saves_root()):
+        if saves_waiting():
             push_pending(config(), log=lambda m: None)
+        if is_on(config().get("GAMES_FETCH_AHEAD"), default=True):
+            try:
+                fetch_ahead(config(), log=lambda m: None)
+            except OSError:
+                pass                # tried again on the next tick
     if games_only() and library_root() and is_on(config().get("GAMES_IN_STEAM"), default=True):
         state = load_state()
         if not state.get("store_appid_checked") or time.time() - state.get(
@@ -7363,6 +7453,14 @@ def ui_classes():
 
         def ask_player(self, game, then, back):
             players = load_players()
+            owner = device_player()
+            if owner and getattr(self, "auto_player", None) != game["id"]:
+                # This device's player, without asking; Ⓑ on the next screen
+                # comes back here to the full list, to play as someone else.
+                self.auto_player = game["id"]
+                self.p1_pad = self.pressing_pad()
+                return then(owner)
+            self.auto_player = None
             state = load_state()
             last = state.get("last_player")
             here = state["games"].get(game["id"], {}).get("owner")
@@ -8958,6 +9056,7 @@ def ui_classes():
 
         def open_game(self, game):
             self.selected = game
+            self.auto_player = None
             state = load_state()
             here = is_installed(game, state)
             self.clear(wide=True)
@@ -9398,11 +9497,14 @@ def main(argv=None):
     p.add_argument("--save", choices=("continue", "new"))
     p.add_argument("--no-ui", action="store_true")
     p.set_defaults(func=cmd_play)
+    p = sub.add_parser("fetch", help="each game here gets its player's newest save now")
+    p.set_defaults(func=cmd_fetch)
     p = sub.add_parser("players")
     p.add_argument("action", nargs="?", choices=("list", "add", "rename", "remove"),
                    default="list")
     p.add_argument("name", nargs="?")
     p.add_argument("new", nargs="?")
+    p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_players)
     p = sub.add_parser("mode")
     p.add_argument("id")

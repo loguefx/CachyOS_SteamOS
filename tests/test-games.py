@@ -2588,6 +2588,82 @@ def test_library_screen_and_achievements():
     check("Ⓑ back to the list", seen.get("back"), True)
 
 
+def test_device_player_and_fetch_ahead():
+    print("a device's own player, and each game kept on its newest save")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    key = f"saves/{game['stem']}.srm"
+    play(game, "Fay", save="new", fake="fay-1")
+    _installed(game)
+    nas = os.path.join(g.save_files_dir("Fay", game, "retroarch"), key)
+
+    def deck_saves(text):
+        """Another device sends a newer save."""
+        write(nas, text)
+        rec = g.read_save("Fay", game)
+        rec.update(version=g.save_version(rec) + 1, base=g.save_version(rec), updated=0,
+                   hash=g.save_hash({key: nas}), **{"from": "Steam Deck"})
+        g.write_json(os.path.join(g.player_save_dir("Fay", game), "save.json"), rec)
+
+    orig_open = g._is_open
+    g._is_open = lambda k, p: False
+    try:
+        deck_saves("from-the-deck\n")
+        g._is_open = lambda k, p: True
+        check("not while its emulator is open", (quiet(g.fetch_ahead), read(srm)),
+              (([], ""), "fay-1\n"))
+        g._is_open = lambda k, p: False
+        code, out = quiet(g.fetch_ahead)
+        check("the newer save fetched to this device", (read(srm), game["title"] in out),
+              ("from-the-deck\n", True))
+        check("and only once", quiet(g.fetch_ahead)[1].strip(), "")
+        print("  a save changed here without reaching the NAS is never replaced")
+        with open(srm, "a") as fh:
+            fh.write("played-here\n")
+        deck_saves("from-the-deck-2\n")
+        quiet(g.fetch_ahead)
+        kept = g.save_conflicts("Fay", game)
+        check("this device's save kept, the NAS's left, nothing overwritten",
+              (read(srm), read(nas), len(kept)),
+              ("from-the-deck\nplayed-here\n", "from-the-deck-2\n", 1))
+        g.resolve_conflict("Fay", game, None)
+    finally:
+        g._is_open = orig_open
+
+    print("who plays on this device")
+    orig_config = g.config
+    try:
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay"}
+        check("a player who exists", g.device_player(), "Fay")
+        check("the Pocket follows it", g.pocket_player(), "Fay")
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay", "POCKET_PLAYER": "Vic"}
+        check("unless the Pocket has its own", g.pocket_player(), "Vic")
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Nobody"}
+        check("a player who's gone means ask", g.device_player(), "")
+        code, out = quiet(g.cmd_players, argparse.Namespace(action="list", name=None,
+                                                            new=None, json=True))
+        check("players as JSON for Settings", "Fay" in json.loads(out), True)
+        if broadway():
+            GLib, Gdk, Gtk, _ = g._gtk()
+            _, Store, _ = g.ui_classes()
+            g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay"}
+            st = Store()
+            st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+            st.pressing_pad = lambda: None
+            got = []
+            st.ask_player(game, got.append, lambda: None)
+            first = list(got)
+            st.ask_player(game, got.append, lambda: None)   # Ⓑ on the next screen
+            check("its games start as that player; Ⓑ brings the list back",
+                  (first, got, st.list is not None), (["Fay"], ["Fay"], True))
+            st.win.destroy()
+    finally:
+        g.config = orig_config
+
+
 for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
@@ -2601,7 +2677,8 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
              test_nothing_to_send, test_controllers_matched, test_cut_off_files,
-             test_real_save_folders, test_library_screen_and_achievements):
+             test_real_save_folders, test_library_screen_and_achievements,
+             test_device_player_and_fetch_ahead):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

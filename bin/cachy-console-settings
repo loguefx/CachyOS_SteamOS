@@ -303,6 +303,16 @@ ALL_SETTINGS = (
         Setting("GAMES_CACHE", "text", "Where downloaded games go on this PC", "",
                 hint="Games are copied here from the NAS to play, so they load fast: pick a "
                      "fast drive in this PC. Empty: ~/Emulation/nas-games"),
+        Setting("DEVICE_PLAYER", "text", "Who plays on this device", "",
+                hint="Pick a player and their games start without the Who's playing? "
+                     "screen; their saves are the ones this device keeps up to date. "
+                     "Someone else playing: press Ⓑ on the next screen. \"Ask each "
+                     "time\" for a device everyone shares."),
+        Setting("GAMES_FETCH_AHEAD", "bool", "Keep the newest saves on this device", "on",
+                hint="While the NAS is reachable, every game on this device quietly gets "
+                     "its player's newest save, so taken offline it carries on from your "
+                     "latest progress. A save changed here goes to the NAS first; nothing "
+                     "is ever overwritten without being kept."),
         Setting("GAMES_AFTER_PLAY", "choice", "When you finish playing", "keep",
                 (("keep", "Keep the game on this PC until I remove it"),
                  ("remove", "Delete it from this PC (it downloads again next time)")),
@@ -335,11 +345,13 @@ ALL_SETTINGS = (
     )),
     ("emulators", "Analogue Pocket", (
         Setting("POCKET_SYNC", "bool", "Sync saves when the Pocket's microSD card is put in",
-                "on", hint="Game Boy, GBC, GBA, NES, SNES, Master System and Game Gear: the "
-                           "card's saves and the NAS's, the newer one winning."),
+                "on", hint="Game Boy, GBC, GBA, NES, SNES, Master System and Game Gear: each "
+                           "save goes whichever way it changed since the card was last here. "
+                           "The Pocket's clock is never trusted; played on both, both are kept "
+                           "and you pick one."),
         Setting("POCKET_PLAYER", "text", "Whose saves are on the Pocket", "",
-                hint="A player's name, as on the Who's playing? screen. Empty: the only "
-                     "player, or else whoever played last."),
+                hint="The player whose saves the card carries. \"Whoever plays on this "
+                     "device\" follows the setting above in Games on your NAS."),
     )),
     ("emulators", "Older: EmuDeck folders mirrored to a NAS", (
         Setting("EMUDECK_ROMS_FROM", "text", "Copy ROMs from the NAS into ~/Emulation/roms", "",
@@ -437,6 +449,21 @@ def save_all(values):
         except (OSError, subprocess.TimeoutExpired):
             pass
     return " Other settings saved; they apply the next time console mode starts."
+
+
+PLAYER_PICKERS = {"DEVICE_PLAYER": "Ask each time",
+                  "POCKET_PLAYER": "Whoever plays on this device"}
+
+
+def load_player_names():
+    """Every player, as the Game Library lists them (the NAS's list)."""
+    try:
+        out = subprocess.run([os.path.join(HERE, "cachy-console-games"), "players", "--json"],
+                             capture_output=True, text=True, timeout=30).stdout
+        names = json.loads(out.strip().splitlines()[-1]) if out.strip() else []
+    except (OSError, ValueError, subprocess.TimeoutExpired, IndexError):
+        return []
+    return [n for n in names if isinstance(n, str)]
 
 
 _RA = None
@@ -877,6 +904,45 @@ def run_gtk():
         def set_text(self, value):
             self.value = (value or "").strip()
             self.fill(self.rows)
+
+        def get_text(self):
+            return self.value
+
+    class PlayerPicker(Gtk.ComboBoxText):
+        """The players every device shares, as a list to pick from. Reads and
+        writes the name with get_text/set_text, like the text box it replaces."""
+
+        NONE = "-"
+
+        def __init__(self, none_label):
+            super().__init__()
+            self.none_label = none_label
+            self.value = ""
+            self.names = []
+            self.connect("changed", self._changed)
+            self.fill([])
+            in_background(load_player_names, self.fill, GLib.idle_add)
+
+        def _changed(self, _combo):
+            active = self.get_active_id()
+            if active is not None:
+                self.value = "" if active == self.NONE else active
+
+        def fill(self, names):
+            keep = self.value
+            self.names = names
+            self.remove_all()
+            self.append(self.NONE, self.none_label)
+            for name in names:
+                self.append(name, name)
+            if keep and keep not in names:
+                self.append(keep, f"{keep} (no such player now)")
+            self.value = keep
+            self.set_active_id(keep or self.NONE)
+
+        def set_text(self, value):
+            self.value = (value or "").strip()
+            self.fill(self.names)
 
         def get_text(self):
             return self.value
@@ -1556,6 +1622,8 @@ def run_gtk():
                                 widget.append(value, text)
                         elif s.key == "SCREEN_HA_ENTITY":
                             widget = DevicePicker()
+                        elif s.key in PLAYER_PICKERS:
+                            widget = PlayerPicker(PLAYER_PICKERS[s.key])
                         else:
                             widget = Gtk.Entry()
                             widget.set_width_chars(26)
