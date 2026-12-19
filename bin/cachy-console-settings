@@ -13,6 +13,7 @@ import importlib.util
 import json
 import os
 import subprocess
+import threading
 import sys
 
 APP_NAME = "Cachy Console"
@@ -272,10 +273,11 @@ ALL_SETTINGS = (
                 hint="Passed straight to gamescope, e.g. --hdr-itm-enabled"),
     )),
     ("emulators", "EmuDeck", (
-        Setting("EMUDECK", "bool", "Use EmuDeck with Cachy Console", "on",
-                hint="Its emulators and ES-DE in console mode, each emulator reading the "
-                     "games you download to this PC (~/Emulation/nas-games/<console>). Off: "
-                     "Cachy Console leaves EmuDeck's emulators alone. No EmuDeck yet: "
+        Setting("EMUDECK", "bool", "Use EmuDeck with Cachy Console", "ask",
+                hint="On: EmuDeck's emulators and ES-DE in console mode, each emulator "
+                     "listing the games you download (~/Emulation/nas-games/<console>), with "
+                     "its keys and BIOS from your NAS library. Turned on and saved, it is set "
+                     "up right away. Off: EmuDeck's emulators are left alone. No EmuDeck yet: "
                      "cachy-console emudeck install"),
         Setting("EMUDECK_AUTOMAP", "choice", "Controller buttons in Dolphin, Cemu and Ryujinx",
                 "off", (("off", "Keep my buttons (AutoMap off; no popup)"),
@@ -372,7 +374,10 @@ def load_all():
             values[s.key] = raw if raw in dict(s.choices) else s.default
         else:
             raw = (raw or "").strip().lower() or s.default
-            values[s.key] = s.off if raw in OFF_WORDS else s.on
+            if raw == "ask" and s.default == "ask":
+                values[s.key] = "ask"           # EmuDeck: not answered yet
+            else:
+                values[s.key] = s.off if raw in OFF_WORDS else s.on
     return values
 
 
@@ -382,6 +387,15 @@ def bool_value(setting, active):
 
 def is_active(value):
     return (value or "").strip().lower() not in OFF_WORDS
+
+
+def switch_on(value):
+    """A switch's state: "ask" (EmuDeck not answered yet) shows as off."""
+    return is_active(value) and (value or "").strip().lower() != "ask"
+
+
+EMUDECK_SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME")
+                                or os.path.expanduser("~/.config"), "EmuDeck", "settings.sh")
 
 
 def clean_text(value):
@@ -1107,6 +1121,97 @@ def run_gtk():
             # must not freeze the window.
             threading.Thread(target=lambda: GLib.idle_add(show_shares, shares()),
                              daemon=True).start()
+            self._nas_check_row(box, helper, library_entry)
+
+        def _nas_check_row(self, box, helper, library_entry):
+            """"Check NAS folders": what is where, in plain words, and the next
+            step offered as a button -- make a games folder, copy this PC's
+            games up, put keys and BIOS in place."""
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            row.set_margin_start(12)
+            label = Gtk.Label(xalign=0)
+            label.set_line_wrap(True)
+            label.set_max_width_chars(52)
+            label.get_style_context().add_class("dim-label")
+            label.set_text("See what Cachy Console finds on the NAS: games by console, "
+                           "saves, keys and BIOS, and games only on this PC.")
+            button = Gtk.Button(label="Check NAS folders")
+            row.pack_start(label, True, True, 0)
+            row.pack_end(button, False, False, 0)
+            box.pack_start(row, False, False, 0)
+
+            def run(argv, timeout=900):
+                try:
+                    res = subprocess.run([helper] + argv, capture_output=True, text=True,
+                                         timeout=timeout)
+                    return res.returncode, (res.stdout + res.stderr).strip()
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    return 1, str(exc)
+
+            def check():
+                code, out = run(["nas-check", "--json"], 300)
+                try:
+                    report = json.loads(out) if code == 0 else None
+                except ValueError:
+                    report = None
+                _, text = run(["nas-check"], 300) if report is not None else (1, out)
+                return report, text
+
+            def show(result):
+                report, text = result
+                button.set_sensitive(True)
+                label.set_text("Checked." if report is not None else "Could not check the NAS.")
+                dialog = Gtk.Dialog(title="Your NAS", transient_for=self, modal=True)
+                dialog.set_default_size(720, 520)
+                view = Gtk.Label(label=text, xalign=0, yalign=0)
+                view.set_line_wrap(True)
+                view.set_selectable(True)
+                scroll = Gtk.ScrolledWindow()
+                scroll.set_vexpand(True)
+                scroll.add(view)
+                dialog.get_content_area().pack_start(scroll, True, True, 8)
+                actions = {}
+                if report is not None:
+                    up = [sh for sh in report["shares"] if sh["reachable"]]
+                    if up and not report["library"]:
+                        actions[1] = ("Make a games folder on the NAS",
+                                      ["nas-prepare", os.path.join(up[0]["where"], "Games")])
+                    if report["library"] and report["no_folder_yet"]:
+                        actions[2] = ("Add the missing console folders",
+                                      ["nas-prepare", "--no-library",
+                                       report["library"][0]["folder"]])
+                    if report["this_pc_only"]:
+                        actions[3] = ("Copy this PC's games to the NAS", ["nas-upload"])
+                    if report["keys_ready"]:
+                        actions[4] = ("Put keys and BIOS in place now", ["system-files"])
+                for rid, (text_, _) in sorted(actions.items()):
+                    dialog.add_button(text_, rid)
+                dialog.add_button("Close", Gtk.ResponseType.CLOSE)
+                dialog.show_all()
+                answer = dialog.run()
+                dialog.destroy()
+                if answer in actions:
+                    name, argv = actions[answer]
+                    button.set_sensitive(False)
+                    label.set_text(f"{name}…")
+
+                    def act():
+                        code, out = run(argv)
+                        last = out.splitlines()[-1] if out else ("Done." if code == 0
+                                                                 else "Failed.")
+                        GLib.idle_add(lambda: (label.set_text(last), button.set_sensitive(True),
+                                               library_entry.set_text(
+                                                   load_all().get("GAMES_LIBRARY", "")))
+                                      and False)
+                    threading.Thread(target=act, daemon=True).start()
+                return False
+
+            def clicked(_b):
+                button.set_sensitive(False)
+                label.set_text("Looking through the NAS…")
+                threading.Thread(target=lambda: GLib.idle_add(show, check()),
+                                 daemon=True).start()
+            button.connect("clicked", clicked)
 
         def _ha_devices_row(self, box, picker):
             """Under the plug list: what was found, and a button to look again.
@@ -1436,7 +1541,7 @@ def run_gtk():
             values = load_all()
             for key, (s, widget) in self.setting_widgets.items():
                 if s.kind == "bool":
-                    widget.set_active(is_active(values[key]))
+                    widget.set_active(switch_on(values[key]))
                 elif s.kind == "choice":
                     widget.set_active_id(values[key])
                 else:
@@ -1505,13 +1610,17 @@ def run_gtk():
             save_perf(self.fps_combo.get_active_id(), self.filter_combo.get_active_id(),
                       self.overlay_check.get_active())
             values = {}
+            before = load_all()
             for key, (s, widget) in self.setting_widgets.items():
                 if s.kind == "bool":
                     values[key] = bool_value(s, widget.get_active())
+                    if before.get(key) == "ask" and not widget.get_active():
+                        values[key] = "ask"     # left off, not answered: still asked
                 elif s.kind == "choice":
                     values[key] = widget.get_active_id() or s.default
                 else:
                     values[key] = widget.get_text()
+            emudeck_before = (load_all().get("EMUDECK") or "").strip().lower()
             others = save_all(values)
             applied = False
             if audio and console_running():
@@ -1521,6 +1630,47 @@ def run_gtk():
             self.status.set_text(apply_message(self.choice, audio, applied, mic)
                                  + f" Player one: {primary_label(primary)}."
                                  + hidden + others)
+            if values.get("EMUDECK") == "on" and emudeck_before != "on":
+                self.integrate_emudeck(True)
+
+        def integrate_emudeck(self, on):
+            """EmuDeck set up (or left alone) by cachy-console-games, off this thread."""
+            helper = os.path.join(HERE, "cachy-console-games")
+            self.status.set_text("Setting up EmuDeck…" if on else "Saving your answer…")
+
+            def work():
+                try:
+                    res = subprocess.run([helper, "emudeck-integrate"] + ([] if on else ["--off"]),
+                                         capture_output=True, text=True, timeout=600)
+                    lines = (res.stdout + res.stderr).strip().splitlines()
+                    text = lines[-1] if lines else ("Done." if res.returncode == 0 else "Failed.")
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    text = f"EmuDeck could not be set up: {exc}"
+                GLib.idle_add(lambda: (self.status.set_text(text), self.reload()) and False)
+            threading.Thread(target=work, daemon=True).start()
+
+        def maybe_ask_emudeck(self):
+            """EmuDeck installed after Cachy Console: asked the first time this
+            window opens, never assumed."""
+            if (load_all().get("EMUDECK") or "ask").strip().lower() != "ask" or \
+                    not os.path.isfile(EMUDECK_SETTINGS):
+                return False
+            dialog = Gtk.MessageDialog(transient_for=self, modal=True,
+                                       message_type=Gtk.MessageType.QUESTION,
+                                       buttons=Gtk.ButtonsType.NONE,
+                                       text="EmuDeck is installed")
+            dialog.format_secondary_text(
+                "Use its emulators with Cachy Console? Each one then lists the games you "
+                "download, gets its keys and BIOS from your NAS library, and asks who is "
+                "playing so saves follow each player.\n\nYou can change this later in "
+                "Emulators -> Use EmuDeck with Cachy Console.")
+            dialog.add_buttons("No", 1, "Not now", 2, "Yes, use EmuDeck", 3)
+            dialog.set_default_response(3)
+            answer = dialog.run()
+            dialog.destroy()
+            if answer in (1, 3):
+                self.integrate_emudeck(answer == 3)
+            return False
 
         def on_queue_tiles(self, _button):
             ok, text = queue_couch_tiles()
@@ -1538,6 +1688,7 @@ def run_gtk():
             if self.win is None:
                 self.win = Window(self)
                 self.win.connect("destroy", self._on_destroy)
+                GLib.timeout_add(600, self.win.maybe_ask_emudeck)
             else:
                 # Opening the application again lands here rather than in a second
                 # process, and the window it raises may have been sitting open
@@ -1733,7 +1884,7 @@ def run_tk():
         values = load_all()
         for key, (s, v) in variables.items():
             if s.kind == "bool":
-                v.set(is_active(values[key]))
+                v.set(switch_on(values[key]))
             elif s.kind == "choice":
                 v.set(dict(s.choices)[values[key]])
             else:
@@ -1797,9 +1948,12 @@ def run_tk():
         save_perf(value_of(fps_var.get(), FPS_CHOICES),
                   value_of(filter_var.get(), FILTER_CHOICES), bool(overlay_var.get()))
         out = {}
+        before = load_all()
         for key, (s, v) in variables.items():
             if s.kind == "bool":
                 out[key] = bool_value(s, bool(v.get()))
+                if before.get(key) == "ask" and not v.get():
+                    out[key] = "ask"
             elif s.kind == "choice":
                 out[key] = value_of(v.get(), s.choices) or s.default
             else:

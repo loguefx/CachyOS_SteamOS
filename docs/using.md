@@ -293,8 +293,26 @@ where picking the television as the source captures console mode along with it.
 
 ## Emulators (EmuDeck)
 
-Console mode works with [EmuDeck](https://www.emudeck.com/). Turn it on in
-**Cachy Console → Emulators**, then:
+Console mode works with [EmuDeck](https://www.emudeck.com/). Cachy Console
+asks before it changes anything of EmuDeck's: the installer and the setup guide
+ask when EmuDeck is already installed. If you install EmuDeck later, you're
+asked the next time you open the Cachy Console window, open the Game Library,
+or start console mode (a **Set up EmuDeck** tile in the Emulation collection).
+**Not now** asks again next time.
+
+Saying yes sets every EmuDeck emulator up straight away:
+
+- each one lists the games you download (`~/Emulation/nas-games/<console>`),
+- keys, BIOS and firmware found in your NAS library are put where each
+  emulator reads them (see [Keys, BIOS and firmware](#keys-bios-and-firmware)),
+- opening an emulator from ES-DE's Emulators list asks which game and who is
+  playing, so saves follow each player.
+
+Said no by mistake? Turn **Use EmuDeck with Cachy Console** on in
+**Cachy Console → Emulators** and press Save: it is set up right away. From a
+terminal: `cachy-console-games emudeck-integrate` (`--off` to undo).
+
+No EmuDeck yet:
 
 ```
 cachy-console emudeck install   # Flathub for your user, then EmuDeck's installer page
@@ -322,6 +340,33 @@ both ways, and a save either side replaces is kept in a dated folder first:
 cachy-console emudeck history               # the dated folders, newest first
 cachy-console emudeck restore-saves STAMP   # put one back (with no game open)
 cachy-console emudeck push-saves            # send them now
+```
+
+### Keys, BIOS and firmware
+
+Some emulators need files from the console itself before games start: Switch
+`prod.keys`/`title.keys` and firmware, Wii U `keys.txt`, 3DS `aes_keys.txt`,
+PlayStation BIOS (`scph*.bin`), Sega CD, Dreamcast and other BIOS. Keep them
+anywhere in your NAS games folder (a `BIOS` or `Switch Keys` folder is fine).
+As console mode starts, each one is copied to the emulator EmuDeck installed:
+
+| Files | Go to |
+|---|---|
+| `prod.keys`, `title.keys` | Ryujinx (`~/.config/Ryujinx/system`) and Eden (`~/.local/share/eden/keys`) |
+| Switch firmware (a folder of `.nca` files) | Eden, as it is. Ryujinx installs firmware itself, once: the check below says where to click |
+| Wii U `keys.txt` | merged into Cemu's `keys.txt` |
+| `aes_keys.txt`, `seeddb.bin` | Azahar |
+| BIOS files (`scph5501.bin`, `gba_bios.bin`, `bios_CD_U.bin`...) | `~/Emulation/bios`, read by RetroArch, DuckStation and PCSX2, named as their cores expect |
+| `PS3UPDAT.PUP` | RPCS3 installs it itself, once: the check says how |
+
+A file already on the PC is never replaced, except key files, where a newer
+copy replaces the old one and the old one is kept with a date. What an
+installed emulator still needs is said too, e.g. "PCSX2 needs a PlayStation 2
+BIOS". Now rather than at the next start:
+
+```
+cachy-console-games system-files            # copy them now
+cachy-console-games system-files --dry-run  # only show what would go where
 ```
 
 ### Your NAS game library
@@ -462,6 +507,33 @@ A console folder you already have under a usual name (`psx`, `gamecube`,
 (when and where it was last saved) and `history/`, where every replaced save is
 kept, dated. The address can be typed as the file manager shows it, e.g.
 `smb://nas.local/Games/saves`, once that share is connected.
+
+**Saves already on the NAS.** Saves put there before, by hand or by an older
+EmuDeck copy (`psx/Crash (USA).srm`, a RetroArch save state,
+`gamecube/…/GC/USA/01-GZLE-….gci`, a Wii save in `Wii/title/…`), are found
+and matched to their game: by file name, or for GameCube and Wii by the disc's
+own id. They are listed in the Game Library's **Saves** tab and on the game's
+screen, and the save question offers **Use the save found on the NAS**: it
+becomes that player's save, put where their emulator reads it (a RetroArch
+PlayStation card works in DuckStation too). The files found are never moved or
+changed. `cachy-console-games saves` lists every save on the NAS.
+
+#### Setting up a NAS
+
+**Cachy Console → Emulators → Connect a NAS share**, then **Check NAS
+folders**. It says in plain words what is where -- the games folder and each
+console in it, folders it left out and why, the saves folder, keys and BIOS,
+and games that are only on this PC -- and offers the next step as a button:
+
+- **Make a games folder on the NAS**, when the share has none: a folder per
+  console this PC plays, `saves`, `BIOS`, and a note saying what goes where.
+- **Add the missing console folders** to a games folder you already have.
+- **Copy this PC's games to the NAS**: games in EmuDeck's ROM folders that the
+  NAS doesn't have (nothing on the NAS is replaced).
+- **Put keys and BIOS in place now**.
+
+From a terminal: `cachy-console-games nas-check`, `nas-prepare <folder>`,
+`nas-upload [--dry-run]`.
 
 #### Analogue Pocket
 

@@ -1180,6 +1180,202 @@ def test_open_emulator():
           g.emulator_key("/x/roms/emulators/dolphin-emu.sh"), "dolphin")
 
 
+def test_found_saves():
+    print("saves found on the NAS in other layouts")
+    root = g.saves_root()
+    psx = os.path.join(root, "psx")
+    write(os.path.join(psx, "Old.srm"), "old")
+    with open(os.path.join(psx, "Crash (USA).srm"), "wb") as fh:
+        fh.write(b"\0" * g.PSX_CARD)
+    write(os.path.join(psx, "libretro.core", "Crash (USA).state.auto"), "state")
+    write(os.path.join(psx, "libretro.core", "Crash (USA).state.auto.png"), "png")
+    gci = os.path.join(root, "gamecube", "dolphin-emu", "User", "GC", "USA", "01-GZLE-x.gci")
+    write(gci, "card")
+    write(os.path.join(root, "wii", "User", "Wii", "shared2", "sys", "SYSCONF"), "menu")
+    write(os.path.join(root, "wii", "User", "Wii", "title", "00010000", "525a4445", "data",
+                       "save.bin"), "wii-save")
+    disc = os.path.join(HOME, "discs", "gc", "Zelda (USA).rvz")
+    os.makedirs(os.path.dirname(disc))
+    with open(disc, "wb") as fh:
+        fh.write(b"RVZ\x01" + b"\0" * (0x58 - 4) + b"GZLE01" + b"\0" * 16)
+    wdisc = os.path.join(HOME, "discs", "wii", "Kart (USA).iso")
+    os.makedirs(os.path.dirname(wdisc))
+    with open(wdisc, "wb") as fh:
+        fh.write(b"RZDE01" + b"\0" * 16)
+    zelda = {"id": "gc-zelda", "system": "gc", "stem": "Zelda (USA)", "title": "Zelda",
+             "rel": "gc/Zelda (USA).rvz", "launch": "Zelda (USA).rvz", "folder": False,
+             "root": os.path.join(HOME, "discs"), "size": 1}
+    kart = {"id": "wii-kart", "system": "wii", "stem": "Kart (USA)", "title": "Kart",
+            "rel": "wii/Kart (USA).iso", "launch": "Kart (USA).iso", "folder": False,
+            "root": os.path.join(HOME, "discs"), "size": 1}
+    check("a disc's id read from an RVZ's header", g.disc_id(zelda), "GZLE01")
+    games = g.read_library() + [zelda, kart]
+    crash = next(x for x in games if x["title"] == "Crash")
+    players, found = g.walk_nas_saves(root)
+    g.match_found(found, games)
+    by = {(e["kind"], os.path.basename(e["path"])): e.get("game") for e in found}
+    check("a memory card file matched by name", by.get(("battery", "Crash (USA).srm")),
+          crash["id"])
+    check("a save state (and its picture) too",
+          (by.get(("state", "Crash (USA).state.auto")),
+           len(next(e for e in found if e["kind"] == "state")["files"])), (crash["id"], 2))
+    check("a GameCube card save matched by the disc's id", by.get(("gci", "01-GZLE-x.gci")),
+          "gc-zelda")
+    check("a Wii save matched by its title id", by.get(("wii", "data")), "wii-kart")
+    check("the Wii menu's own files are nobody's save",
+          any("SYSCONF" in f for e in found for f in e["files"]), False)
+    check("a save with no game left unmatched", by.get(("battery", "Old.srm"), "?"), None)
+    card = next(e for e in found if e["kind"] == "battery" and e.get("game") == crash["id"])
+    check("DuckStation gets a PlayStation card under the game's names",
+          sorted(g.found_targets(card, crash, "duckstation")),
+          ["saves/Crash (USA)_1.mcd", "saves/Crash_1.mcd"])
+    check("RetroArch the same file as its .srm",
+          list(g.found_targets(card, crash, "retroarch")), ["saves/Crash (USA).srm"])
+    state = next(e for e in found if e["kind"] == "state")
+    check("a RetroArch save state is no use to DuckStation",
+          g.found_targets(state, crash, "duckstation"), {})
+    gc = next(e for e in found if e["kind"] == "gci")
+    check("a GameCube save goes on Dolphin's card A",
+          list(g.found_targets(gc, zelda, "dolphin")), ["GC/USA/Card A/01-GZLE-x.gci"])
+    g._NAS_SAVES.clear()
+    session = g.Session(crash)
+    check("a found save is offered to a player with no save of their own",
+          (bool(session.found_saves()), session.needs_save_question("Bea")), (True, True))
+    quiet(g.import_found, card, "Bea", crash, "duckstation")
+    rec = g.read_save("Bea", crash)
+    check("used, it becomes that player's save",
+          (rec["emulator"], rec["files"]), ("duckstation",
+                                            ["saves/Crash (USA)_1.mcd", "saves/Crash_1.mcd"]))
+    check("the card's bytes copied in, the found file left where it was",
+          (os.path.getsize(os.path.join(g.save_files_dir("Bea", crash, "duckstation"),
+                                        "saves", "Crash_1.mcd")),
+           os.path.exists(os.path.join(psx, "Crash (USA).srm"))), (g.PSX_CARD, True))
+    g._NAS_SAVES.clear()
+    data = g.nas_saves(fresh=True)
+    check("listed with every save on the NAS: the player's and the found ones",
+          ([w for w, _ in data["players"].get(crash["id"], [])],
+           len(data["found"].get(crash["id"], []))), (["Bea"], 2))
+    check("and shown on the game's screen",
+          any(x.startswith("Found on the NAS") for x in g.save_lines(crash, ["Bea"])), True)
+
+
+def test_system_files():
+    print("keys, BIOS and firmware from the NAS library")
+    bios = os.path.join(EMU, "bios")
+    os.makedirs(bios, exist_ok=True)
+    ryu = os.path.join(HOME, ".config", "Ryujinx")
+    os.makedirs(ryu, exist_ok=True)
+    write(os.path.join(NAS, "Switch Keys", "prod.keys"), "new-keys")
+    write(os.path.join(NAS, "playstation bios", "scph1001.bin"), "bios")
+    write(os.path.join(NAS, "BIOS", "BIOS_CD_U.BIN"), "segacd")
+    write(os.path.join(NAS, "BIOS", "gba_bios.bin"), "nas-gba")
+    write(os.path.join(bios, "gba_bios.bin"), "mine!")
+    write(os.path.join(ryu, "system", "prod.keys"), "old")
+    os.utime(os.path.join(ryu, "system", "prod.keys"), (1, 1))
+    gta = os.path.join(NAS, "playstation", "PlayStation 1", "Grand Theft Auto (USA)")
+    write(os.path.join(gta, "dc_boot.bin"), "inside a game")
+    fw = os.path.join(NAS, "Switch Keys", "Firmware.19.0.1")
+    for i in range(22):
+        write(os.path.join(fw, f"{i:032x}" + (".cnmt.nca" if i % 2 else ".nca")), "nca")
+    eden = os.path.join(HOME, ".local", "share", "eden")
+    os.makedirs(eden, exist_ok=True)
+    write(os.path.join(LAUNCHERS, "pcsx2-qt.sh"), "#!/bin/sh\n", 0o755)
+    try:
+        lines = []
+        n = g.sync_system_files(log=lines.append)
+        check("Switch keys to Ryujinx, the older ones kept dated",
+              (read(os.path.join(ryu, "system", "prod.keys")),
+               any(f.startswith("prod.keys.bak-") for f in os.listdir(os.path.join(ryu, "system")))),
+              ("new-keys", True))
+        check("and to Eden", read(os.path.join(eden, "keys", "prod.keys")), "new-keys")
+        check("a PlayStation BIOS under the name RetroArch's cores look for",
+              read(os.path.join(bios, "scph1001.bin")), "bios")
+        check("Sega CD BIOS in the case its cores want",
+              os.path.exists(os.path.join(bios, "bios_CD_U.bin")), True)
+        check("a BIOS already here is never replaced", read(os.path.join(bios, "gba_bios.bin")),
+              "mine!")
+        check("nothing taken from inside a game's own folder",
+              os.path.exists(os.path.join(bios, "dc", "dc_boot.bin")), False)
+        reg = os.path.join(eden, "nand", "system", "Contents", "registered")
+        check("Switch firmware copied for Eden", len(os.listdir(reg)), 22)
+        check("what is still missing is said", any("PCSX2 needs" in x for x in lines), True)
+        lines2 = []
+        check("a second run has nothing to do",
+              (n > 0, g.sync_system_files(log=lines2.append)), (True, 0))
+    finally:
+        os.unlink(os.path.join(LAUNCHERS, "pcsx2-qt.sh"))
+        shutil.rmtree(eden)
+
+
+def test_nas_setup():
+    print("a NAS with no games folder yet gets one")
+    folder = os.path.join(HOME, "fresh-nas", "Games")
+    made = quiet(g.nas_prepare, folder)[0]
+    parsers = g.load_parsers()
+    names = sorted(os.listdir(folder))
+    check("a folder per console this PC plays, saves, BIOS and a note",
+          ("saves" in names, "BIOS" in names, "README - Cachy Console.txt" in names,
+           len(made) == len(g.playable_systems(parsers)) + 2), (True, True, True, True))
+    snes_dir = os.path.join(folder, g.console_folder_name("snes", g.alias_table({}, {}, parsers)))
+    write(os.path.join(snes_dir, "Test Game (USA).sfc"), "rom")
+    found = g.scan_library(folder, parsers, g.alias_table({}, {}, parsers))
+    check("and the scan reads a game put in it", [(x["system"], x["title"]) for x in found],
+          [("snes", "Test Game")])
+    check("made again: nothing changes", quiet(g.nas_prepare, folder)[0], [])
+    write(os.path.join(EMU, "roms", "snes", "Brand New (USA).sfc"), "new")
+    write(os.path.join(EMU, "roms", "snes", "Super Metroid (Japan, USA) (En,Ja).sfc"), "dup")
+    write(os.path.join(EMU, "roms", "snes", "systeminfo.txt"), "info")
+    only = g.roms_not_on_nas()
+    check("games only on this PC are found (and not ones already on the NAS)",
+          [os.path.basename(f) for f in only.get("snes", [])], ["Brand New (USA).sfc"])
+    lines = g.report_lines(g.nas_report())
+    check("the check says where the games folder is and what is only on this PC",
+          (any(x.startswith("Games folder: ") for x in lines),
+           any("only on this PC" in x for x in lines)), (True, True))
+    shutil.rmtree(os.path.join(EMU, "roms"))
+
+
+def test_emudeck_question():
+    print("EmuDeck: asked, not assumed")
+    settings = g.emudeck.EMUDECK_SETTINGS
+    had = os.path.exists(settings)
+    calls = []
+    real = (g.set_config, g.sync_emulator_folders, g.sync_system_files)
+    try:
+        write(settings, "")
+        check("EmuDeck here and never answered: asked",
+              g.emudeck_pending({"EMUDECK": "ask"}), True)
+        check("answered either way: not asked again",
+              (g.emudeck_pending({"EMUDECK": "on"}), g.emudeck_pending({"EMUDECK": "off"})),
+              (False, False))
+        entries = g.steam_entries([], "/x/games", store=False, setup=True)
+        check("a Steam tile asks the question in console mode",
+              [(e["LaunchOptions"], e["tags"]) for e in entries],
+              [("emudeck-setup", {"0": g.COLLECTION})])
+        g.set_config = lambda k, v: calls.append((k, v)) or True
+        g.sync_emulator_folders = lambda *a, **k: calls.append("folders")
+        g.sync_system_files = lambda *a, **k: calls.append("keys") or 0
+        quiet(g.emudeck_integrate, False)
+        check("no: kept, and EmuDeck's emulators left alone", calls, [("EMUDECK", "off")])
+        calls.clear()
+        quiet(g.emudeck_integrate, True)
+        check("yes (also later, after a no): set up right away",
+              calls[:3], [("EMUDECK", "on"), "folders", "keys"])
+        os.unlink(settings)
+        check("no EmuDeck: nothing to ask", g.emudeck_pending({"EMUDECK": "ask"}), False)
+    finally:
+        g.set_config, g.sync_emulator_folders, g.sync_system_files = real
+        if had:
+            write(settings, "")
+    toml = 'installDirs = ["/a"]\ninstallDirsEnabled = [true]\n'
+    new = g.shadps4_set(toml, ["/a", "/b"])
+    check("shadPS4's game folders, with their on switches",
+          (g.shadps4_folders(new), "installDirsEnabled = [true, true]" in new),
+          (["/a", "/b"], True))
+    check("Eden and shadPS4 list downloaded games too",
+          {"eden", "shadps4"} <= set(g.emulator_folder_settings()), True)
+
+
 def test_gtk_versions():
     print("GTK 3 loads even with GTK 4 installed")
     code = ("import importlib.machinery, importlib.util\n"
@@ -1202,7 +1398,8 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_gamepad, test_players, test_nas_shares, test_several_folders,
              test_esde, test_pocket, test_saves_layout,
              test_emulator_folders, test_more_emulator_lists,
-             test_gtk_versions, test_open_emulator):
+             test_gtk_versions, test_open_emulator, test_found_saves,
+             test_system_files, test_nas_setup, test_emudeck_question):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

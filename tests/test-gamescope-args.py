@@ -466,7 +466,7 @@ def emudeck_installed(world):
     open(os.path.join(world.config_home, "EmuDeck", "settings.sh"), "w").close()
 
 
-w = World("DISPLAY=HDMI-A-1\n", desktop_steam=True)
+w = World("DISPLAY=HDMI-A-1\nEMUDECK=on\n", desktop_steam=True)
 emudeck_installed(w)
 path = os.path.join(w.bin, "cachy-console-emudeck")
 with open(path, "w") as fh:
@@ -476,7 +476,7 @@ w.started()
 order = w.read("sequence")
 def at(entry):
     return order.index(entry) if entry in order else None
-check("on by itself once EmuDeck is installed: saves and new ROMs are brought in "
+check("said yes to and installed: saves and new ROMs are brought in "
       "with Steam closed: after the desktop "
       "client quits, before the session's starts",
       (at("emudeck before-session") is not None
@@ -485,6 +485,7 @@ check("on by itself once EmuDeck is installed: saves and new ROMs are brought in
 w.clean()
 for config, installed, label in (
         ("EMUDECK=off\n", True, "with EMUDECK off it is never run"),
+        ("EMUDECK=ask\n", True, "nor while EmuDeck is not answered for yet"),
         ("", False, "and without EmuDeck installed it is never run")):
     w = World("DISPLAY=HDMI-A-1\n" + config, desktop_steam=True)
     if installed:

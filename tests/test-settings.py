@@ -72,6 +72,10 @@ values = settings.load_all()
 check("an empty config reads as every default",
       values, {s.key: s.default for s in settings.all_settings()})
 
+check("EmuDeck not answered yet stays \"ask\", shown as off",
+      (values["EMUDECK"], settings.switch_on(values["EMUDECK"])), ("ask", False))
+write("EMUDECK=on\n")
+check("answered: on or off as usual", settings.load_all()["EMUDECK"], "on")
 write("HDR=ON\nBACKEND=x11\nVRR=no\nDECKY=off\nMOUSE_LAYOUT_APPS=\nAUDIO_FOCUS=\n")
 values = settings.load_all()
 check("choices are read case-insensitively", values["HDR"], "on")

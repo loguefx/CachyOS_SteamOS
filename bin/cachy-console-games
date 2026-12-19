@@ -1625,6 +1625,289 @@ def push_pending(cfg=None, log=say):
     return code
 
 
+# ---- saves found on the NAS in other layouts -----------------------------------------
+# Saves put on the NAS before Cachy Console, by hand or by EmuDeck's old copies
+# (psx/<game>.srm, gamecube/.../GC/USA/01-GOME-....gci, wii/.../Wii/title/...):
+# each is matched to its game -- by file name, or by the disc's own id for
+# GameCube and Wii -- so it is shown with the game and can become a player's
+# save. The files themselves are never moved or changed.
+
+SAVE_FILE_EXT = (".srm", ".sav", ".mcd", ".mcr", ".mc", ".dsv", ".eep", ".fla", ".sra",
+                 ".mpk", ".rtc")
+STATE_RE = re.compile(r"\.state(?:\d+|\.auto)?$", re.I)
+GCI_RE = re.compile(r"^[0-9A-Z]{2}-([0-9A-Z]{4})-.*\.gci$", re.I)
+WII_DATA_RE = re.compile(r"(?:^|/)Wii/title/00010000/([0-9a-fA-F]{8})/data(?=/)")
+DISC_IDS = os.path.join(STATE_DIR, "disc-ids.json")
+PSX_CARD = 128 * 1024           # a raw PlayStation memory card, as RetroArch and DuckStation keep it
+KIND_NAMES = {"battery": "game save", "state": "save state", "gci": "GameCube memory card save",
+              "wii": "Wii save"}
+_NAS_SAVES = {}
+
+
+def _hex_id(text):
+    try:
+        out = bytes.fromhex(text).decode("ascii")
+    except (ValueError, UnicodeDecodeError):
+        return ""
+    return out.upper() if re.fullmatch(r"[0-9A-Za-z]{4}", out) else ""
+
+
+def walk_nas_saves(root):
+    """(players' saves [(folder, save.json)], other saves found [entry]) under
+    the saves folder. An entry: {"kind", "path", "files", "updated", "size",
+    "stem" or "id4", "hint" (the console its top folder is named after)}."""
+    players, found, wii = [], [], {}
+    for top, dirs, files in os.walk(root):
+        rel_top = os.path.relpath(top, root).replace(os.sep, "/")
+        rel_top = "" if rel_top == "." else rel_top
+        if "save.json" in files:                # a player's save in Cachy Console's layout
+            rec = read_json(os.path.join(top, "save.json"), None)
+            if isinstance(rec, dict):
+                players.append((rel_top, rec))
+            dirs[:] = []
+            continue
+        dirs[:] = sorted(d for d in dirs if not d.startswith(".") and d != META)
+        hint = system_of_folder(rel_top.split("/")[0]) if rel_top else None
+        for name in sorted(files):
+            if name.startswith("."):
+                continue
+            rel = f"{rel_top}/{name}" if rel_top else name
+            try:
+                st = os.stat(os.path.join(top, name))
+            except OSError:
+                continue
+            m = WII_DATA_RE.search(rel)
+            if m:
+                key = rel[:m.end()]
+                e = wii.setdefault(key, {"kind": "wii", "path": key, "files": [], "updated": 0,
+                                         "size": 0, "id4": _hex_id(m.group(1)), "hint": "wii"})
+                e["files"].append(rel)
+                e["updated"] = max(e["updated"], st.st_mtime)
+                e["size"] += st.st_size
+                continue
+            entry = {"path": rel, "files": [rel], "updated": st.st_mtime, "size": st.st_size,
+                     "hint": hint}
+            gci = GCI_RE.match(name)
+            state = STATE_RE.search(name)
+            if gci:
+                entry.update(kind="gci", id4=gci.group(1).upper(), hint="gc")
+            elif name.lower().endswith(SAVE_FILE_EXT):
+                entry.update(kind="battery", stem=os.path.splitext(name)[0])
+            elif state:
+                entry.update(kind="state", stem=name[:state.start()])
+                if os.path.isfile(os.path.join(top, name + ".png")):
+                    entry["files"].append(rel + ".png")
+            else:
+                continue        # the Wii menu, the GameCube's own memory, settings...
+            found.append(entry)
+    found += [e for e in wii.values() if e["id4"]]
+    return players, found
+
+
+def disc_id(game, cfg=None):
+    """A GameCube or Wii disc's id ("GZLE01"), read from its header, or ""."""
+    if is_installed(game, cfg=cfg):
+        path = local_launch(game, cfg)
+    else:
+        path = os.path.join(game.get("root") or library_root(cfg),
+                            os.path.dirname(game["rel"]), game["launch"])
+    ext = path.lower().rsplit(".", 1)[-1]
+    at = {"rvz": 0x58, "wia": 0x58, "ciso": 0x8000, "wbfs": 0x200, "gcz": None}.get(ext, 0)
+    if at is None:
+        return ""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(at)
+            head = fh.read(6)
+    except OSError:
+        return ""
+    text = head.decode("ascii", "replace")
+    return text.upper() if re.fullmatch(r"[0-9A-Za-z]{6}", text) else ""
+
+
+def disc_ids(games, cfg=None):
+    """{game id: disc id} for GameCube and Wii games, read once per file."""
+    cache = read_json(DISC_IDS, {})
+    changed = False
+    out = {}
+    for g in games:
+        if g["system"] not in ("gc", "wii"):
+            continue
+        key = f"{g['rel']}:{g.get('size', 0)}"
+        if cache.get(g["id"], [None])[0] != key:
+            cache[g["id"]] = [key, disc_id(g, cfg)]
+            changed = True
+        out[g["id"]] = cache[g["id"]][1]
+    if changed:
+        write_json(DISC_IDS, cache)
+    return out
+
+
+def match_found(entries, games, cfg=None):
+    """Each entry's "game": the id of the game it belongs to, or None."""
+    by_name = {}
+    for g in games:
+        for n in {norm(g["stem"]), norm(g["title"])}:
+            by_name.setdefault(n, []).append(g)
+    ids = None
+    for e in entries:
+        if e["kind"] in ("battery", "state"):
+            cands = by_name.get(norm(e["stem"]), [])
+            cands = sorted(cands, key=lambda g: (g["system"] != e.get("hint"),
+                                                 g["stem"] != e["stem"]))
+        else:
+            if ids is None:
+                ids = disc_ids(games, cfg)
+            want = "gc" if e["kind"] == "gci" else "wii"
+            cands = sorted((g for g in games if (ids.get(g["id"]) or "")[:4] == e["id4"]),
+                           key=lambda g: g["system"] != want)
+        e["game"] = cands[0]["id"] if cands else None
+    return entries
+
+
+def nas_saves(cfg=None, games=None, fresh=False):
+    """Every save in the NAS saves folder: {"players": {game id: [(player, record)]},
+    "found": {game id: [entry]}, "unmatched": [entry]}. Read again after a minute."""
+    cfg = cfg or config()
+    root = saves_root(cfg)
+    empty = {"players": {}, "found": {}, "unmatched": [], "root": root}
+    if not root or not reachable(root):
+        return empty
+    hit = _NAS_SAVES.get(root)
+    if hit and not fresh and time.time() - hit[0] < 60:
+        return hit[1]
+    games = read_library() if games is None else games
+    done, res = with_timeout(walk_nas_saves, root, timeout=60)
+    if not done:
+        return empty
+    players, found = res
+    names = {safe_name(p): p for p in load_players(cfg)}
+    out = dict(empty)
+    out["players"], out["found"], out["unmatched"] = {}, {}, []
+    for folder, rec in players:
+        gid = rec.get("game")
+        if gid:
+            who = names.get(folder.rsplit("/", 1)[-1], folder.rsplit("/", 1)[-1])
+            out["players"].setdefault(gid, []).append((who, rec))
+    for e in match_found(found, games, cfg):
+        if e["game"]:
+            out["found"].setdefault(e["game"], []).append(e)
+        else:
+            out["unmatched"].append(e)
+    _NAS_SAVES[root] = (time.time(), out)
+    return out
+
+
+def found_for(game, cfg=None):
+    return nas_saves(cfg)["found"].get(game["id"], [])
+
+
+def describe_found(e):
+    when = time.strftime("%d %b %Y", time.localtime(e["updated"]))
+    return f"{KIND_NAMES.get(e['kind'], 'save')} · {when} · {e['path']}"
+
+
+def _plain_title(stem):
+    return re.sub(r"\s*[\(\[][^)\]]*[\)\]]", "", stem).strip()
+
+
+def found_targets(e, game, emu_key):
+    """{key in the emulator's save folders: file in the NAS saves folder} for
+    one found save, or {} when that emulator cannot use it."""
+    if e["kind"] == "battery":
+        src = e["files"][0]
+        if emu_key == "retroarch":
+            return {f"saves/{game['stem']}{os.path.splitext(src)[1].lower()}": src}
+        if emu_key == "duckstation" and e["size"] == PSX_CARD:
+            # DuckStation names each game's card after the game; the database
+            # title has no region, the file name has, so both are given.
+            names = {game["stem"], _plain_title(game["stem"]), _plain_title(game["title"])}
+            return {f"saves/{n}_1.mcd": src for n in sorted(names) if n}
+        return {}
+    if e["kind"] == "state":
+        if emu_key != "retroarch":
+            return {}
+        suffix = os.path.basename(e["files"][0])[len(e["stem"]):]
+        out = {f"states/{game['stem']}{suffix}": e["files"][0]}
+        if len(e["files"]) > 1:
+            out[f"states/{game['stem']}{suffix}.png"] = e["files"][1]
+        return out
+    if emu_key not in ("dolphin", "primehack"):
+        return {}
+    if e["kind"] == "gci":
+        parts = e["path"].split("/")
+        region = next((p for p in parts if p in ("USA", "EUR", "JAP")), None)
+        if not region:
+            region = {"P": "EUR", "J": "JAP"}.get(e["id4"][3:4], "USA")
+        return {f"GC/{region}/Card A/{parts[-1]}": e["path"]}
+    if e["kind"] == "wii":
+        return {f[f.index("Wii/"):]: f for f in e["files"]}
+    return {}
+
+
+def import_found(e, player, game, emu_key, cfg=None, log=say):
+    """A found save as the player's save on the NAS (copied; the found files
+    stay). A save the player already had goes to the NAS history first."""
+    cfg = cfg or config()
+    targets = found_targets(e, game, emu_key)
+    if not targets:
+        raise ValueError(f"{EMU_NAMES.get(emu_key, emu_key)} can't use this save")
+    root = saves_root(cfg)
+    gdir = player_save_dir(player, game, cfg)
+    fdir = save_files_dir(player, game, emu_key, cfg)
+    if os.path.isdir(fdir) and os.listdir(fdir):
+        keep = os.path.join(gdir, "history", _stamp())
+        os.makedirs(keep, exist_ok=True)
+        shutil.move(fdir, os.path.join(keep, emu_key))
+    for key, src in targets.items():
+        _copy_in(os.path.join(root, src), os.path.join(fdir, key))
+    updated = time.time()
+    write_json(os.path.join(gdir, "save.json"), {
+        "game": game["id"], "title": game["title"], "system": game["system"],
+        "emulator": emu_key, "files": sorted(targets), "updated": updated,
+        "from": f"the NAS ({e['path']})"})
+    _NAS_SAVES.clear()
+    log(f"{player}'s save for {game['title']} is now the one found in {e['path']}.")
+    return updated
+
+
+def cmd_saves(args):
+    """Every save on the NAS, by game; found saves of other layouts too."""
+    cfg = config()
+    root = saves_root(cfg)
+    if not root:
+        warn("No saves folder: set \"Games on the NAS\" (and \"Saves on the NAS\") first.")
+        return 1
+    if not reachable(root):
+        warn(f"{root} is not reachable -- is the NAS on?")
+        return 1
+    games = read_library()
+    data = nas_saves(cfg, games, fresh=True)
+    if args.json:
+        print(json.dumps({k: v for k, v in data.items()}, default=str, indent=1))
+        return 0
+    by_id = {g["id"]: g for g in games}
+    ids = sorted(set(data["players"]) | set(data["found"]),
+                 key=lambda i: (by_id.get(i, {}).get("system", "~"),
+                                by_id.get(i, {}).get("title", i).lower()))
+    say(f"Saves in {root}")
+    for gid in ids:
+        g = by_id.get(gid)
+        say(f"\n{g['title'] if g else gid}  ({DISPLAY.get(g['system'], g['system']) if g else '?'})")
+        for who, rec in data["players"].get(gid, []):
+            when = time.strftime("%d %b %Y, %H:%M", time.localtime(rec.get("updated", 0)))
+            say(f"  {who} · saved {when} · {rec.get('emulator', '?')}")
+        for e in data["found"].get(gid, []):
+            say(f"  found: {describe_found(e)}")
+    if data["unmatched"]:
+        say("\nNot matched to a game in the library:")
+        for e in data["unmatched"]:
+            say(f"  {describe_found(e)}")
+    if not ids and not data["unmatched"]:
+        say("  (no saves yet)")
+    return 0
+
+
 # ---- players -------------------------------------------------------------------------
 
 def players_file(cfg=None):
@@ -1725,8 +2008,19 @@ class Session:
         rec = read_save(player, self.game, self.cfg)
         return rec if rec and rec.get("emulator") == self.emu else None
 
+    def found_saves(self):
+        """Saves found on the NAS (other layouts) this game's emulator can use."""
+        try:
+            return [e for e in found_for(self.game, self.cfg)
+                    if found_targets(e, self.game, self.emu)]
+        except OSError:
+            return []
+
     def needs_save_question(self, player):
-        """Asked when the game is not here, or another player's save is."""
+        """Asked when the game is not here, or another player's save is, or a
+        save found on the NAS could be theirs and they have none there yet."""
+        if not self.has_nas_save(player) and self.found_saves():
+            return True
         state = load_state()
         rec = state["games"].get(self.game["id"], {})
         if not is_installed(self.game, state, self.cfg):
@@ -1897,9 +2191,16 @@ def tiled_games(games, state=None):
     return [g for g in games if is_installed(g, state)]
 
 
-def steam_entries(games, exe, store=True):
-    """The store tile, then one tile per game passed in."""
+def steam_entries(games, exe, store=True, setup=False):
+    """The store tile, the EmuDeck question while it is open, then one tile per
+    game passed in."""
     out = []
+    if setup:
+        entry = shortcut.build_entry(exe, SETUP_TITLE)
+        entry["StartDir"] = f'"{HOME}/"'
+        entry["LaunchOptions"] = SETUP_OPTIONS
+        entry["tags"] = {"0": COLLECTION}
+        out.append(entry)
     if store:
         entry = shortcut.build_entry(exe, STORE_TITLE)
         entry["StartDir"] = f'"{HOME}/"'
@@ -1916,13 +2217,13 @@ def steam_entries(games, exe, store=True):
     return out
 
 
-def sync_shortcuts(obj, games, exe, store=True):
+def sync_shortcuts(obj, games, exe, store=True, setup=False):
     """Make our tiles in one shortcuts.vdf match `games` (plus the store).
     A tile that is kept keeps its appid -- Steam may have numbered it itself
     when it was added live -- and with it its art and play time. Returns
     (added, removed)."""
     shortcuts = obj.setdefault("shortcuts", {})
-    want = {e["LaunchOptions"]: e for e in steam_entries(games, exe, store)}
+    want = {e["LaunchOptions"]: e for e in steam_entries(games, exe, store, setup)}
     kept, removed = [], 0
     for _, entry in sorted(shortcuts.items(), key=lambda kv: int(kv[0])):
         if is_ours(entry):
@@ -1943,28 +2244,31 @@ def sync_shortcuts(obj, games, exe, store=True):
 
 def store_art():
     """The store tile's pictures: a title card, made once."""
+    return title_card("store", STORE_TITLE, "Games on your NAS", (31, 90, 200))
+
+
+def title_card(name, title, line, color):
     try:
         from PIL import Image
     except ImportError:
         return {}
     art = _load("cc_art", f"{NAME}-art")
-    out_dir = os.path.join(ART_DIR, "store")
+    out_dir = os.path.join(ART_DIR, name)
     out = {k: os.path.join(out_dir, f"{k}.png") for k in ("capsule", "wide", "hero", "logo")}
     if all(os.path.exists(p) for p in out.values()):
         return out
     os.makedirs(out_dir, exist_ok=True)
-    color = (31, 90, 200)
     sizes = {"capsule": (600, 900), "wide": (920, 430), "hero": (1920, 620)}
     for kind, size in sizes.items():
         img = art._background(size, color)
         if kind != "hero":
-            art._draw_label(img, STORE_TITLE, (size[0] // 2, size[1] // 2 - 20), size[0] - 60,
+            art._draw_label(img, title, (size[0] // 2, size[1] // 2 - 20), size[0] - 60,
                             72 if kind == "capsule" else 80)
-            art._draw_label(img, "Games on your NAS", (size[0] // 2, size[1] // 2 + 60),
+            art._draw_label(img, line, (size[0] // 2, size[1] // 2 + 60),
                             size[0] - 80, 34)
         img.save(out[kind])
     logo = Image.new("RGBA", (1280, 720), (0, 0, 0, 0))
-    art._draw_label(logo, STORE_TITLE, (640, 360), 1200, 130)
+    art._draw_label(logo, title, (640, 360), 1200, 130)
     logo.save(out["logo"])
     return out
 
@@ -1972,6 +2276,9 @@ def store_art():
 def art_for_options(options, games):
     if options == STORE_OPTIONS:
         return store_art()
+    if options == SETUP_OPTIONS:
+        return title_card("emudeck-setup", SETUP_TITLE, "Use its emulators with Cachy Console",
+                          (120, 60, 170))
     if options.startswith("play "):
         game = find_game(options.split(" ", 1)[1], games)
         if game:
@@ -2056,7 +2363,8 @@ def cmd_steam_sync(args):
     for path in paths:
         obj = shortcut.load(path)
         before = shortcut.dumps(obj)
-        added, removed = sync_shortcuts(obj, tiles, exe)
+        added, removed = sync_shortcuts(obj, tiles, exe, store=bool(library_root()),
+                                        setup=emudeck_pending())
         if shortcut.dumps(obj) != before:
             with open(os.devnull, "w") as quiet:
                 old, sys.stdout = sys.stdout, quiet
@@ -2251,6 +2559,11 @@ def cmd_before_session(args):
             sync_emulator_folders(cfg, games=[])
         except Exception as exc:  # noqa: BLE001 -- a game list is not worth a session
             warn(f"emulators' game lists not updated: {exc}")
+        if is_on(cfg.get("GAMES_IN_STEAM"), default=True) and \
+                (emudeck_pending(cfg) or any(is_ours(e) for p in shortcut.config_paths()
+                                             for e in shortcut.load(p).get("shortcuts", {})
+                                             .values())):
+            cmd_steam_sync(argparse.Namespace(force=False))
         return 0
     code = 0
     if reachable(saves_root(cfg)) or any(reachable(r) for r in library_roots(cfg)):
@@ -2266,6 +2579,11 @@ def cmd_before_session(args):
         sync_emulator_folders(cfg)
     except Exception as exc:  # noqa: BLE001 -- a game list is not worth a session
         warn(f"emulators' game lists not updated: {exc}")
+    if is_on(cfg.get("EMUDECK"), default=False) and emudeck_installed():
+        try:
+            sync_system_files(cfg)
+        except Exception as exc:  # noqa: BLE001
+            warn(f"keys and BIOS not copied: {exc}")
     if is_on(cfg.get("GAMES_IN_STEAM"), default=True):
         code |= cmd_steam_sync(argparse.Namespace(force=False))
     if is_on(cfg.get("GAMES_IN_ESDE"), default=True) and not esde_running():
@@ -3006,6 +3324,26 @@ def azahar_set(text, paths):
     return _replace_lines(text, "UI", lambda ln: ln.startswith("Paths\\gamedirs\\"), lines)
 
 
+def shadps4_folders(text):
+    m = re.search(r"^installDirs\s*=\s*\[(.*?)\]\s*$", text, re.MULTILINE | re.DOTALL)
+    return [json.loads(f'"{x}"') for x in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))] \
+        if m else []
+
+
+def shadps4_set(text, paths):
+    """installDirs, and installDirsEnabled beside it in newer versions."""
+    m = re.search(r"^installDirs\s*=\s*\[.*?\]\s*$", text, re.MULTILINE | re.DOTALL)
+    if not m:
+        return None
+    line = "installDirs = [" + ", ".join(json.dumps(p) for p in paths) + "]"
+    text = text[:m.start()] + line + text[m.end():]
+    e = re.search(r"^installDirsEnabled\s*=\s*\[.*?\]\s*$", text, re.MULTILINE | re.DOTALL)
+    if e:
+        text = text[:e.start()] + "installDirsEnabled = [" + \
+            ", ".join("true" for _ in paths) + "]" + text[e.end():]
+    return text
+
+
 def cemu_folders(text):
     m = re.search(r"<GamePaths>(.*?)</GamePaths>", text, re.DOTALL)
     return [html.unescape(p) for p in re.findall(r"<Entry>(.*?)</Entry>", m.group(1))] if m else []
@@ -3237,6 +3575,11 @@ def emulator_folder_settings():
                    azahar_folders, azahar_set),
         "ppsspp": (os.path.join(ctl.FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
                                 "SYSTEM", "ppsspp.ini"), ("psp",), ppsspp_folders, ppsspp_set),
+        # Eden keeps its list as Azahar does (both from the same Qt front end).
+        "eden": (os.path.join(conf, "eden", "qt-config.ini"), ("switch",),
+                 azahar_folders, azahar_set),
+        "shadps4": (os.path.join(home, ".local", "share", "shadPS4", "config.toml"), ("ps4",),
+                    shadps4_folders, shadps4_set),
     }
 
 
@@ -3302,6 +3645,240 @@ def sync_cemu_keys(folders, keys_file=None):
     return len(new)
 
 
+# ---- keys, BIOS and firmware, found in the NAS library ---------------------------------
+# Some emulators start only with files from the console itself: Switch keys and
+# firmware, Wii U disc keys, 3DS keys, PlayStation BIOS. They are usually kept
+# on the NAS beside the games ("Switch Keys", "playstation bios"...). Anything
+# in the library -- outside the games' own folders -- whose name says what it
+# is, is put where the emulator EmuDeck installed reads it. Files are only
+# added; a newer copy of a key file replaces the old one, which is kept dated.
+
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+SYSTEM_FILES_STATE = os.path.join(STATE_DIR, "system-files.json")
+# BIOS files RetroArch's cores, DuckStation and PCSX2 look for in EmuDeck's
+# bios folder, by the name (lower case) they are known by.
+BIOS_NAMES = {
+    "gba_bios.bin", "gb_bios.bin", "gbc_bios.bin", "sgb_bios.bin", "bios7.bin", "bios9.bin",
+    "dsi_bios7.bin", "dsi_bios9.bin", "dsi_firmware.bin", "dsi_nand.bin", "disksys.rom",
+    "syscard1.pce", "syscard2.pce", "syscard3.pce", "gexpress.pce", "bios_cd_u.bin",
+    "bios_cd_e.bin", "bios_cd_j.bin", "sega_101.bin", "mpr-17933.bin", "mpr-18811-mx.ic1",
+    "mpr-19367-mx.ic1", "saturn_bios.bin", "5200.rom", "7800 bios (u).rom", "7800 bios (e).rom",
+    "ataribas.rom", "atariosa.rom", "atariosb.rom", "atarixl.rom", "lynxboot.img", "coleco.rom",
+    "colecovision.rom", "o2rom.bin", "pcfx.rom", "cx4.rom", "dsp1.rom", "dsp1b.rom", "dsp2.rom",
+    "dsp3.rom", "dsp4.rom", "st010.rom", "st011.rom", "st018.rom", "bs-x.bin", "exec.bin",
+    "grom.bin", "ecs.bin", "ivoice.bin", "neogeo.zip", "kick34005.a500", "kick40068.a1200",
+    "panafz1.bin", "panafz10.bin", "goldstar.bin", "ps1_rom.bin", "jagboot.rom",
+    "scph_v11j.bin", "mcd.bin", "prboom.wad",
+}
+BIOS_CASE = {"bios_cd_u.bin": "bios_CD_U.bin", "bios_cd_e.bin": "bios_CD_E.bin",
+             "bios_cd_j.bin": "bios_CD_J.bin"}
+PS_BIOS_RE = re.compile(r"^scph[-_ ]?\d{3,5}[a-z]?\.bin$", re.I)       # PlayStation 1 and 2
+DREAMCAST = {"dc_boot.bin", "dc_flash.bin"}
+
+
+def bios_dir():
+    return os.path.join(emudeck.emudeck_paths().get("emulationPath")
+                        or os.path.join(HOME, "Emulation"), "bios")
+
+
+def system_file_rules():
+    """[(what, which files, folders it goes to -- only those that exist)]."""
+    azahar = [os.path.join(DATA_HOME, "azahar-emu", "sysdata"),
+              os.path.join(HOME, ".var", "app", "org.azahar_emu.Azahar", "data", "azahar-emu",
+                           "sysdata")]
+    switch = []
+    if os.path.isdir(os.path.join(CONFIG_HOME, "Ryujinx")):
+        switch.append(os.path.join(CONFIG_HOME, "Ryujinx", "system"))
+    if os.path.isdir(os.path.join(DATA_HOME, "eden")):
+        switch.append(os.path.join(DATA_HOME, "eden", "keys"))
+    bios = bios_dir()
+    bios_ok = [bios] if os.path.isdir(bios) else []
+    return [
+        ("Switch keys", lambda n: n in ("prod.keys", "title.keys"), switch),
+        ("3DS keys", lambda n: n in ("aes_keys.txt", "seeddb.bin"),
+         [d for d in azahar if os.path.isdir(os.path.dirname(d))]),
+        ("Dreamcast BIOS", lambda n: n in DREAMCAST, [os.path.join(b, "dc") for b in bios_ok]),
+        ("BIOS", lambda n: n in BIOS_NAMES or bool(PS_BIOS_RE.match(n)), bios_ok),
+    ]
+
+
+def find_system_files(roots, skip=(), depth=5):
+    """(files, Switch firmware folders) in the library, outside games' own
+    folders and the saves folder."""
+    skip = {os.path.normpath(p) for p in skip}
+    files, firmware = [], []
+    for root in roots:
+        base = os.path.normpath(root).count(os.sep)
+        for top, dirs, names in os.walk(root):
+            level = os.path.normpath(top).count(os.sep) - base
+            ncas = [n for n in names if n.lower().endswith(".nca")]
+            if len(ncas) >= 20 and any(n.lower().endswith(".cnmt.nca") for n in ncas):
+                firmware.append(top)            # a Switch firmware dump
+                dirs[:] = []
+                continue
+            dirs[:] = [d for d in dirs if level < depth and not d.startswith(".")
+                       and d.lower() != "saves" and d != META
+                       and os.path.normpath(os.path.join(top, d)) not in skip]
+            files += [os.path.join(top, n) for n in names if not n.startswith(".")]
+    return files, firmware
+
+
+def _place(src, dst, replace_older=False):
+    """Copy one file in; True when something changed."""
+    if os.path.exists(dst):
+        try:
+            same = os.path.getsize(dst) == os.path.getsize(src)
+            newer = os.path.getmtime(src) > os.path.getmtime(dst) + 1
+        except OSError:
+            return False
+        if same or not (replace_older and newer):
+            return False
+        os.replace(dst, f"{dst}.bak-{_stamp()}")
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".cc-tmp"
+    shutil.copy2(src, tmp)
+    os.replace(tmp, dst)
+    return True
+
+
+def _firmware_version(folder):
+    m = re.search(r"(\d+\.\d+(?:\.\d+)?)", os.path.basename(folder))
+    return m.group(1) if m else os.path.basename(folder)
+
+
+def emudeck_has(launcher):
+    tools = emudeck.emudeck_paths().get("toolsPath") or os.path.join(HOME, "Emulation", "tools")
+    return os.path.isfile(os.path.join(tools, "launchers", f"{launcher}.sh"))
+
+
+def sync_system_files(cfg=None, games=None, dry_run=False, log=say):
+    """Keys, BIOS and firmware from the NAS library to each emulator. Returns
+    how many files were put in place; says what is still missing."""
+    cfg = cfg or config()
+    roots = [r for r in library_roots(cfg) if reachable(r)]
+    if not roots:
+        return 0
+    games = read_library() if games is None else games
+    skip = [os.path.join(g.get("root") or roots[0], g["rel"]) for g in games if g.get("folder")]
+    skip += [os.path.join(x.get("root") or roots[0], x["folder"])
+             for x in read_json(LIBRARY_CACHE, {}).get("unrecognised") or []]
+    done, res = with_timeout(find_system_files, roots, skip, timeout=120)
+    if not done:
+        log("The NAS took too long to look through for keys and BIOS.")
+        return 0
+    files, firmware = res
+    state = read_json(SYSTEM_FILES_STATE, {})
+    placed = 0
+    newest = {}
+    for path in files:
+        name = os.path.basename(path).lower()
+        try:
+            mtime = os.path.getmtime(path)
+        except OSError:
+            continue
+        if name not in newest or mtime > newest[name][0]:
+            newest[name] = (mtime, path)
+    for what, test, dests in system_file_rules():
+        for name, (_, src) in sorted(newest.items()):
+            if not test(name):
+                continue
+            for dest in dests:
+                dst = os.path.join(dest, BIOS_CASE.get(name, name))
+                if dry_run:
+                    if not os.path.exists(dst):
+                        log(f"{what}: would copy {src} -> {dst}")
+                    continue
+                try:
+                    if _place(src, dst, replace_older=what.endswith("keys")):
+                        placed += 1
+                        log(f"{what}: {os.path.basename(dst)} -> {dest}")
+                except OSError as exc:
+                    log(f"{what}: {name} not copied ({exc})")
+    # Wii U disc keys: merged into Cemu's keys.txt, never replaced.
+    wiiu = sorted({os.path.dirname(p) for p in files if os.path.basename(p).lower() == "keys.txt"
+                   and "wiiu" in norm(p)})
+    if wiiu and not dry_run:
+        try:
+            n = sync_cemu_keys(wiiu)
+            if n:
+                placed += 1
+                log(f"Wii U keys: {n} added to Cemu's keys.txt")
+        except OSError as exc:
+            log(f"Wii U keys not added: {exc}")
+    # Switch firmware: Eden reads the files as they are; Ryujinx installs it itself.
+    if firmware:
+        best = max(firmware, key=lambda f: [int(x) for x in re.findall(r"\d+",
+                                                                      _firmware_version(f))] or [0])
+        version = _firmware_version(best)
+        eden = os.path.join(DATA_HOME, "eden", "nand", "system", "Contents", "registered")
+        if os.path.isdir(os.path.join(DATA_HOME, "eden")) and state.get("eden_firmware") != version:
+            if dry_run:
+                log(f"Switch firmware {version}: would copy to Eden")
+            else:
+                try:
+                    for n in os.listdir(best):
+                        if n.lower().endswith(".nca"):
+                            _place(os.path.join(best, n), os.path.join(eden, n))
+                    state["eden_firmware"] = version
+                    placed += 1
+                    log(f"Switch firmware {version} -> Eden")
+                except OSError as exc:
+                    log(f"Switch firmware not copied to Eden: {exc}")
+        ryu_fw = os.path.join(CONFIG_HOME, "Ryujinx", "bis", "system", "Contents", "registered")
+        if emudeck_has("ryujinx") and not (os.path.isdir(ryu_fw) and os.listdir(ryu_fw)):
+            log(f"Ryujinx installs Switch firmware itself, once: open Ryujinx, then Tools -> "
+                f"Install Firmware -> Install a firmware from a directory, and pick {best}")
+    pup = [p for p in files if os.path.basename(p).lower() == "ps3updat.pup"]
+    rpcs3_fw = os.path.join(CONFIG_HOME, "rpcs3", "dev_flash", "sys", "external")
+    if pup and emudeck_has("rpcs3") and not os.path.isdir(rpcs3_fw):
+        log(f"RPCS3 installs PS3 firmware itself, once: open RPCS3, then File -> Install "
+            f"Firmware, and pick {pup[0]}")
+    if not dry_run:
+        write_json(SYSTEM_FILES_STATE, state)
+    for line in missing_system_files(newest):
+        log(line)
+    return placed
+
+
+def missing_system_files(found=None):
+    """What an installed emulator still needs that is neither here nor on the NAS."""
+    found = found or {}
+    bios = bios_dir()
+    here = {n.lower() for n in (os.listdir(bios) if os.path.isdir(bios) else [])}
+    out = []
+    keys_here = any(os.path.isfile(os.path.join(d, "prod.keys"))
+                    for d in (os.path.join(CONFIG_HOME, "Ryujinx", "system"),
+                              os.path.join(DATA_HOME, "eden", "keys")))
+    if (emudeck_has("ryujinx") or emudeck_has("eden")) and not keys_here and \
+            "prod.keys" not in found:
+        out.append("Switch games need prod.keys: put it in any folder of your NAS library "
+                   "(e.g. \"Switch Keys\").")
+    ps = [n for n in here | set(found) if PS_BIOS_RE.match(n)]
+    if emudeck_has("pcsx2-qt") and not any(
+            os.path.getsize(os.path.join(bios, n)) > 2 * 1024 * 1024
+            for n in ps if os.path.isfile(os.path.join(bios, n))) and \
+            not any(n.startswith("ps2") for n in here):
+        out.append("PCSX2 needs a PlayStation 2 BIOS (a 4 MB scph*.bin): put it in any "
+                   "folder of your NAS library.")
+    if emudeck_has("duckstation") and not ps:
+        out.append("DuckStation needs a PlayStation BIOS (scph*.bin): put it in any folder of "
+                   "your NAS library.")
+    return out
+
+
+def cmd_system_files(args):
+    cfg = config()
+    if not library_roots(cfg):
+        warn("Set \"Games on the NAS\" first: keys and BIOS are looked for in that folder.")
+        return 1
+    n = sync_system_files(cfg, dry_run=args.dry_run)
+    if not args.dry_run:
+        say(f"{n} file(s) put in place." if n else "Every key, BIOS and firmware on the NAS "
+            "is already in place.")
+    return 0
+
+
 GTK_BOOKMARKS = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
                              "gtk-3.0", "bookmarks")
 
@@ -3357,13 +3934,6 @@ def sync_emulator_folders(cfg=None, games=None, log=say):
     on = is_on(cfg.get("GAMES_IN_EMULATORS"), default=True) and \
         is_on(cfg.get("EMUDECK"), default=True)
     want_any = on
-    if library_roots(cfg) and any(reachable(r) for r in library_roots(cfg)):
-        try:
-            added_keys = sync_cemu_keys(console_folders(games).get("wiiu", []))
-            if added_keys:
-                log(f"Cemu: {added_keys} Wii U disc keys added from the NAS.")
-        except OSError as exc:
-            log(f"Cemu's keys not updated: {exc}")
     if on:
         try:
             add_bookmarks([(cache_root(cfg), "Downloaded games")])
@@ -3573,6 +4143,340 @@ def set_config(key, value):
         return False
 
 
+# ---- the NAS, explained and set up -------------------------------------------------
+# What is where, in plain words: the games folder and each console in it, the
+# saves folder (players' saves and saves found in other layouts), keys and
+# BIOS, and this PC's own games. A NAS with no games folder yet gets one made:
+# a folder per console this PC can play, a saves folder, and a note saying
+# what goes where.
+
+LAYOUT_NOTE = """Cachy Console games folder
+
+Put each console's games in its folder (one file per game, or one folder per
+game for games made of several files). Folder names can also be your own --
+"SNES", "Super Nintendo" and "snes" all work.
+
+saves/     every player's saves, sorted by console; Cachy Console fills it.
+keys and BIOS files (prod.keys, keys.txt, scph5501.bin...) can go in any folder
+here, e.g. a "BIOS" folder: each emulator gets them automatically.
+"""
+
+
+def console_folder_name(system, aliases):
+    """The folder name a new console folder gets: its full name when that is
+    recognised, else EmuDeck's short one."""
+    name = DISPLAY.get(system, system)
+    return name if aliases.get(norm(name)) == system else system
+
+
+def playable_systems(parsers=None):
+    """The consoles this PC can play: a known console whose emulator is installed."""
+    parsers = load_parsers() if parsers is None else parsers
+    out = []
+    for system in parsers:
+        if system not in DISPLAY or not re.fullmatch(r"[a-z0-9]+", system):
+            continue
+        parser = pick_parser(system, parsers)
+        if parser and launcher_path(parser["exe"]):
+            out.append(system)
+    return sorted(out, key=lambda s: DISPLAY[s])
+
+
+def nas_prepare(folder, systems=None, log=say):
+    """The layout made in `folder`; existing folders and files are kept."""
+    parsers = load_parsers()
+    systems = sorted(systems or playable_systems(parsers))
+    aliases = alias_table({}, {}, parsers)
+    made = []
+    os.makedirs(folder, exist_ok=True)
+    for system in systems:
+        path = os.path.join(folder, console_folder_name(system, aliases))
+        if not os.path.isdir(path):
+            os.makedirs(path)
+            made.append(os.path.basename(path))
+    for extra in ("saves", "BIOS"):
+        if not os.path.isdir(os.path.join(folder, extra)):
+            os.makedirs(os.path.join(folder, extra))
+            made.append(extra)
+    note = os.path.join(folder, "README - Cachy Console.txt")
+    if not os.path.exists(note):
+        with open(note, "w") as fh:
+            fh.write(LAYOUT_NOTE)
+    log(f"{folder}: " + (f"made {len(made)} folders" if made else "already set up") + ".")
+    return made
+
+
+def local_roms(paths=None):
+    """{system: [files]}: the games in EmuDeck's own ROM folders on this PC."""
+    roms = (paths or emudeck.emudeck_paths()).get("romsPath") or \
+        os.path.join(HOME, "Emulation", "roms")
+    out = {}
+    try:
+        systems = sorted(os.listdir(roms))
+    except OSError:
+        return out
+    for system in systems:
+        folder = os.path.join(roms, system)
+        if not os.path.isdir(folder) or system in (ESDE_SYSTEM, "emulators", "desktop"):
+            continue
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            continue
+        files = [os.path.join(folder, n) for n in names
+                 if os.path.isfile(os.path.join(folder, n)) and not n.startswith(".")
+                 and not n.lower().endswith(NOT_GAMES) and n.lower() != "systeminfo.txt"]
+        if files:
+            out[system] = files
+    return out
+
+
+def roms_not_on_nas(games=None, paths=None):
+    """{system: [files]} on this PC whose game is not in the NAS library."""
+    games = read_library() if games is None else games
+    have = {(g["system"], norm(g["stem"])) for g in games}
+    out = {}
+    for system, files in local_roms(paths).items():
+        new = [f for f in files if (system, norm(os.path.splitext(os.path.basename(f))[0]))
+               not in have]
+        if new:
+            out[system] = new
+    return out
+
+
+def nas_report(cfg=None):
+    """Everything the NAS setup shows, as data."""
+    cfg = cfg or config()
+    games = read_library()
+    parsers = load_parsers()
+    roots = library_roots(cfg)
+    lib = read_json(LIBRARY_CACHE, {})
+    consoles = {}
+    for system, folders in console_folders(games).items():
+        consoles[system] = {"name": DISPLAY.get(system, system),
+                            "games": sum(1 for g in games if g["system"] == system),
+                            "folders": folders}
+    missing = [DISPLAY[s] for s in playable_systems(parsers) if s not in consoles]
+    saves = {"folder": saves_root(cfg), "reachable": False}
+    if saves["folder"] and reachable(saves["folder"]):
+        data = nas_saves(cfg, games, fresh=True)
+        saves.update(reachable=True,
+                     players=sum(map(len, data["players"].values())),
+                     found=sum(map(len, data["found"].values())),
+                     unmatched=len(data["unmatched"]))
+    extra = roms_not_on_nas(games)
+    ready = []
+    if any(reachable(r) for r in roots):
+        try:
+            sync_system_files(cfg, games, dry_run=True, log=ready.append)
+        except Exception:  # noqa: BLE001 -- the rest of the report still comes
+            ready = []
+    return {
+        "shares": [{"what": sh["what"], "where": sh["where"], "reachable": reachable(sh["where"])}
+                   for sh in nas_shares()],
+        "library": [{"folder": r, "reachable": reachable(r)} for r in roots],
+        "games": len(games), "consoles": consoles, "no_folder_yet": missing,
+        "unrecognised": lib.get("unrecognised") or [],
+        "saves": saves,
+        "downloaded": {"folder": cache_root(cfg),
+                       "games": sum(1 for g in games if is_installed(g))},
+        "this_pc_only": {DISPLAY.get(k, k): len(v) for k, v in extra.items()},
+        "keys_ready": sum(1 for x in ready if " would copy " in x or x.endswith("to Eden")),
+        "keys_by_hand": [x for x in ready if x.startswith(("Ryujinx", "RPCS3"))],
+        "still_needed": [x for x in ready if " needs " in x] if ready else missing_system_files(),
+    }
+
+
+def report_lines(r):
+    out = []
+    if not r["shares"]:
+        out.append("No NAS connected yet: Cachy Console -> Emulators -> Connect a NAS share.")
+    for sh in r["shares"]:
+        out.append(f"NAS share {sh['what']}: " + ("connected" if sh["reachable"]
+                                                  else "not reachable") + f" ({sh['where']})")
+    if not r["library"]:
+        out.append("Games folder: not set. Pick the folder on the NAS that holds your "
+                   "games, or let Cachy Console make one.")
+    for lib in r["library"]:
+        out.append(f"Games folder: {lib['folder']}" + ("" if lib["reachable"]
+                                                       else "  (not reachable)"))
+    if r["consoles"]:
+        out.append(f"{r['games']} games, by console:")
+        for system, c in sorted(r["consoles"].items(), key=lambda kv: kv[1]["name"]):
+            out.append(f"    {c['name']}: {c['games']}  ({', '.join(c['folders'])})")
+    if r["unrecognised"]:
+        out.append("Folders left out (not a console it knows; rename them after the console, "
+                   "or name them in library.json):")
+        out += [f"    {u['folder']}  -  {u['why']}" for u in r["unrecognised"]]
+    if r["no_folder_yet"] and r["library"]:
+        out.append("Consoles this PC plays with no folder on the NAS yet: "
+                   + ", ".join(r["no_folder_yet"]))
+    sv = r["saves"]
+    if sv["folder"]:
+        out.append(f"Saves folder: {sv['folder']}" + ("" if sv["reachable"] else
+                                                      "  (not reachable)"))
+        if sv["reachable"]:
+            out.append(f"    {sv['players']} player save(s); {sv['found']} save(s) from other "
+                       f"layouts matched to a game" + (f", {sv['unmatched']} not matched"
+                                                       if sv["unmatched"] else ""))
+    out.append(f"Downloaded to this PC: {r['downloaded']['games']} game(s) in "
+               f"{r['downloaded']['folder']}")
+    if r["this_pc_only"]:
+        out.append("Games only on this PC (EmuDeck's ROM folders), not on the NAS: " +
+                   ", ".join(f"{k} {v}" for k, v in sorted(r["this_pc_only"].items())))
+    if r["keys_ready"]:
+        out.append(f"Keys and BIOS: {r['keys_ready']} file(s) on the NAS go to the emulators "
+                   "at the next console start (or now: cachy-console-games system-files).")
+    out += [f"By hand, once: {x}" for x in r["keys_by_hand"]]
+    out += [f"Missing: {x}" for x in r["still_needed"]]
+    return out
+
+
+def cmd_nas_check(args):
+    r = nas_report()
+    if args.json:
+        print(json.dumps(r, indent=1))
+    else:
+        for line in report_lines(r):
+            say(line)
+    return 0
+
+
+def cmd_nas_prepare(args):
+    folder = nas_path(args.folder)
+    try:
+        nas_prepare(folder)
+    except OSError as exc:
+        warn(f"{folder}: {exc}")
+        return 1
+    if not args.no_library and folder not in library_roots():
+        add_library_folder(folder)
+        say(f"{folder} is now your games folder.")
+    return 0
+
+
+def cmd_nas_upload(args):
+    """Games only on this PC, copied to the NAS games folder (by console);
+    nothing on the NAS is replaced."""
+    cfg = config()
+    root = library_root(cfg)
+    if not root or not reachable(root):
+        warn("The NAS games folder is not set or not reachable.")
+        return 1
+    games = read_library()
+    folders = console_folders(games)
+    aliases = alias_table(cfg, {}, load_parsers())
+    copied = 0
+    for system, files in sorted(roms_not_on_nas(games).items()):
+        dest = (folders.get(system) or [os.path.join(root, console_folder_name(system,
+                                                                               aliases))])[0]
+        for src in files:
+            dst = os.path.join(dest, os.path.basename(src))
+            if os.path.exists(dst):
+                continue
+            if args.dry_run:
+                say(f"would copy {src} -> {dst}")
+                continue
+            os.makedirs(dest, exist_ok=True)
+            shutil.copy2(src, dst + ".cc-tmp")
+            os.replace(dst + ".cc-tmp", dst)
+            copied += 1
+            say(f"{os.path.basename(src)} -> {dest}")
+    if not args.dry_run:
+        say(f"{copied} game(s) copied to the NAS." if copied else
+            "Every game on this PC is already on the NAS.")
+        if copied:
+            cmd_scan(quiet=True)
+    return 0
+
+
+# ---- EmuDeck: asked, not assumed -------------------------------------------------------
+# EMUDECK=ask (a new install's default) until someone answers. EmuDeck installed
+# after Cachy Console is noticed the next time Cachy Console's window or console
+# mode opens, and the question asked there; "no" is undone at any time with the
+# switch in Cachy Console -> Emulators, or: cachy-console-games emudeck-integrate.
+
+SETUP_TITLE = "Set up EmuDeck"
+SETUP_OPTIONS = "emudeck-setup"
+
+
+def emudeck_installed():
+    return os.path.isfile(emudeck.EMUDECK_SETTINGS)
+
+
+def emudeck_pending(cfg=None):
+    """EmuDeck is here and nobody has said yes or no to using it yet."""
+    value = ((cfg or config()).get("EMUDECK") or "ask").strip().lower()
+    return value == "ask" and emudeck_installed()
+
+
+def emudeck_integrate(on=True, log=say):
+    """The answer, kept; on yes, every EmuDeck emulator set up right away:
+    each lists the games downloaded to this PC, and keys, BIOS and firmware
+    found in the NAS library are put where each emulator looks for them.
+    ES-DE's systems and Steam's tiles follow as console mode next starts."""
+    if not set_config("EMUDECK", "on" if on else "off"):
+        raise OSError("the setting could not be saved (is cachy-console-display installed?)")
+    if not on:
+        log("EmuDeck stays as it is. Turn it on any time in Cachy Console -> Emulators.")
+        return []
+    cfg = config()
+    done = []
+    try:
+        sync_emulator_folders(cfg, log=log)
+        done.append("each emulator lists the games you download")
+    except Exception as exc:  # noqa: BLE001 -- the rest still goes ahead
+        log(f"emulators' game lists not updated: {exc}")
+    try:
+        found = sync_system_files(cfg, log=log)
+        if found:
+            done.append(f"{found} key, BIOS or firmware file(s) put in place")
+    except Exception as exc:  # noqa: BLE001
+        log(f"keys and BIOS not copied: {exc}")
+    if os.path.isdir(esde_home()) and not esde_running():
+        try:
+            esde_add_system(os.path.abspath(launcher_exe()))
+            done.append("ES-DE asks who is playing")
+        except OSError as exc:
+            log(f"ES-DE not set up: {exc}")
+    log("EmuDeck is set up with Cachy Console" + (": " + "; ".join(done) if done else "") + ".")
+    return done
+
+
+def cmd_emudeck_integrate(args):
+    if not emudeck_installed() and not args.off:
+        warn("EmuDeck is not installed. Install it first: cachy-console emudeck install")
+        return 1
+    try:
+        emudeck_integrate(not args.off)
+    except OSError as exc:
+        warn(str(exc))
+        return 1
+    return 0
+
+
+def cmd_emudeck_setup(args):
+    """The question on its own: Steam's "Set up EmuDeck" tile, or a terminal."""
+    if not emudeck_installed():
+        warn("EmuDeck is not installed.")
+        return 1
+    if os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY"):
+        try:
+            screens = ui_classes()[0].EmuDeck()
+        except (ImportError, ValueError):
+            screens = None
+        if screens is not None:
+            from gi.repository import GLib, Gtk
+            GLib.idle_add(lambda: screens.start() and False)
+            Gtk.main()
+            return screens.result
+    try:
+        answer = input("EmuDeck is installed. Use it with Cachy Console? [Y/n] ")
+    except EOFError:
+        return 1
+    return cmd_emudeck_integrate(argparse.Namespace(off=answer.strip().lower() in ("n", "no")))
+
+
 def add_library_folder(folder, cfg=None):
     roots = library_roots(cfg)
     if folder in roots:
@@ -3671,7 +4575,8 @@ def cmd_nas_add(args):
         else:
             say(f"{folder} is already in the game library.")
     else:
-        say(f"No folder of games found on it; add yours to GAMES_LIBRARY, e.g. {where}/Games")
+        say(f"No folder of games found on it yet. Make one with: cachy-console-games "
+            f"nas-prepare {shlex.quote(os.path.join(where, 'Games'))}")
     return 0
 
 
@@ -3868,6 +4773,12 @@ def save_lines(game, players):
         if rec:
             when = time.strftime("%d %b %Y, %H:%M", time.localtime(rec.get("updated", 0)))
             out.append(f"{p} · saved {when}")
+    try:
+        found = found_for(game)
+    except OSError:
+        found = []
+    for e in found:
+        out.append(f"Found on the NAS: {describe_found(e)}")
     return out
 
 
@@ -4043,6 +4954,45 @@ def ui_classes():
             save_state(state)
             self.show_mode()
 
+        def ask_emudeck(self, then):
+            """EmuDeck found and never asked about: yes, not now, or no."""
+            self.asking = True
+            after = then
+
+            def then():
+                self.asking = False
+                return after()
+            self.page("EmuDeck is installed",
+                      "Use its emulators with Cachy Console? Each one then lists the games "
+                      "you download, finds its keys and BIOS in your NAS library, and asks "
+                      "who is playing so saves follow each player.",
+                      "Ⓐ choose    Ⓑ not now")
+
+            def answer(on):
+                self.page("Setting up EmuDeck…" if on else "Saving your answer…")
+                self.finish_page()
+                lines = []
+
+                def work():
+                    try:
+                        emudeck_integrate(on, log=lines.append)
+                        ok = True
+                    except OSError as exc:
+                        lines.append(str(exc))
+                        ok = False
+                    GLib.idle_add(lambda: self.message(
+                        ("EmuDeck is set up" if on else "EmuDeck left as it is") if ok
+                        else "That didn't work", "\n".join(lines[-4:]) +
+                        ("\nRestart console mode to see ES-DE's new lists." if on and ok else ""),
+                        0 if ok else 1, then) and False)
+                threading.Thread(target=work, daemon=True).start()
+            self.choices([("Yes, use EmuDeck", "Recommended", lambda: answer(True)),
+                          ("Not now", "Asked again next time", then),
+                          ("No", "Turn it on later in Cachy Console -> Emulators",
+                           lambda: answer(False))])
+            self.handlers["b"] = then
+            self.finish_page()
+
         def message(self, title, text, code=0, then=None):
             self.result = code
             self.page(title, text, "Ⓐ OK")
@@ -4133,6 +5083,17 @@ def ui_classes():
             else:
                 sub += f"\nNo save on the NAS for {player} yet."
                 items = [("Start a new save", None, lambda: then("new"))]
+            for e in session.found_saves():
+                def use(e=e):
+                    try:
+                        import_found(e, player, game, session.emu,
+                                     log=lambda m: print(m, flush=True))
+                    except (OSError, ValueError) as exc:
+                        return self.message("That save can't be used", str(exc), code=1,
+                                            then=back)
+                    then("continue")
+                items.insert(len(items) - 1, ("Use the save found on the NAS",
+                                              describe_found(e), use))
             if not is_installed(game):
                 sub += f"\nThe game is copied from the NAS first ({human(game['size'])})."
             self.page(f"{player}, which save?", sub, "Ⓐ choose    Ⓑ back", mode_game=game)
@@ -4498,6 +5459,15 @@ def ui_classes():
 
     PlayScreens.Emulator = EmulatorScreens
 
+    class EmuDeckSetup(TV):
+        def __init__(self):
+            TV.__init__(self, "EmuDeck — Cachy Console")
+
+        def start(self):
+            self.ask_emudeck(self.quit)
+
+    PlayScreens.EmuDeck = EmuDeckSetup
+
     class Store(TV):
         """The Game Library: every game on the NAS, by system, with its box art.
         Install copies a game with the save its player picks, put straight
@@ -4526,6 +5496,11 @@ def ui_classes():
                 systems.setdefault(g["system"], []).append(g)
             for system in sorted(systems, key=lambda s: DISPLAY.get(s, s)):
                 out.append((DISPLAY.get(system, system), systems[system]))
+            saves = getattr(self, "saves_data", None)
+            if saves and (saves["players"] or saves["found"] or saves["unmatched"]):
+                count = sum(map(len, saves["players"].values())) + \
+                    sum(map(len, saves["found"].values())) + len(saves["unmatched"])
+                out.append(("Saves", [None] * count))
             report = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
             if report:
                 out.append(("Not recognised", report))
@@ -4536,12 +5511,15 @@ def ui_classes():
                 return self.message("No NAS library yet",
                                     "Set \"Games on the NAS\" in Cachy Console → Emulators, "
                                     "then open the Game Library again.", 1)
-            if not self.games:
+            if emudeck_pending():
+                self.ask_emudeck(lambda: self.show_grid() if self.games else None)
+            elif not self.games:
                 self.page("Reading your NAS…", ", ".join(library_roots()))
                 self.finish_page()
             else:
                 self.show_grid()
             threading.Thread(target=self.refresh, daemon=True).start()
+            threading.Thread(target=self.read_saves, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
             threading.Thread(target=self.tidy_tiles, daemon=True).start()
 
@@ -4554,9 +5532,61 @@ def ui_classes():
             games = read_library()
             if games != self.games or (code and not self.games):
                 self.games = games
+                if getattr(self, "asking", False):
+                    return                  # drawn once the EmuDeck question is answered
                 GLib.idle_add(self.show_grid if games else lambda: self.message(
                     "No games found", f"Nothing in {', '.join(library_roots())} looked like a game. "
                     "See cachy-console games scan for what was left out.", 1))
+
+        def read_saves(self):
+            """Every save on the NAS, for the Saves tab; the tab strip is drawn
+            again once it is known."""
+            try:
+                self.saves_data = nas_saves(games=self.games)
+            except OSError:
+                return
+            GLib.idle_add(lambda: not getattr(self, "asking", False) and
+                          (self.flow is not None or self.tab_is("Saves")) and
+                          self.show_grid(keep=self.current_id()) and False)
+
+        def tab_is(self, name):
+            tabs = self.tabs()
+            return 0 <= self.tab < len(tabs) and tabs[self.tab][0] == name
+
+        def current_id(self):
+            sel = self.flow.get_selected_children() if self.flow else []
+            return sel[0].game["id"] if sel else False
+
+        def saves_page(self, scroll):
+            data = self.saves_data
+            by_id = {g["id"]: g for g in self.games}
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            self.label(f"Everything in {data['root']}: each player's saves, and saves "
+                       "found in other layouts (Use them from a game's Play screen).",
+                       "facts", inner)
+            ids = sorted(set(data["players"]) | set(data["found"]),
+                         key=lambda i: (DISPLAY.get(by_id.get(i, {}).get("system", ""), "~"),
+                                        by_id.get(i, {}).get("title", i).lower()))
+            for gid in ids:
+                g = by_id.get(gid)
+                head = (f"{g['title']}  ·  {DISPLAY.get(g['system'], g['system'])}"
+                        if g else gid)
+                self.label(head, "card-title", inner)
+                for who, rec in data["players"].get(gid, []):
+                    when = time.strftime("%d %b %Y, %H:%M",
+                                         time.localtime(rec.get("updated", 0)))
+                    self.label(f"    {who} · saved {when}", "saves", inner)
+                for e in data["found"].get(gid, []):
+                    self.label(f"    Found: {describe_found(e)}", "saves", inner)
+            if data["unmatched"]:
+                self.label("Not matched to a game in the library", "card-title", inner)
+                for e in data["unmatched"]:
+                    self.label(f"    {describe_found(e)}", "saves", inner)
+            scroll.add(inner)
+
+        def scroll_by(self, scroll, step):
+            adj = scroll.get_vadjustment()
+            adj.set_value(adj.get_value() + step * adj.get_page_increment() / 3)
 
         def tidy_tiles(self):
             """Tiles of games that are no longer on this PC (removed after
@@ -4590,11 +5620,21 @@ def ui_classes():
             self.label("Game Library", "title")
             self.label(f"{len(self.games)} games on your NAS  ·  {here} on this PC", "subtitle")
             strip = Gtk.Box(spacing=8)
+            active = None
             for i, (tname, titems) in enumerate(tabs):
                 lab = Gtk.Label(label=f"{tname}  {len(titems)}")
                 lab.get_style_context().add_class("tab-on" if i == self.tab else "tab")
                 strip.pack_start(lab, False, False, 0)
+                if i == self.tab:
+                    active = lab
             scroll_tabs = Gtk.ScrolledWindow()
+
+            def reveal(*_):
+                # The selected tab scrolled into view: L/R past the edge of the strip.
+                if active is not None:
+                    a = active.get_allocation()
+                    scroll_tabs.get_hadjustment().clamp_page(a.x - 40, a.x + a.width + 40)
+            strip.connect("size-allocate", reveal)
             scroll_tabs.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
             scroll_tabs.add(strip)
             scroll_tabs.set_min_content_height(48)
@@ -4602,7 +5642,17 @@ def ui_classes():
             scroll = Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             self.box.pack_start(scroll, True, True, 0)
+            if name == "Saves":
+                self.flow = None
+                self.saves_page(scroll)
+                self.label("Ⓛ Ⓡ switch list    ↑ ↓ scroll    Ⓑ close", "hint")
+                self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                     b=self.quit, up=lambda: self.scroll_by(scroll, -1),
+                                     down=lambda: self.scroll_by(scroll, 1))
+                self.win.show_all()
+                return False
             if name == "Not recognised":
+                self.flow = None
                 inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
                 self.label("These folders on the NAS hold files but are no system it knows. "
                            "Name them in library.json at the top of the library, e.g. "
@@ -4976,6 +6026,29 @@ def main(argv=None):
     p.add_argument("--player")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_pocket)
+    p = sub.add_parser("nas-check", help="what is where: games, saves, keys, this PC")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_nas_check)
+    p = sub.add_parser("nas-prepare", help="make a games folder: one per console, saves, BIOS")
+    p.add_argument("folder")
+    p.add_argument("--no-library", action="store_true")
+    p.set_defaults(func=cmd_nas_prepare)
+    p = sub.add_parser("nas-upload", help="copy games only on this PC to the NAS")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_nas_upload)
+    p = sub.add_parser("system-files",
+                       help="keys, BIOS and firmware from the NAS library to each emulator")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_system_files)
+    p = sub.add_parser("emudeck-setup", help="ask whether to use EmuDeck with Cachy Console")
+    p.set_defaults(func=cmd_emudeck_setup)
+    p = sub.add_parser("emudeck-integrate",
+                       help="use EmuDeck with Cachy Console now (--off: leave it alone)")
+    p.add_argument("--off", action="store_true")
+    p.set_defaults(func=cmd_emudeck_integrate)
+    p = sub.add_parser("saves", help="every save on the NAS, by game")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_saves)
     p = sub.add_parser("open-emulator")
     p.add_argument("launcher")
     p.set_defaults(func=cmd_open_emulator)

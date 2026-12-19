@@ -334,8 +334,8 @@ def emudeck_calls(case):
     return case._lines("emudeck")
 
 
-on = run(emudeck=True, helpers={"cachy-console-emudeck": EMUDECK_STUB})
-check("with EmuDeck installed, leaving console mode sends the saves to the NAS",
+on = run(config="EMUDECK=on\n", emudeck=True, helpers={"cachy-console-emudeck": EMUDECK_STUB})
+check("with EmuDeck installed and said yes to, leaving console mode sends the saves to the NAS",
       emudeck_calls(on), ["after-session"])
 off = run(config="EMUDECK=off\n", emudeck=True, helpers={"cachy-console-emudeck": EMUDECK_STUB})
 time.sleep(0.5)

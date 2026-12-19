@@ -99,7 +99,7 @@ CFG = {
     "PRIMARY_CONTROLLER": "steam",
     "PRIMARY_ONLY": "on",
     "STEAM_PAD_AS_XBOX": "on",
-    "EMUDECK": "on",
+    "EMUDECK": "ask",
     "EMUDECK_UPDATE_GAMES": "on",
     "EMUDECK_ROMS_FROM": "",
     "EMUDECK_SAVES_TO": "",
@@ -1549,8 +1549,7 @@ EMUDECK_SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME")
 
 
 def emudeck_on():
-    """On (the default) and EmuDeck installed: whoever installs EmuDeck gets
-    the extras without a setting to find."""
+    """Said yes to, and EmuDeck installed."""
     return is_on(CFG["EMUDECK"]) and os.path.isfile(EMUDECK_SETTINGS)
 
 
@@ -1571,7 +1570,8 @@ def start_emudeck():
 # gives up on a NAS that does not answer, so a NAS that is off costs seconds.
 def start_games():
     # Without a NAS it still points EmuDeck's emulators at this PC's games folders.
-    if not CFG.get("GAMES_LIBRARY") and not emudeck_on():
+    # EmuDeck found and never asked about: the "Set up EmuDeck" tile goes in.
+    if not CFG.get("GAMES_LIBRARY") and not os.path.isfile(EMUDECK_SETTINGS):
         return
     helper = sibling(f"{NAME}-games")
     if not helper:
@@ -2492,6 +2492,8 @@ GAME_FIXES={GAME_FIXES}
 # e.g. /mnt/nas/roms), and emulator saves are kept on the NAS like a local cloud
 # save: sent there when a session ends, newer ones fetched when one starts
 # (EMUDECK_SAVES_TO, e.g. /mnt/nas/saves). Replaced saves are kept, dated.
+# ask: not answered yet -- asked when EmuDeck is found (installed before or
+# after Cachy Console), in this window, in the Game Library or by a Steam tile.
 EMUDECK={EMUDECK}
 # EmuDeck's AutoMap rewrites Dolphin's, Cemu's and Ryujinx's buttons at each
 # start (and pops up a note saying they cannot be changed). off: switched off
