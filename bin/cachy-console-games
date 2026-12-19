@@ -2177,7 +2177,23 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     return files
 
 
+PUSH_LOCK = os.path.join(STATE_DIR, "push.lock")
+
+
 def push_saves(game, player, emu_key, roots, files, cfg=None, log=say, partners=None):
+    """One save sent at a time, by whatever sends it (the end of a game, the
+    save watcher, the timer): two never write the same save at once."""
+    import fcntl
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(PUSH_LOCK, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            return _push_saves_any(game, player, emu_key, roots, files, cfg, log, partners)
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
+def _push_saves_any(game, player, emu_key, roots, files, cfg=None, log=say, partners=None):
     """Send a player's save for a game to the NAS. The NAS copy is made the
     same as `files`; anything it replaces or drops goes to history first.
 
@@ -2604,6 +2620,96 @@ def push_pending(cfg=None, log=say):
             warn(f"{game['title']}: saves still not sent ({exc})")
             code = 1
     return code
+
+
+SAVE_SETTLE = 30            # seconds without a write before a save is sent
+SAVE_LOOK = 10              # seconds between looks at the save folders
+
+
+def save_files_of(game, rec, keys):
+    """Which of `keys` (changed save files) belong to this game: ones it has
+    had before, or named after it (RetroArch's <game>.srm, <game>.state1)."""
+    mine = set(rec.get("files", [])) | set(rec.get("known", []))
+    stem = game["stem"]
+    out = set()
+    for k in keys:
+        name = os.path.basename(k)
+        if k in mine or name == stem or name.startswith(stem + "."):
+            out.add(k)
+    return out
+
+
+def watch_saves_once(memory, now, cfg=None, log=say):
+    """One look at the save folders of every game on this device. A save that
+    changed (saved in the game, or an autosave) and then stayed the same for
+    SAVE_SETTLE seconds is sent to the NAS as its player's save -- however the
+    game was started. `memory` carries what was seen between looks. Returns
+    the titles sent."""
+    cfg = cfg or config()
+    state = load_state()
+    games = read_library()
+    by_emu = {}
+    for gid, rec in state["games"].items():
+        emu = EMULATORS.get(rec.get("emulator") or "")
+        if not rec.get("owner") or not emu or emu.tree:
+            continue            # whole-folder emulators: sent when their game ends
+        game = find_game(gid, games)
+        if game and is_installed(game, state):
+            by_emu.setdefault(rec["emulator"], []).append(game)
+    sent = []
+    for emu_key, items in by_emu.items():
+        roots = save_roots(emu_key)
+        snap = snapshot(roots)
+        seen = memory.get(emu_key)
+        if seen is None:
+            memory[emu_key] = {"snap": snap, "changed": set(), "when": 0}
+            continue
+        diff = set(changed(seen["snap"], snap, emu_key))
+        seen["snap"] = snap
+        if diff:
+            seen["changed"] |= diff
+            seen["when"] = now
+            continue
+        if not seen["changed"] or now - seen["when"] < SAVE_SETTLE:
+            continue
+        keys, seen["changed"] = seen["changed"], set()
+        for game in items:
+            rec = load_state()["games"].get(game["id"], {})
+            hits = {k for k in save_files_of(game, rec, keys) if k in snap}
+            if not hits:
+                continue
+            files = sorted({k for k in rec.get("files", []) if k in snap} | hits)
+            state = load_state()
+            r = state["games"].setdefault(game["id"], {})
+            # Waiting first: if the NAS is away the timer sends it later.
+            r.update(files=files, pending=True)
+            r["known"] = sorted(set(r.get("known", [])) | hits)
+            save_state(state)
+            if not saves_root(cfg) or not reachable(saves_root(cfg)):
+                log(f"{game['title']}: saved; sent when the NAS is back.")
+                continue
+            try:
+                push_saves(game, r["owner"], emu_key, roots, files, cfg, log)
+                sent.append(game["title"])
+            except OSError as exc:
+                log(f"{game['title']}: saved here; not sent yet ({exc}).")
+    return sent
+
+
+def cmd_saves_watch(_args):
+    """The save watcher service: runs until stopped."""
+    memory = {}
+    while True:
+        try:
+            cfg = config()
+            # Read each time: switched off or on in Settings, no restart needed.
+            if is_on(cfg.get("GAMES_SAVE_WATCH"), default=True):
+                watch_saves_once(memory, time.time(), cfg)
+            else:
+                memory.clear()
+        except Exception as exc:  # noqa: BLE001 -- one bad look never stops the service
+            warn(f"save watcher: {exc}")
+        time.sleep(SAVE_LOOK)
 
 
 # Emulators the controllers helper doesn't know, by the name their process runs as.
@@ -6934,7 +7040,7 @@ def cmd_nas_remove(args):
 # press. Positional, like Steam's own: the bottom face button confirms.
 EV_KEY, EV_ABS = 0x01, 0x03
 BUTTONS = {0x130: "a", 0x131: "b", 0x133: "y", 0x134: "y", 0x13b: "a",
-           0x136: "lb", 0x137: "rb",
+           0x136: "lb", 0x137: "rb", 0x13a: "select",
            0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right"}
 ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y = 0x00, 0x01, 0x10, 0x11
 STICK = {ABS_X: ("left", "right"), ABS_Y: ("up", "down")}
@@ -7078,6 +7184,11 @@ flowboxchild:selected .cover, flowboxchild:focus .cover {
            padding: 14px 24px; border: 1px solid rgba(255, 255, 255, 0.06); }
 .details-title { font-size: 24px; font-weight: bold; color: #ffffff; }
 .details-facts { font-size: 17px; color: #9aa4b2; }
+.section { font-size: 22px; font-weight: bold; color: #ffffff; margin: 14px 0 0 12px; }
+.search { font-size: 22px; padding: 8px 14px; border-radius: 12px; }
+.card-ach { font-size: 13px; color: #ffd25a; }
+.card-ach-done { font-size: 13px; color: #0d1117; background-color: #ffd25a;
+                 border-radius: 10px; padding: 1px 10px; font-weight: bold; }
 .top-pill { font-size: 18px; color: #ffd25a; padding: 8px 18px; border-radius: 20px;
             background-color: rgba(255, 210, 90, 0.10); }
 .cover-text { font-size: 18px; color: #c9d1d9; }
@@ -7410,8 +7521,12 @@ def ui_classes():
 
         def on_key(self, _win, event):
             name = Gdk.keyval_name(event.keyval) or ""
-            if self.entry is not None and name != "Escape":
+            if self.entry is not None and name not in ("Escape", "Down"):
                 return False
+            if name == "slash" or (name in ("f", "F") and
+                                   event.state & Gdk.ModifierType.CONTROL_MASK):
+                self.on_action("select")
+                return True
             action = {"Escape": "b", "BackSpace": "b", "y": "y", "Y": "y",
                       "Up": "up", "Down": "down", "Left": "left", "Right": "right",
                       "Page_Up": "lb", "Page_Down": "rb", "q": "lb", "e": "rb",
@@ -8072,6 +8187,8 @@ def ui_classes():
             self.art_lock = threading.Lock()
             self.art_wake = threading.Event()
             self.pending_cards = []
+            self.query, self.searching = "", False     # the search over the cards
+            self.flows = []
             self.art_gen = 0            # a redrawn grid: pictures for the old one dropped
             self.selected = None
             self.queue = []             # downloads waiting: {game, session, player, choice}
@@ -8759,29 +8876,22 @@ def ui_classes():
                                      b=self.quit)
                 self.win.show_all()
                 return False
-            self.flow = Gtk.FlowBox()
-            self.flow.set_selection_mode(Gtk.SelectionMode.SINGLE)
-            self.flow.set_homogeneous(True)
-            self.flow.set_max_children_per_line(12)
-            self.flow.set_valign(Gtk.Align.START)
-            self.flow.connect("child-activated", lambda fb, child: self.open_game(child.game))
-            state = load_state()
-            # The cards on screen now, the rest a batch at a time while idle:
-            # switching to a list of hundreds is as quick as to a short one.
-            self.grid_gen = getattr(self, "grid_gen", 0) + 1
-            self.pending_cards = list(items)
-            self.card_state = (state,)
-            upto = GRID_FIRST
-            if keep:
-                upto = max(upto, next((i + 1 for i, g in enumerate(items)
-                                       if g["id"] == keep), 0))
-            self.add_cards(upto)
-            first = next((c for c in self.flow.get_children()
-                          if keep and c.game["id"] == keep), None)
-            if self.pending_cards:
-                GLib.idle_add(self.more_cards, self.grid_gen,
-                              priority=GLib.PRIORITY_LOW)
-            scroll.add(self.flow)
+            self.card_state = (load_state(),)
+            self.grid_scroll = scroll
+            self.grid_name, self.grid_items = name, items
+            self.show_ach = name == "On this PC" and achievements_on()
+            # Search: the View (Select) button, / or Ctrl+F; it narrows whichever list is open.
+            search = None
+            if getattr(self, "searching", False) or getattr(self, "query", ""):
+                search = Gtk.SearchEntry()
+                search.set_placeholder_text("Search this list")
+                search.set_text(getattr(self, "query", ""))
+                search.get_style_context().add_class("search")
+                self.box.pack_start(search, False, False, 0)
+                self.box.reorder_child(search, self.box.get_children().index(scroll))
+                search.connect("search-changed", self.on_query)
+                search.connect("activate", lambda *_: self.end_search())
+            self.fill_grid(keep)
             # The selected game in words along the bottom, with the buttons.
             bar = Gtk.Box(spacing=24)
             bar.get_style_context().add_class("details")
@@ -8795,25 +8905,172 @@ def ui_classes():
             words.pack_start(self.detail_title, False, False, 0)
             words.pack_start(self.detail_facts, False, False, 0)
             bar.pack_start(words, True, True, 0)
-            keys = Gtk.Label(label="Ⓐ open    Ⓛ Ⓡ switch list    Ⓨ controllers    Ⓑ close")
+            keys = Gtk.Label(label=self.grid_keys())
+            self.keys_label = keys
             keys.get_style_context().add_class("hint")
             keys.set_valign(Gtk.Align.CENTER)
             bar.pack_end(keys, False, False, 0)
             self.box.pack_start(bar, False, False, 0)
-            self.flow.connect("selected-children-changed", self.show_details)
             self.handlers.update(
                 y=lambda: self.controllers_page(lambda: self.show_grid()),
-                a=self.activate, b=self.quit, lb=lambda: self.switch(-1),
-                rb=lambda: self.switch(1),
+                a=self.activate, b=self.back_or_quit, lb=lambda: self.switch(-1),
+                rb=lambda: self.switch(1), select=self.start_search,
                 up=lambda: self.move(0, -1), down=lambda: self.move(0, 1),
                 left=lambda: self.move(-1, 0), right=lambda: self.move(1, 0))
-            self.grid_scroll = scroll
             self.win.show_all()
-            child = first or self.flow.get_child_at_index(0)
-            if child:
-                self.flow.select_child(child)
-                child.grab_focus()
+            if search is not None and getattr(self, "searching", False):
+                self.entry = search
+                search.grab_focus()
+                search.set_position(-1)
+            else:
+                self.select_first(keep)
+            if self.show_ach and getattr(self, "ra_counts", None) is None and \
+                    not getattr(self, "ra_loading", False):
+                self.ra_loading = True
+                threading.Thread(target=self.load_ra_counts, daemon=True).start()
             return False
+
+        def new_flow(self):
+            fb = Gtk.FlowBox()
+            fb.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            fb.set_homogeneous(True)
+            fb.set_max_children_per_line(12)
+            fb.set_valign(Gtk.Align.START)
+            fb.set_halign(Gtk.Align.START)      # cards line up across console sections
+            fb.connect("child-activated", lambda f, child: self.open_game(child.game))
+            fb.connect("selected-children-changed", self.show_details)
+            return fb
+
+        def fill_grid(self, keep=None):
+            """The cards of the open list, narrowed by the search: a section per
+            console on "On this PC", one grid elsewhere."""
+            q = norm(getattr(self, "query", ""))
+            items = [g for g in self.grid_items
+                     if not q or q in norm(self.card_title(g)) or q in norm(g["title"])]
+            self.grid_gen = getattr(self, "grid_gen", 0) + 1
+            self.ach_labels = {}
+            old = self.grid_scroll.get_child()
+            if old is not None:
+                self.grid_scroll.remove(old)
+            systems = sorted({g["system"] for g in items}, key=lambda x: DISPLAY.get(x, x))
+            self.flows, self.pending_cards = [], []
+            if not items:
+                self.flow = self.new_flow()
+                self.flows = [self.flow]
+                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+                self.label(f"No games here match “{self.query}”." if q else
+                           "Nothing here yet.", "facts", inner)
+                inner.pack_start(self.flow, False, False, 0)
+            elif self.grid_name == "On this PC" and len(systems) > 1:
+                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+                for system in systems:
+                    group = [g for g in items if g["system"] == system]
+                    head = Gtk.Label(xalign=0)
+                    head.set_markup(f"{GLib.markup_escape_text(DISPLAY.get(system, system))}"
+                                    f"  <span alpha='55%'>{len(group)}</span>")
+                    head.get_style_context().add_class("section")
+                    inner.pack_start(head, False, False, 0)
+                    self.flow = self.new_flow()
+                    for g in group:
+                        self.flow.add(self.make_card(g))
+                    self.flows.append(self.flow)
+                    inner.pack_start(self.flow, False, False, 0)
+                self.flow = self.flows[0]
+            else:
+                self.flow = self.new_flow()
+                self.flows = [self.flow]
+                inner = self.flow
+                # The cards on screen now, the rest a batch at a time while
+                # idle: a list of hundreds opens as quickly as a short one.
+                self.pending_cards = list(items)
+                upto = GRID_FIRST
+                if keep:
+                    upto = max(upto, next((i + 1 for i, g in enumerate(items)
+                                           if g["id"] == keep), 0))
+                self.add_cards(upto)
+                if self.pending_cards:
+                    GLib.idle_add(self.more_cards, self.grid_gen, priority=GLib.PRIORITY_LOW)
+            self.grid_scroll.add(inner)
+            inner.show_all()
+
+        def select_first(self, keep=None):
+            for fb in self.flows:
+                for child in fb.get_children():
+                    if keep and child.game["id"] == keep:
+                        return self.select_card(fb, child)
+            for fb in self.flows:
+                child = fb.get_child_at_index(0)
+                if child:
+                    return self.select_card(fb, child)
+
+        def select_card(self, fb, child):
+            if fb is not self.flow and self.flow is not None:
+                self.flow.unselect_all()
+            self.flow = fb
+            fb.select_child(child)
+            child.grab_focus()
+            inner = self.grid_scroll.get_child()
+            if isinstance(inner, Gtk.Viewport):
+                inner = inner.get_child()
+            pos = child.translate_coordinates(inner, 0, 0)
+            if pos:
+                h = child.get_allocated_height()
+                self.grid_scroll.get_vadjustment().clamp_page(pos[1], pos[1] + h)
+
+        # -- search
+        def start_search(self):
+            self.searching = True
+            self.show_grid(keep=self.current_id())
+
+        def grid_keys(self):
+            return ("Ⓐ open    Ⓥ search    Ⓛ Ⓡ switch list    Ⓨ controllers    " +
+                    ("Ⓑ clear search" if getattr(self, "query", "") else "Ⓑ close"))
+
+        def on_query(self, entry):
+            self.query = entry.get_text().strip()
+            self.fill_grid()
+            if getattr(self, "keys_label", None) is not None:
+                self.keys_label.set_text(self.grid_keys())
+
+        def end_search(self):
+            """Enter or Ⓐ: back to the cards, the search kept."""
+            self.searching = False
+            self.entry = None
+            self.select_first()
+
+        def back_or_quit(self):
+            if getattr(self, "query", "") or getattr(self, "searching", False):
+                self.query, self.searching, self.entry = "", False, None
+                self.show_grid(keep=self.current_id())
+            else:
+                self.quit()
+
+        def load_ra_counts(self):
+            here = [g for g in self.games if is_installed(g, load_state())]
+            try:
+                counts = ach.library_counts(ach.load_account(), [
+                    {"id": g["id"], "system": g["system"], "title": g["title"],
+                     "path": local_launch(g)} for g in here])
+            except (ach.RAError, OSError):
+                counts = {}
+
+            def done():
+                self.ra_loading = False
+                self.ra_counts = counts
+                for gid, lab in getattr(self, "ach_labels", {}).items():
+                    self.show_ra_count(lab, gid)
+                return False
+            GLib.idle_add(done)
+
+        def show_ra_count(self, lab, gid):
+            c = (getattr(self, "ra_counts", None) or {}).get(gid)
+            if c and c["total"]:
+                lab.set_text(f"🏆 {c['got']} / {c['total']}")
+                lab.get_style_context().add_class("card-ach-done" if c["got"] == c["total"]
+                                                  else "card-ach")
+                lab.show()
+            else:
+                lab.hide()
 
         def show_details(self, *_):
             sel = self.flow.get_selected_children() if self.flow else []
@@ -8855,6 +9112,13 @@ def ui_classes():
                 badge.get_style_context().add_class("card-here")
             badge.set_halign(Gtk.Align.CENTER)
             card.pack_start(badge, False, False, 0)
+            if getattr(self, "show_ach", False):
+                lab = Gtk.Label(xalign=0.5)
+                lab.set_halign(Gtk.Align.CENTER)
+                lab.set_no_show_all(True)
+                self.ach_labels[g["id"]] = lab
+                card.pack_start(lab, False, False, 0)
+                self.show_ra_count(lab, g["id"])
             child.add(card)
             self.set_cover(image, g)
             return child
@@ -8882,6 +9146,9 @@ def ui_classes():
                 return
             if dy > 0 and self.pending_cards:
                 self.add_cards(GRID_BATCH)      # going down faster than they are drawn
+            if self.entry is not None:
+                self.end_search()               # ↓ from the search box: into the cards
+                return
             kids = self.flow.get_children()
             if not kids:
                 return
@@ -8893,12 +9160,17 @@ def ui_classes():
             if dy and j >= len(kids) and i // cols < (len(kids) - 1) // cols:
                 j = len(kids) - 1          # down into a short last row
             if not 0 <= j < len(kids):
+                # Past the edge of a console's section: into the next one, same column.
+                flows = getattr(self, "flows", [self.flow])
+                at = flows.index(self.flow) + dy if dy and self.flow in flows else -1
+                if 0 <= at < len(flows) and flows[at].get_children():
+                    there = flows[at].get_children()
+                    col = i % cols
+                    k = min(col, len(there) - 1) if dy > 0 else \
+                        min(((len(there) - 1) // cols) * cols + col, len(there) - 1)
+                    self.select_card(flows[at], there[k])
                 return
-            target = kids[j]
-            self.flow.select_child(target)
-            target.grab_focus()
-            alloc = target.get_allocation()
-            self.grid_scroll.get_vadjustment().clamp_page(alloc.y, alloc.y + alloc.height)
+            self.select_card(self.flow, kids[j])
 
         def activate(self):
             sel = self.flow.get_selected_children() if self.flow else []
@@ -8906,6 +9178,7 @@ def ui_classes():
                 self.open_game(sel[0].game)
 
         def switch(self, step):
+            self.searching, self.entry = False, None
             self.tab = (self.tab + step) % len(self.tabs())
             self.show_grid(keep=False)
 
@@ -9497,6 +9770,8 @@ def main(argv=None):
     p.add_argument("--save", choices=("continue", "new"))
     p.add_argument("--no-ui", action="store_true")
     p.set_defaults(func=cmd_play)
+    p = sub.add_parser("saves-watch", help="the service: each save sent once the game wrote it")
+    p.set_defaults(func=cmd_saves_watch)
     p = sub.add_parser("fetch", help="each game here gets its player's newest save now")
     p.set_defaults(func=cmd_fetch)
     p = sub.add_parser("players")

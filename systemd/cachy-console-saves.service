@@ -1,0 +1,18 @@
+[Unit]
+Description=Send each game save to the NAS once the game has written it
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+After=graphical-session.target
+StartLimitIntervalSec=5min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Looks at the save folders of the games on this PC every few seconds; a save
+# that stopped changing is sent as its player's save, however the game started.
+ExecStart=%h/.local/bin/cachy-console-games saves-watch
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=default.target

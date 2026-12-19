@@ -690,6 +690,32 @@ don't see two; turn RetroAchievements off and theirs come back.
 From a terminal: `cachy-console-achievements status`, `sync`, `recent`, or
 `popup "Test"` to see the popup.
 
+#### Saves go up as soon as you save
+
+A small background service (`cachy-console-saves.service`) watches the save
+folders of the games on this device. Save in the game, or let it autosave, and
+about half a minute after it stops writing that save is on the NAS as the
+player's save -- while you're still playing, and however the game was started
+(the Game Library, a Steam tile, ES-DE, or the emulator's own list). Away from
+the NAS, it waits and goes as soon as the NAS is back. Each save sent is a new
+version, so it's never mixed up with one from another device. Switch it off with
+**Send each save to the NAS as soon as the game saves** (`GAMES_SAVE_WATCH`).
+Ryujinx and xemu, which keep every game's saves in one place, still send when the
+game is closed from the Game Library.
+
+#### Finding a game
+
+**On this PC** is split into a section per console, in order; ↓ at the end of
+one moves straight into the next. **Search** works on every list: the View
+(Select) button, or `/` or Ctrl+F on a keyboard, opens a box at the top; type
+with Steam's on-screen keyboard (Steam + X) or a real one and the cards narrow
+as you type. Ⓐ or ↓ goes back to the cards with the search kept; Ⓑ clears it.
+
+With RetroAchievements on, each card on **On this PC** shows 🏆 unlocked / total
+for that game (gold when you have them all). Games are matched to
+RetroAchievements by the ROM's own fingerprint where the format allows (Game Boy,
+GBA, NES, SNES, N64, Genesis, Master System, Game Gear), otherwise by title.
+
 #### Who plays on this device, and the newest saves
 
 **Who plays on this device** (Cachy Console → Emulators → Games on your NAS,

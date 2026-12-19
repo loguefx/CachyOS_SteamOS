@@ -308,6 +308,10 @@ ALL_SETTINGS = (
                      "screen; their saves are the ones this device keeps up to date. "
                      "Someone else playing: press Ⓑ on the next screen. \"Ask each "
                      "time\" for a device everyone shares."),
+        Setting("GAMES_SAVE_WATCH", "bool", "Send each save to the NAS as soon as the game saves",
+                "on", hint="Saved in the game, or an autosave: about half a minute later it is "
+                           "on the NAS as your save, while you play and however the game was "
+                           "started. Away from the NAS, it goes when the NAS is back."),
         Setting("GAMES_FETCH_AHEAD", "bool", "Keep the newest saves on this device", "on",
                 hint="While the NAS is reachable, every game on this device quietly gets "
                      "its player's newest save, so taken offline it carries on from your "

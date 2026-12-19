@@ -19,7 +19,7 @@ PURGE=0
 say() { printf '%s\n' "$*"; }
 
 say "== services =="
-for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
+for unit in cachy-console-watch cachy-console-audio cachy-console-pocket cachy-console-saves; do
     if [[ -e "$UNIT_DIR/$unit.service" ]]; then
         # Stopping the audio daemon properly matters: it unmutes anything it
         # muted on the way out.

@@ -201,6 +201,146 @@ def image(url):
     return path
 
 
+# ---- counts for the games on this PC -----------------------------------------------
+
+# Library console -> the words RetroAchievements' console names use for it
+# ("SNES/Super Famicom", "Mega Drive"...), matched whole, part by part.
+RA_SYSTEMS = {
+    "nes": ("NES", "Famicom"), "snes": ("SNES", "Super Nintendo", "Super Famicom"),
+    "n64": ("Nintendo 64",), "gb": ("Game Boy",), "gbc": ("Game Boy Color",),
+    "gba": ("Game Boy Advance",), "nds": ("Nintendo DS",), "n3ds": ("Nintendo 3DS",),
+    "gc": ("GameCube",), "wii": ("Wii",), "wiiu": ("Wii U",), "psx": ("PlayStation",),
+    "ps2": ("PlayStation 2",), "psp": ("PlayStation Portable", "PSP"),
+    "genesis": ("Mega Drive", "Genesis"), "mastersystem": ("Master System",),
+    "gamegear": ("Game Gear",), "segacd": ("Sega CD", "Mega CD"), "sega32x": ("32X",),
+    "saturn": ("Saturn",), "dreamcast": ("Dreamcast",), "mame": ("Arcade",),
+    "fbneo": ("Arcade",),
+}
+# Cartridges RetroAchievements knows by the MD5 of the file (a copier or
+# iNES header left out); everything else is matched by title.
+MD5_SYSTEMS = ("nes", "snes", "n64", "gb", "gbc", "gba", "genesis", "mastersystem",
+               "gamegear")
+COUNT_CACHE = os.path.join(CACHE_HOME, NAME, "retroachievements-lists")
+DAY = 86400
+
+
+def _norm(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def cached(name, max_age, fetch):
+    """fetch() kept on disk for max_age seconds; the old copy when it fails."""
+    path = os.path.join(COUNT_CACHE, name)
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        if time.time() - data.get("when", 0) < max_age:
+            return data["value"]
+    except (OSError, ValueError, KeyError):
+        data = None
+    try:
+        value = fetch()
+    except RAError:
+        if data:
+            return data.get("value")
+        raise
+    os.makedirs(COUNT_CACHE, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"when": time.time(), "value": value}, fh)
+    os.replace(tmp, path)
+    return value
+
+
+def console_id(acct, system):
+    words = {_norm(w) for w in RA_SYSTEMS.get(system, ())}
+    if not words:
+        return None
+    for c in cached("consoles.json", 30 * DAY, lambda: api("GetConsoleIDs", acct, g=1)) or []:
+        parts = {_norm(p) for p in str(c.get("Name", "")).split("/")}
+        if parts & words:
+            return c.get("ID")
+    return None
+
+
+def title_key(title):
+    """A title as both sides can agree on: no (USA) or [!], no ~Hack~ tags,
+    no "The", no punctuation."""
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title or "")
+    t = re.sub(r"^~[^~]*~", " ", t.strip())
+    t = re.sub(r"\bthe\b", " ", t.lower())
+    return _norm(t)
+
+
+def rom_md5(system, path):
+    """The fingerprint RetroAchievements gives a cartridge, or None."""
+    import hashlib
+    if system not in MD5_SYSTEMS or not path or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) > 64 * 1024 * 1024:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if system == "nes" and data[:4] == b"NES\x1a":
+        data = data[16:]
+    elif system == "snes" and len(data) % 1024 == 512:
+        data = data[512:]
+    elif system == "n64" and data[:4] != b"\x80\x37\x12\x40":
+        return None                     # only the big-endian .z64 is hashed as it is
+    return hashlib.md5(data).hexdigest()
+
+
+def progress_by_game(acct):
+    """{RetroAchievements game id: (unlocked, total)} for every game you played."""
+    def fetch():
+        out, offset = [], 0
+        while True:
+            page = api("GetUserCompletionProgress", acct, u=acct["user"], c=500, o=offset)
+            rows = page.get("Results", []) if isinstance(page, dict) else []
+            out += [[r.get("GameID"), max(int(r.get("NumAwarded") or 0),
+                                          int(r.get("NumAwardedHardcore") or 0)),
+                     int(r.get("MaxPossible") or 0)] for r in rows]
+            offset += len(rows)
+            if not rows or offset >= int(page.get("Total") or 0):
+                return out
+    rows = cached(f"progress-{_norm(acct['user'])}.json", 10 * 60, fetch) or []
+    return {gid: (got, total) for gid, got, total in rows}
+
+
+def library_counts(acct, games):
+    """For the games on this PC ([{"id", "system", "title", "path"}]):
+    {game id: {"ra": RA game id, "got": unlocked, "total": achievements}}.
+    Games RetroAchievements has no achievements for are left out."""
+    progress = progress_by_game(acct)
+    out = {}
+    by_system = {}
+    for g in games:
+        by_system.setdefault(g["system"], []).append(g)
+    for system, items in by_system.items():
+        cid = console_id(acct, system)
+        if not cid:
+            continue
+        listing = cached(f"games-{cid}.json", 7 * DAY,
+                         lambda cid=cid: api("GetGameList", acct, i=cid, f=1, h=1)) or []
+        by_hash, by_title = {}, {}
+        for r in listing:
+            for h in r.get("Hashes") or []:
+                by_hash[str(h).lower()] = r
+            by_title.setdefault(title_key(r.get("Title")), r)
+        for g in items:
+            r = by_hash.get(rom_md5(system, g.get("path")) or "") or \
+                by_title.get(title_key(g["title"]))
+            if not r:
+                continue
+            got, total = progress.get(r.get("ID"), (0, 0))
+            out[g["id"]] = {"ra": r.get("ID"), "got": got,
+                            "total": total or int(r.get("NumAchievements") or 0)}
+    return out
+
+
 # ---- emulators: the RetroArch sign-in taken to the others ------------------------------
 
 def _read(path):

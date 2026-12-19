@@ -139,19 +139,23 @@ if (( GAMES_ONLY )); then
         say
         say "== services =="
         mkdir -p "$UNIT_DIR"
+        new_saves=0
+        [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
         for unit in cachy-console-pocket.service cachy-console-games-sync.service \
-                    cachy-console-games-sync.timer; do
+                    cachy-console-games-sync.timer cachy-console-saves.service; do
             install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
             printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
         done
         systemctl --user daemon-reload
         if (( UPDATING )); then
-            systemctl --user try-restart cachy-console-pocket.service
+            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service
+            (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
         else
             systemctl --user enable --now cachy-console-pocket.service \
-                cachy-console-games-sync.timer
-            say "  enabled: an Analogue Pocket card is synced when it goes in, and saves"
-            say "           that could not reach the NAS are sent every few minutes."
+                cachy-console-games-sync.timer cachy-console-saves.service
+            say "  enabled: an Analogue Pocket card is synced when it goes in, each save"
+            say "           goes to the NAS once the game wrote it, and saves that could"
+            say "           not reach the NAS are sent every few minutes."
         fi
     fi
 
@@ -356,7 +360,10 @@ if (( WITH_SERVICES )); then
     # A service new in this version is switched on even in an update.
     new_pocket=0
     [[ -e "$UNIT_DIR/cachy-console-pocket.service" ]] || new_pocket=1
-    for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
+    new_saves=0
+    [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+    for unit in cachy-console-watch cachy-console-audio cachy-console-pocket \
+                cachy-console-saves; do
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
@@ -371,14 +378,16 @@ if (( WITH_SERVICES )); then
         # An update keeps whatever was chosen: a service someone switched off
         # stays off. Running ones are restarted onto the new code.
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
-            cachy-console-pocket.service
+            cachy-console-pocket.service cachy-console-saves.service
         (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
+        (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
         (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
         say "  updated; services left as they were, running ones restarted."
     else
         systemctl --user enable --now cachy-console-watch.service
         systemctl --user enable --now cachy-console-audio.service
         systemctl --user enable --now cachy-console-pocket.service
+        systemctl --user enable --now cachy-console-saves.service
         systemctl --user enable --now cachy-console-games-sync.timer
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."

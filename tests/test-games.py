@@ -2664,6 +2664,100 @@ def test_device_player_and_fetch_ahead():
         g.config = orig_config
 
 
+def test_save_watcher():
+    print("the save watcher: a save goes to the NAS once the game has written it")
+    game = snes("Super Metroid")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    key = f"saves/{game['stem']}.srm"
+    play(game, "Gil", save="new", fake="gil-1")
+    _installed(game)
+    nas = os.path.join(g.save_files_dir("Gil", game, "retroarch"), key)
+    before = g.save_version(g.read_save("Gil", game))
+    memory = {}
+    t = 1000.0
+    quiet(g.watch_saves_once, memory, t)                 # first look: what's there now
+    write(srm, "gil-1\nsaved-in-game\n")
+    quiet(g.watch_saves_once, memory, t + 10)            # written: waits for it to settle
+    check("not while the game is still writing", read(nas), "gil-1\n")
+    code, out = quiet(g.watch_saves_once, memory, t + 10 + g.SAVE_SETTLE)
+    check("sent once it stopped changing, as a new version",
+          (read(nas), g.save_version(g.read_save("Gil", game)), game["title"] in str(code)),
+          ("gil-1\nsaved-in-game\n", before + 1, True))
+    quiet(g.watch_saves_once, memory, t + 200)
+    check("and only once", g.save_version(g.read_save("Gil", game)), before + 1)
+    print("  away from the NAS: kept here, marked to send")
+    orig = g.reachable
+    g.reachable = lambda path, *a, **k: False
+    try:
+        write(srm, "gil-1\nsaved-in-game\nautosave\n")
+        quiet(g.watch_saves_once, memory, t + 300)
+        quiet(g.watch_saves_once, memory, t + 300 + g.SAVE_SETTLE)
+    finally:
+        g.reachable = orig
+    rec = g.load_state()["games"][game["id"]]
+    check("waiting for the NAS, the NAS save untouched", (rec["pending"], read(nas)),
+          (True, "gil-1\nsaved-in-game\n"))
+    quiet(g.push_pending)
+    check("sent when it's back", read(nas), "gil-1\nsaved-in-game\nautosave\n")
+    print("  a file named after another game isn't taken for this one")
+    check("Super Metroid 2's save is not Super Metroid's",
+          sorted(g.save_files_of({"stem": "Super Metroid"}, {},
+                                 ["saves/Super Metroid.srm", "saves/Super Metroid 2.srm",
+                                  "states/Super Metroid.state1"])),
+          ["saves/Super Metroid.srm", "states/Super Metroid.state1"])
+
+
+def test_on_this_pc_sections_and_search():
+    print("On this PC: a section per console, and search")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    games = g.read_library()
+    systems = sorted({x["system"] for x in games})[:2]
+    pick = {x["id"] for sysn in systems for x in [y for y in games if y["system"] == sysn][:2]}
+    orig = g.is_installed
+    g.is_installed = lambda game, state=None, cfg=None: game["id"] in pick
+    seen = {}
+    try:
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        st.win.show_all()
+        st.tab = 0
+        st.show_grid(keep=False)
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        seen["sections"] = len(st.flows)
+        first = st.flows.index(st.flow)
+        for _ in range(3):
+            st.move(0, 1)
+        seen["moved on"] = st.flows.index(st.flow) > first
+        st.on_action("select")
+        seen["typing"] = st.entry is not None
+        target = st.card_title(next(x for x in games if x["id"] in pick))
+        st.entry.set_text(target)
+        end = time.time() + 0.6                 # the search box waits a moment after typing
+        while time.time() < end:
+            Gtk.main_iteration_do(False)
+            time.sleep(0.01)
+        seen["found"] = [st.card_title(c.game) for f in st.flows for c in f.get_children()]
+        st.on_action("a")                       # Enter / Ⓐ: back to the cards
+        seen["kept"] = (st.entry is None, st.query)
+        st.on_action("b")
+        seen["cleared"] = (st.query, len(st.flows))
+        st.win.destroy()
+    finally:
+        g.is_installed = orig
+    check("a section per console", seen["sections"], len(systems))
+    check("↓ moves on into the next console's section", seen["moved on"], True)
+    check("the View button opens the search", seen["typing"], True)
+    check("the list narrows to what's typed", target in seen["found"] and
+          all(g.norm(target) in g.norm(t) for t in seen["found"]), True)
+    check("Ⓐ goes back to the cards, the search kept", seen["kept"], (True, target))
+    check("Ⓑ clears it", seen["cleared"], ("", len(systems)))
+
+
 for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
@@ -2678,7 +2772,8 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_switch_updates_dlc, test_saves_on_several_drives,
              test_nothing_to_send, test_controllers_matched, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
-             test_device_player_and_fetch_ahead):
+             test_device_player_and_fetch_ahead, test_save_watcher,
+             test_on_this_pc_sections_and_search):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

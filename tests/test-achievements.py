@@ -318,12 +318,47 @@ def test_settings_save():
           "Signed in:  RetroArch ✓   Dolphin ✗")
 
 
+def test_library_counts():
+    print("achievement counts for the games on this PC")
+    rom = os.path.join(TMP, "roms", "Metroid II.gb")
+    write(rom, "gameboy-rom-bytes")
+    import hashlib
+    md5 = hashlib.md5(b"gameboy-rom-bytes").hexdigest()
+    shutil.rmtree(a.COUNT_CACHE, ignore_errors=True)
+    asked = fake_net({
+        "GetConsoleIDs": [{"ID": 4, "Name": "Game Boy"}, {"ID": 6, "Name": "Game Boy Color"},
+                          {"ID": 3, "Name": "SNES/Super Famicom"}],
+        "GetGameList": [{"ID": 10, "Title": "Metroid II: Return of Samus", "NumAchievements": 40,
+                         "Hashes": [md5]},
+                        {"ID": 11, "Title": "Legend of Zelda, The: Link's Awakening",
+                         "NumAchievements": 30, "Hashes": []}],
+        "GetUserCompletionProgress": {"Total": 1, "Results": [
+            {"GameID": 10, "NumAwarded": 12, "NumAwardedHardcore": 5, "MaxPossible": 40}]}})
+    acct = {"user": "Player1", "key": "k"}
+    out = a.library_counts(acct, [
+        {"id": "a", "system": "gb", "title": "Metroid 2 (renamed)", "path": rom},
+        {"id": "b", "system": "gb", "title": "The Legend of Zelda - Link's Awakening (USA)",
+         "path": ""},
+        {"id": "c", "system": "gb", "title": "Not On RetroAchievements", "path": ""}])
+    check("matched by the ROM's fingerprint, with your progress", out.get("a"),
+          {"ra": 10, "got": 12, "total": 40})
+    check("matched by title when the file can't say", out.get("b"),
+          {"ra": 11, "got": 0, "total": 30})
+    check("a game without achievements left out", "c" in out, False)
+    check("Game Boy isn't taken for Game Boy Color", a.console_id(acct, "gbc"), 6)
+    check("SNES found in a two-name console", a.console_id(acct, "snes"), 3)
+    n = len(asked)
+    a.library_counts(acct, [{"id": "a", "system": "gb", "title": "x", "path": rom}])
+    check("lists kept, not asked again straight away", len(asked), n)
+
+
 def main():
     try:
         test_ini_editing()
         test_sync()
         test_account()
         test_new_unlocks()
+        test_library_counts()
         test_popup()
         test_settings_save()
     finally:
