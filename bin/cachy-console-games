@@ -1237,6 +1237,48 @@ def remove_local(game, cfg=None):
     refresh_emulator_lists(cfg)
 
 
+def removable_games(games, state=None, cfg=None):
+    """Games on this PC whose saves are all on the NAS, least recently played
+    first: what can go to make room."""
+    state = state or load_state()
+    out = []
+    for g in games:
+        rec = state["games"].get(g["id"], {})
+        if not is_installed(g, state, cfg) or rec.get("pending"):
+            continue
+        out.append((rec.get("played") or rec.get("synced") or 0, g))
+    return [g for _, g in sorted(out, key=lambda x: x[0])]
+
+
+def space_free(cfg=None):
+    path = cache_root(cfg)
+    while path and not os.path.exists(path):
+        path = os.path.dirname(path)
+    return shutil.disk_usage(path or HOME).free
+
+
+def cmd_tidy(args):
+    """Games not played for a while removed from this PC; their saves are on
+    the NAS, and each can be downloaded again."""
+    state = load_state()
+    cutoff = time.time() - args.days * 86400
+    gone = 0
+    for g in removable_games(read_library(), state):
+        rec = state["games"].get(g["id"], {})
+        if (rec.get("played") or rec.get("synced") or 0) > cutoff:
+            continue
+        if args.dry_run:
+            say(f"would remove {g['title']} ({human(g['size'])})")
+            continue
+        remove_local(g)
+        gone += 1
+        say(f"removed {g['title']} ({human(g['size'])})")
+    if not args.dry_run:
+        say(f"{gone} game(s) removed; their saves are on the NAS." if gone
+            else f"Nothing unplayed for {args.days} days.")
+    return 0
+
+
 def game_mode(game, state=None, cfg=None):
     state = state or load_state()
     return state["modes"].get(game["id"]) or default_mode(cfg)
@@ -1504,10 +1546,18 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     nas_dir = save_files_dir(player, game, emu_key, cfg)
     nas_ok = bool(nas) and nas.get("emulator") == emu_key and os.path.isdir(nas_dir)
     mine_here = rec.get("owner") == player and rec.get("emulator") == emu_key
-    nas_newer = nas_ok and nas.get("updated", 0) > rec.get("synced", 0) + 1
+    # Versions decide, where both sides have them; times only for saves made
+    # before there were versions.
+    if nas_ok and "synced_version" in rec and nas.get("version"):
+        nas_newer = save_version(nas) > rec["synced_version"]
+    else:
+        nas_newer = nas_ok and nas.get("updated", 0) > rec.get("synced", 0) + 1
 
     if choice == "continue" and mine_here and not nas_newer:
         log("Your save is already on this PC.")
+        if "synced_version" not in rec and nas_ok:
+            rec["synced_version"] = save_version(nas)
+            save_state(state)
         return set(rec.get("files", []))
 
     if emu.tree:
@@ -1536,7 +1586,7 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     rec = state["games"].setdefault(game["id"], {})
     rec.update(owner=player, emulator=emu_key, files=sorted(files),
                synced=nas.get("updated", 0) if choice == "continue" and nas_ok else 0,
-               pending=False, new_save=(choice == "new"))
+               synced_version=save_version(nas), pending=False, new_save=(choice == "new"))
     save_state(state)
     return files
 
@@ -1547,8 +1597,27 @@ def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
     cfg = cfg or config()
     gdir = player_save_dir(player, game, cfg)
     fdir = save_files_dir(player, game, emu_key, cfg)
-    history = os.path.join(gdir, "history", _stamp())
+    history = history_dir(gdir)
     want = {k for k in files if key_path(k, roots) and os.path.isfile(key_path(k, roots))}
+    cur = read_save(player, game, cfg)
+    cur_v = save_version(cur)
+    lrec = load_state()["games"].get(game["id"], {})
+    base = lrec.get("synced_version", cur_v) if lrec.get("owner") == player else cur_v
+    if cur and cur_v > base and \
+            save_hash({k: key_path(k, roots) for k in want}) != cur.get("hash"):
+        # The NAS moved on while this PC played (another PC, the Pocket):
+        # neither save is lost; the player picks one the next time they play.
+        keep_conflict(player, game, emu_key, {k: key_path(k, roots) for k in want},
+                      device_name(), base, cfg)
+        state = load_state()
+        rec = state["games"].setdefault(game["id"], {})
+        rec.update(owner=player, emulator=emu_key, files=sorted(want), pending=False,
+                   new_save=False)
+        save_state(state)
+        log(f"{player}'s save for {game['title']} was also changed on "
+            f"{cur.get('from', 'another device')}: both are kept, and you'll be asked "
+            "which to keep the next time you play it.")
+        return want
     os.makedirs(fdir, exist_ok=True)
     have = set(snapshot({label: os.path.join(fdir, label)
                          for label in {*roots, *os.listdir(fdir)}}))
@@ -1571,19 +1640,234 @@ def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
         os.makedirs(os.path.dirname(keep), exist_ok=True)
         shutil.move(os.path.join(fdir, key), keep)
     updated = time.time()
+    note_history(history, cur)
     write_json(os.path.join(gdir, "save.json"), {
         "game": game["id"], "title": game["title"], "system": game["system"],
         "emulator": emu_key, "files": sorted(want), "updated": updated,
-        "from": socket.gethostname()})
+        "from": device_name(), "version": cur_v + 1, "base": cur_v,
+        "hash": save_hash({k: os.path.join(fdir, k) for k in want}),
+        "conflicts": (cur or {}).get("conflicts", []), **_quiet_ids(game, cfg)})
+    prune_history(gdir)
     state = load_state()
     rec = state["games"].setdefault(game["id"], {})
     rec.update(owner=player, emulator=emu_key, files=sorted(want), synced=updated,
-               pending=False, new_save=False)
+               synced_version=cur_v + 1, pending=False, new_save=False)
     rec["known"] = sorted(set(rec.get("known", [])) | want)
     save_state(state)
     log(f"Saved {len(want)} file(s) to the NAS for {player}" +
         (f" ({sent} changed)." if sent != len(want) else "."))
     return want
+
+
+# ---- save versions, conflicts and history ------------------------------------------------
+# Each player's save on the NAS has a version. A PC (or the Pocket) remembers
+# the version it started from; when it sends a save and the NAS has moved on
+# since -- the same game played somewhere else meanwhile -- nothing is
+# overwritten: its save is kept beside the other in conflicts/, and the player
+# chooses the next time they play. File times are never trusted for this: a
+# handheld's clock can be anything after a long time offline.
+
+HISTORY_KEEP = 20           # the newest saves kept as they are; older: one a month
+
+
+def _quiet_ids(game, cfg=None):
+    try:
+        return game_ids(game, cfg) if game.get("rel") else {}
+    except Exception:  # noqa: BLE001 -- an id is a nicety, never a reason to fail a save
+        return {}
+
+
+def device_name():
+    return socket.gethostname() or "this PC"
+
+
+def save_version(rec):
+    if not rec:
+        return 0
+    return int(rec.get("version") or 1)
+
+
+def save_hash(paths):
+    """One fingerprint for a save's files: {key: path}."""
+    h = hashlib.sha1()
+    for key in sorted(paths):
+        h.update(key.encode() + b"\\0")
+        try:
+            h.update(_sha1(paths[key]).encode())
+        except OSError:
+            h.update(b"missing")
+    return h.hexdigest()
+
+
+def keep_conflict(player, game, emu_key, paths, device, base, cfg=None):
+    """A save that could not replace the one on the NAS, kept beside it."""
+    gdir = player_save_dir(player, game, cfg)
+    name = f"{_stamp()}-{safe_name(device)}"
+    cdir = os.path.join(gdir, "conflicts", name)
+    for key, src in paths.items():
+        _copy_in(src, os.path.join(cdir, emu_key, key))
+    write_json(os.path.join(cdir, "save.json"), {
+        "emulator": emu_key, "files": sorted(paths), "updated": time.time(),
+        "from": device, "base": base})
+    cur = read_save(player, game, cfg) or {}
+    if cur:
+        cur["conflicts"] = sorted(set(cur.get("conflicts", [])) | {name})
+        write_json(os.path.join(gdir, "save.json"), cur)
+    return name
+
+
+def save_conflicts(player, game, cfg=None):
+    """[{name, from, updated, emulator}] kept beside the player's save."""
+    base = os.path.join(player_save_dir(player, game, cfg), "conflicts")
+    out = []
+    try:
+        names = sorted(os.listdir(base))
+    except OSError:
+        return out
+    for name in names:
+        rec = read_json(os.path.join(base, name, "save.json"), None)
+        if isinstance(rec, dict):
+            out.append({**rec, "name": name})
+    return out
+
+
+def _bump(player, game, rec, cfg=None, **change):
+    gdir = player_save_dir(player, game, cfg)
+    cur = read_save(player, game, cfg) or {}
+    new = {**cur, "game": game["id"], "title": game["title"], "system": game["system"],
+           **change, "version": save_version(cur) + 1, "base": save_version(cur),
+           "updated": time.time()}
+    if "restored" not in change:
+        new.pop("restored", None)
+    fdir = save_files_dir(player, game, new.get("emulator", ""), cfg)
+    new["hash"] = save_hash({k: os.path.join(fdir, k) for k in new.get("files", [])})
+    write_json(os.path.join(gdir, "save.json"), new)
+    _NAS_SAVES.clear()
+    return new
+
+
+def resolve_conflict(player, game, keep=None, cfg=None):
+    """keep: a conflict's name to make it the save, or None for the one there
+    now. The other goes to history; the version moves on either way, so every
+    device (the Pocket's card too) takes the chosen one."""
+    gdir = player_save_dir(player, game, cfg)
+    cur = read_save(player, game, cfg) or {}
+    hist = history_dir(gdir)
+    conflicts = save_conflicts(player, game, cfg)
+    change = {"conflicts": []}
+    for c in conflicts:
+        cdir = os.path.join(gdir, "conflicts", c["name"])
+        if c["name"] == keep:
+            old = save_files_dir(player, game, cur.get("emulator", ""), cfg)
+            if cur.get("emulator") and os.path.isdir(old):
+                os.makedirs(hist, exist_ok=True)
+                shutil.move(old, os.path.join(hist, cur["emulator"]))
+                note_history(hist, cur)
+            new = save_files_dir(player, game, c["emulator"], cfg)
+            shutil.move(os.path.join(cdir, c["emulator"]), new)
+            change.update(emulator=c["emulator"], files=c["files"], **{"from": c["from"]})
+        else:
+            src = os.path.join(cdir, c["emulator"])
+            if os.path.isdir(src):
+                dst = os.path.join(history_dir(gdir, f"-{safe_name(c['from'])}"),
+                                   c["emulator"])
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.move(src, dst)
+                note_history(os.path.dirname(dst), c)
+        shutil.rmtree(cdir, ignore_errors=True)
+    return _bump(player, game, cur, cfg, **change)
+
+
+def save_history(player, game, cfg=None):
+    """[{stamp, when, emulators}] newest first: every save that was replaced."""
+    base = os.path.join(player_save_dir(player, game, cfg), "history")
+    out = []
+    try:
+        names = sorted(os.listdir(base), reverse=True)
+    except OSError:
+        return out
+    for name in names:
+        try:
+            when = time.mktime(time.strptime(name[:17], "%Y-%m-%d_%H%M%S"))
+        except ValueError:
+            continue
+        try:
+            emus = sorted(e for e in os.listdir(os.path.join(base, name))
+                          if os.path.isdir(os.path.join(base, name, e)))
+        except OSError:
+            continue
+        made = read_json(os.path.join(base, name, "save.json"), {})
+        # A save kept from a conflict is named "<time>-<device>"; "-2" only
+        # keeps two saves of the same second apart.
+        device = made.get("from") or re.sub(r"-\d+$", "", name[18:])
+        out.append({"stamp": name, "when": when, "emulators": emus, "from": device,
+                    "saved": made.get("updated") or when})
+    return out
+
+
+def restore_history(player, game, stamp, cfg=None):
+    """An older save made the player's save again; the one it replaces goes
+    to history first, so a restore can itself be undone."""
+    gdir = player_save_dir(player, game, cfg)
+    cur = read_save(player, game, cfg) or {}
+    src_root = os.path.join(gdir, "history", stamp)
+    emus = [e for e in os.listdir(src_root) if os.path.isdir(os.path.join(src_root, e))]
+    emu = cur.get("emulator") if cur.get("emulator") in emus else \
+        next((e for e in emus if e in EMULATORS), None)
+    if not emu:
+        raise ValueError("that save is not one an emulator here can use")
+    old = save_files_dir(player, game, cur.get("emulator", emu), cfg)
+    if os.path.isdir(old):
+        keep = history_dir(gdir)
+        os.makedirs(keep, exist_ok=True)
+        shutil.move(old, os.path.join(keep, cur.get("emulator", emu)))
+        note_history(keep, cur)
+    shutil.copytree(os.path.join(src_root, emu), save_files_dir(player, game, emu, cfg))
+    fdir = save_files_dir(player, game, emu, cfg)
+    files = sorted(os.path.relpath(os.path.join(t, f), fdir).replace(os.sep, "/")
+                   for t, _, fs in os.walk(fdir) for f in fs)
+    made = read_json(os.path.join(src_root, "save.json"), {})
+    return _bump(player, game, cur, cfg, emulator=emu, files=files,
+                 restored=time.mktime(time.strptime(stamp[:17], "%Y-%m-%d_%H%M%S")),
+                 **{"from": made.get("from") or device_name()})
+
+
+def note_history(folder, rec):
+    """Which device and when, kept with a save moved to history, so the list
+    of older saves can say where each came from."""
+    if rec and os.path.isdir(folder):
+        write_json(os.path.join(folder, "save.json"),
+                   {k: rec[k] for k in ("from", "updated", "emulator") if k in rec})
+
+
+def history_dir(gdir, suffix=""):
+    """A new, unused folder in the save's history, named by the time."""
+    base = os.path.join(gdir, "history", _stamp() + suffix)
+    path, n = base, 2
+    while os.path.exists(path):
+        path = f"{base}-{n}"
+        n += 1
+    return path
+
+
+def prune_history(gdir, keep=HISTORY_KEEP):
+    """The newest `keep` saves kept as they are; of older ones, the newest of
+    each month."""
+    base = os.path.join(gdir, "history")
+    try:
+        names = sorted((n for n in os.listdir(base) if re.match(r"\d{4}-\d\d-\d\d_", n)),
+                       reverse=True)
+    except OSError:
+        return 0
+    months = {name[:7] for name in names[:keep]}
+    removed = 0
+    for name in names[keep:]:
+        if name[:7] in months:
+            shutil.rmtree(os.path.join(base, name), ignore_errors=True)
+            removed += 1
+        else:
+            months.add(name[:7])
+    return removed
 
 
 def collect_after(game, player, emu_key, roots, before, start_files):
@@ -1743,6 +2027,47 @@ def disc_ids(games, cfg=None):
     return out
 
 
+ROM_IDS = os.path.join(STATE_DIR, "rom-ids.json")
+ROM_ID_MAX = 64 * 1024 * 1024       # cartridge games: read whole; discs go by their own id
+
+
+def file_crc(path):
+    import zlib
+    crc = 0
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            crc = zlib.crc32(chunk, crc)
+    return f"{crc & 0xFFFFFFFF:08x}"
+
+
+def game_path(game, cfg=None):
+    """The game's file to start: this PC's copy when there is one, else the NAS's."""
+    if is_installed(game, cfg=cfg):
+        return local_launch(game, cfg)
+    return os.path.join(game.get("root") or library_root(cfg), os.path.dirname(game["rel"]),
+                        game["launch"])
+
+
+def game_ids(game, cfg=None):
+    """What says which game this is on any device, whatever its file is named:
+    {"rom_crc": "1a2b3c4d"} for a cartridge, {"disc_id": "GZLE01"} for a
+    GameCube or Wii disc, {} when neither can be told cheaply. Read once."""
+    if game.get("system") in ("gc", "wii"):
+        did = disc_ids([game], cfg).get(game["id"])
+        return {"disc_id": did} if did else {}
+    if game.get("folder") or game.get("size", ROM_ID_MAX + 1) > ROM_ID_MAX:
+        return {}
+    cache = read_json(ROM_IDS, {})
+    key = f"{game['rel']}:{game.get('size', 0)}"
+    if cache.get(game["id"], [None])[0] != key:
+        try:
+            cache[game["id"]] = [key, file_crc(game_path(game, cfg))]
+        except OSError:
+            return {}
+        write_json(ROM_IDS, cache)
+    return {"rom_crc": cache[game["id"]][1]}
+
+
 def match_found(entries, games, cfg=None):
     """Each entry's "game": the id of the game it belongs to, or None."""
     by_name = {}
@@ -1856,19 +2181,59 @@ def import_found(e, player, game, emu_key, cfg=None, log=say):
     gdir = player_save_dir(player, game, cfg)
     fdir = save_files_dir(player, game, emu_key, cfg)
     if os.path.isdir(fdir) and os.listdir(fdir):
-        keep = os.path.join(gdir, "history", _stamp())
+        keep = history_dir(gdir)
         os.makedirs(keep, exist_ok=True)
         shutil.move(fdir, os.path.join(keep, emu_key))
+        note_history(keep, read_save(player, game, cfg))
     for key, src in targets.items():
         _copy_in(os.path.join(root, src), os.path.join(fdir, key))
+    cur = read_save(player, game, cfg)
     updated = time.time()
     write_json(os.path.join(gdir, "save.json"), {
         "game": game["id"], "title": game["title"], "system": game["system"],
         "emulator": emu_key, "files": sorted(targets), "updated": updated,
-        "from": f"the NAS ({e['path']})"})
+        "from": f"the NAS ({e['path']})", "version": save_version(cur) + 1,
+        "base": save_version(cur), "conflicts": (cur or {}).get("conflicts", []),
+        "hash": save_hash({k: os.path.join(fdir, k) for k in targets})})
     _NAS_SAVES.clear()
     log(f"{player}'s save for {game['title']} is now the one found in {e['path']}.")
     return updated
+
+
+def cmd_saves_history(args):
+    game = find_game(args.id, read_library())
+    if not game:
+        warn(f"no game {args.id}")
+        return 1
+    if args.restore:
+        try:
+            restore_history(args.player, game, args.restore)
+        except (OSError, ValueError) as exc:
+            warn(str(exc))
+            return 1
+        say(f"{args.player}'s save for {game['title']} is the one from {args.restore} again.")
+        return 0
+    for h in save_history(args.player, game):
+        say(f"  {h['stamp']}  {', '.join(h['emulators'])}")
+    return 0
+
+
+def cmd_saves_resolve(args):
+    game = find_game(args.id, read_library())
+    if not game:
+        warn(f"no game {args.id}")
+        return 1
+    conflicts = save_conflicts(args.player, game)
+    if not conflicts:
+        say("Nothing to choose: there is one save.")
+        return 0
+    keep = None if args.keep == "current" else args.keep
+    if keep and keep not in {c["name"] for c in conflicts}:
+        warn("choose one of: current, " + ", ".join(c["name"] for c in conflicts))
+        return 1
+    resolve_conflict(args.player, game, keep)
+    say("Kept; the other is in the NAS history.")
+    return 0
 
 
 def cmd_saves(args):
@@ -1899,6 +2264,10 @@ def cmd_saves(args):
             say(f"  {who} · saved {when} · {rec.get('emulator', '?')}")
         for e in data["found"].get(gid, []):
             say(f"  found: {describe_found(e)}")
+        for who, rec in data["players"].get(gid, []):
+            for name in rec.get("conflicts", []):
+                say(f"  {who}: also changed elsewhere, kept as {name} "
+                    f"(cachy-console-games saves-resolve)")
     if data["unmatched"]:
         say("\nNot matched to a game in the library:")
         for e in data["unmatched"]:
@@ -2097,6 +2466,7 @@ class Session:
             sent = True
         state = load_state()
         state["last_player"] = player
+        state["games"].setdefault(self.game["id"], {})["played"] = time.time()
         save_state(state)
         if game_mode(self.game, cfg=self.cfg) == "remove":
             if sent:
@@ -2973,7 +3343,7 @@ def _sha1(path):
     return h.hexdigest()
 
 
-def match_game(platform, stem, games):
+def match_game(platform, stem, games, rom_crc=None):
     """The library game a Pocket save belongs to: the same ROM name, else the
     same title when only one game has it."""
     systems = POCKET_SYSTEMS[platform]
@@ -2983,7 +3353,24 @@ def match_game(platform, stem, games):
             return g
     title = nice_title(stem).lower()
     same = [g for g in cands if g["title"].lower() == title]
-    return same[0] if len(same) == 1 else None
+    if len(same) == 1:
+        return same[0]
+    # Named differently on the card: the same ROM, by its checksum.
+    if rom_crc:
+        for g in cands:
+            if game_ids(g).get("rom_crc") == rom_crc:
+                return g
+    return None
+
+
+def pocket_rom(root, platform, stem):
+    """The ROM on the card a save belongs to, or None."""
+    base = os.path.join(root, "Assets", platform)
+    for top, _dirs, files in os.walk(base):
+        for name in files:
+            if os.path.splitext(name)[0] == stem and not name.lower().endswith(".sav"):
+                return os.path.join(top, name)
+    return None
 
 
 def nas_battery(player, game, cfg=None):
@@ -3020,10 +3407,14 @@ def pocket_to_nas(player, game, src, cfg=None, log=say):
     _copy_in(src, dst)
     files = sorted(set((rec or {}).get("files", [])) | {key})
     updated = time.time()
+    fdir = save_files_dir(player, game, "retroarch", cfg)
     write_json(os.path.join(gdir, "save.json"), {
         "game": game.get("id"), "title": game["title"], "system": game["system"],
         "emulator": "retroarch", "files": files, "updated": updated,
-        "from": "Analogue Pocket"})
+        "from": "Analogue Pocket", "version": save_version(rec) + 1,
+        "base": save_version(rec), "conflicts": (rec or {}).get("conflicts", []),
+        "hash": save_hash({k: os.path.join(fdir, k) for k in files})})
+    prune_history(gdir)
     return updated
 
 
@@ -3077,7 +3468,15 @@ def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say):
     seen = state.setdefault(card, {})
     on_card = {}
     for platform, path, stem in pocket_saves(root):
-        game = match_game(platform, stem, games) or {
+        game = match_game(platform, stem, games)
+        if not game:
+            rom = pocket_rom(root, platform, stem)
+            try:
+                crc = file_crc(rom) if rom and os.path.getsize(rom) <= ROM_ID_MAX else None
+            except OSError:
+                crc = None
+            game = match_game(platform, stem, games, crc) if crc else None
+        game = game or {
             "id": None, "system": POCKET_SYSTEMS[platform][0], "stem": stem,
             "title": nice_title(stem)}
         on_card[(game["system"], game["stem"])] = (platform, path, game)
@@ -3117,12 +3516,21 @@ def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say):
         elif n_changed and not p_changed:
             way = "to_pocket"
         else:
-            # Both played since the last sync: the newer wins, the other is
-            # kept (NAS history either way).
-            way = "to_nas" if os.path.getmtime(path) > n_when else "to_pocket"
-            result["conflicts"].append(f"{title}: played on both; kept the "
-                                       f"{'Pocket' if way == 'to_nas' else 'NAS'}'s, "
-                                       "the other is in the NAS history")
+            # Played on both since the last sync. The Pocket's clock can't be
+            # trusted to say which is newer: both are kept, the card is left as
+            # it is, and the player picks one the next time they play it here.
+            result["conflicts"].append(f"{title}: played on the Pocket and elsewhere; both "
+                                       "saves are kept -- you'll be asked which to keep the "
+                                       "next time you play it on the PC")
+            if not dry_run and game.get("id"):
+                try:
+                    key = _key or f"saves/{game['stem']}.srm"
+                    keep_conflict(player, game, "retroarch", {key: path}, "Analogue Pocket",
+                                  save_version(rec), cfg)
+                    seen[record] = {"pocket": p_hash, "nas": n_when}
+                except OSError as exc:
+                    result["skipped"].append(f"{title}: {exc}")
+            continue
         result[way].append(title)
         if dry_run:
             continue
@@ -3752,7 +4160,23 @@ def emudeck_has(launcher):
     return os.path.isfile(os.path.join(tools, "launchers", f"{launcher}.sh"))
 
 
-def sync_system_files(cfg=None, games=None, dry_run=False, log=say):
+def install_ryujinx_firmware(folder, registered):
+    """A firmware dump laid out as Ryujinx's own installer leaves it: each
+    content file in a folder of its name, as "00"."""
+    tmp = registered + ".cc-tmp"
+    shutil.rmtree(tmp, ignore_errors=True)
+    os.makedirs(tmp)
+    for n in sorted(os.listdir(folder)):
+        if n.lower().endswith(".nca"):
+            os.makedirs(os.path.join(tmp, n))
+            shutil.copy2(os.path.join(folder, n), os.path.join(tmp, n, "00"))
+    if os.path.isdir(registered):
+        os.rmdir(registered)             # empty: checked by the caller
+    os.makedirs(os.path.dirname(registered), exist_ok=True)
+    os.replace(tmp, registered)
+
+
+def sync_system_files(cfg=None, games=None, dry_run=False, log=say, install_firmware=False):
     """Keys, BIOS and firmware from the NAS library to each emulator. Returns
     how many files were put in place; says what is still missing."""
     cfg = cfg or config()
@@ -3826,14 +4250,42 @@ def sync_system_files(cfg=None, games=None, dry_run=False, log=say):
                 except OSError as exc:
                     log(f"Switch firmware not copied to Eden: {exc}")
         ryu_fw = os.path.join(CONFIG_HOME, "Ryujinx", "bis", "system", "Contents", "registered")
-        if emudeck_has("ryujinx") and not (os.path.isdir(ryu_fw) and os.listdir(ryu_fw)):
-            log(f"Ryujinx installs Switch firmware itself, once: open Ryujinx, then Tools -> "
-                f"Install Firmware -> Install a firmware from a directory, and pick {best}")
+        ryu = ctl.EMULATORS.get("ryujinx")
+        if os.path.isdir(os.path.join(CONFIG_HOME, "Ryujinx")) and \
+                not (os.path.isdir(ryu_fw) and os.listdir(ryu_fw)):
+            if dry_run:
+                log(f"Switch firmware {version}: would install for Ryujinx")
+            elif ryu and ctl.running(ryu):
+                log("Ryujinx is open: its Switch firmware is installed next time.")
+            else:
+                try:
+                    install_ryujinx_firmware(best, ryu_fw)
+                    state["ryujinx_firmware"] = version
+                    placed += 1
+                    log(f"Switch firmware {version} -> Ryujinx")
+                except OSError as exc:
+                    log(f"Switch firmware not installed for Ryujinx ({exc}); install it from "
+                        f"Ryujinx: Tools -> Install Firmware -> from a directory: {best}")
     pup = [p for p in files if os.path.basename(p).lower() == "ps3updat.pup"]
     rpcs3_fw = os.path.join(CONFIG_HOME, "rpcs3", "dev_flash", "sys", "external")
     if pup and emudeck_has("rpcs3") and not os.path.isdir(rpcs3_fw):
-        log(f"RPCS3 installs PS3 firmware itself, once: open RPCS3, then File -> Install "
-            f"Firmware, and pick {pup[0]}")
+        if install_firmware and not dry_run:
+            # RPCS3's own installer, from its command line: a window of its
+            # own shows the progress, so only when asked for on the desktop.
+            tools = emudeck.emudeck_paths().get("toolsPath") or os.path.join(HOME, "Emulation",
+                                                                             "tools")
+            try:
+                code = subprocess.call([os.path.join(tools, "launchers", "rpcs3.sh"),
+                                        "--installfw", pup[0]], timeout=900)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                code = str(exc)
+            log("PS3 firmware -> RPCS3" if code == 0 and os.path.isdir(rpcs3_fw) else
+                f"RPCS3 did not install the PS3 firmware ({code}); in RPCS3: File -> Install "
+                f"Firmware -> {pup[0]}")
+        else:
+            log(f"RPCS3 needs its PS3 firmware installed once: cachy-console-games "
+                f"system-files --install-firmware (or in RPCS3: File -> Install Firmware -> "
+                f"{pup[0]})")
     if not dry_run:
         write_json(SYSTEM_FILES_STATE, state)
     for line in missing_system_files(newest):
@@ -3872,7 +4324,8 @@ def cmd_system_files(args):
     if not library_roots(cfg):
         warn("Set \"Games on the NAS\" first: keys and BIOS are looked for in that folder.")
         return 1
-    n = sync_system_files(cfg, dry_run=args.dry_run)
+    n = sync_system_files(cfg, dry_run=args.dry_run,
+                          install_firmware=getattr(args, "install_firmware", False))
     if not args.dry_run:
         say(f"{n} file(s) put in place." if n else "Every key, BIOS and firmware on the NAS "
             "is already in place.")
@@ -4282,7 +4735,7 @@ def nas_report(cfg=None):
                        "games": sum(1 for g in games if is_installed(g))},
         "this_pc_only": {DISPLAY.get(k, k): len(v) for k, v in extra.items()},
         "keys_ready": sum(1 for x in ready if " would copy " in x or x.endswith("to Eden")),
-        "keys_by_hand": [x for x in ready if x.startswith(("Ryujinx", "RPCS3"))],
+        "keys_by_hand": [x for x in ready if x.startswith(("RPCS3", "Switch firmware not"))],
         "still_needed": [x for x in ready if " needs " in x] if ready else missing_system_files(),
     }
 
@@ -4730,6 +5183,19 @@ row { padding: 14px 26px; border-radius: 10px; background-color: #161b22; margin
 row:selected, row:focus { background-color: #1f6feb; }
 .choice { font-size: 24px; color: #ffffff; }
 .detail { font-size: 16px; color: #c9d1d9; }
+.avatar { font-size: 26px; font-weight: bold; color: #ffffff; min-width: 60px;
+          min-height: 60px; border-radius: 30px; }
+.avatar-0 { background-color: #8957e5; }
+.avatar-1 { background-color: #2ea043; }
+.avatar-2 { background-color: #db6d28; }
+.avatar-3 { background-color: #bf4b8a; }
+.avatar-4 { background-color: #1b7c83; }
+.avatar-5 { background-color: #9e6a03; }
+.avatar-new { background-color: transparent; border: 2px dashed #6e7681; color: #9aa4b2;
+              min-width: 56px; min-height: 56px; }
+row:selected .avatar-new, row:focus .avatar-new { border-color: #ffffff; color: #ffffff; }
+.save-yes { font-size: 16px; color: #7ee787; }
+row:selected .save-yes, row:focus .save-yes { color: #ffffff; }
 progressbar trough { min-height: 18px; border-radius: 9px; }
 progressbar progress { min-height: 18px; border-radius: 9px; background-color: #1f6feb; }
 entry { font-size: 24px; padding: 10px; }
@@ -4779,6 +5245,13 @@ def save_lines(game, players):
         found = []
     for e in found:
         out.append(f"Found on the NAS: {describe_found(e)}")
+    for p in players:
+        try:
+            n = len(save_conflicts(p, game))
+        except OSError:
+            n = 0
+        if n:
+            out.append(f"{p}: played in two places -- you'll be asked which save to keep")
     return out
 
 
@@ -4884,11 +5357,23 @@ def ui_classes():
             (box or self.box).pack_start(lab, False, False, 0)
             return lab
 
-        def page(self, title, subtitle=None, hint=None, mode_game=None):
+        def page(self, title, subtitle=None, hint=None, mode_game=None, art=None):
             self.clear()
-            self.label(title, "title")
+            box = self.box
+            if art is not None:
+                # The game's box art beside the title, so it's clear which game.
+                head = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=28)
+                head.set_margin_bottom(10)
+                img = Gtk.Image.new_from_pixbuf(art)
+                img.get_style_context().add_class("cover")
+                head.pack_start(img, False, False, 0)
+                box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+                box.set_valign(Gtk.Align.CENTER)
+                head.pack_start(box, True, True, 0)
+                self.box.pack_start(head, False, False, 0)
+            self.label(title, "title", box)
             if subtitle:
-                self.label(subtitle, "subtitle")
+                self.label(subtitle, "subtitle", box)
             if mode_game:
                 self.mode_game = mode_game
                 self.mode_label = Gtk.Label(xalign=0)
@@ -4916,14 +5401,30 @@ def ui_classes():
             self.list = Gtk.ListBox()
             self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.list.connect("row-activated", lambda lb, row: row.callback())
-            for i, (text, detail, callback) in enumerate(items):
+            for i, item in enumerate(items):
+                text, detail, callback = item[:3]
+                badge = item[3] if len(item) > 3 else None
                 row = Gtk.ListBoxRow()
                 row.callback = callback
                 inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                inner.set_valign(Gtk.Align.CENTER)
                 self.label(text, "choice", inner, wrap=False)
                 if detail:
-                    self.label(detail, "detail", inner)
-                row.add(inner)
+                    styled = isinstance(detail, tuple)
+                    self.label(detail[0] if styled else detail,
+                               detail[1] if styled else "detail", inner)
+                if badge:
+                    # (letter, style): a round picture for a player.
+                    outer = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=20)
+                    av = Gtk.Label(label=badge[0], xalign=0.5, yalign=0.5)
+                    for css in ("avatar", badge[1]):
+                        av.get_style_context().add_class(css)
+                    av.set_valign(Gtk.Align.CENTER)
+                    outer.pack_start(av, False, False, 0)
+                    outer.pack_start(inner, True, True, 0)
+                    row.add(outer)
+                else:
+                    row.add(inner)
                 self.list.add(row)
                 if i == selected:
                     self.list.select_row(row)
@@ -5038,15 +5539,45 @@ def ui_classes():
             return False
 
         # -- the steps shared by Play and the store
+        def small_cover(self, game, height=220):
+            """The game's box art if this PC already has it (never fetched here)."""
+            for path in (os.path.join(ART_DIR, game["id"], "card.png"),
+                         os.path.join(ART_DIR, game["id"], "libretro", "cover.png")):
+                if os.path.exists(path):
+                    try:
+                        return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, height, True)
+                    except GLib.Error:
+                        pass
+            return None
+
         def ask_player(self, game, then, back):
             players = load_players()
-            last = load_state().get("last_player")
+            state = load_state()
+            last = state.get("last_player")
+            here = state["games"].get(game["id"], {}).get("owner")
             self.page("Who's playing?",
                       f"{game['title']}  ·  {DISPLAY.get(game['system'], game['system'])}",
-                      "Ⓐ choose    Ⓑ back", mode_game=game)
-            items = [(p, None, (lambda p=p: then(p))) for p in players]
+                      "Ⓐ choose    Ⓑ back", mode_game=game, art=self.small_cover(game))
+
+            def about(p):
+                try:
+                    rec = read_save(p, game)
+                except OSError:
+                    rec = None
+                if rec:
+                    when = time.strftime("%d %b %Y", time.localtime(rec.get("updated", 0)))
+                    text = f"Has a save  ·  {when}"
+                    if save_conflicts(p, game):
+                        text += "  ·  changed in two places"
+                    return (text, "save-yes")
+                if p == here:
+                    return ("Save on this PC", "save-yes")
+                return "No save for this game yet"
+            items = [(p, about(p), (lambda p=p: then(p)),
+                      ((p.strip()[:1] or "?").upper(), f"avatar-{i % 6}"))
+                     for i, p in enumerate(players)]
             items.append(("New player", "Your own saves for every game",
-                          lambda: self.new_player(game, then, back)))
+                          lambda: self.new_player(game, then, back), ("+", "avatar-new")))
             self.choices(items, players.index(last) if last in players else 0)
             self.handlers["b"] = back
             self.finish_page()
@@ -5071,6 +5602,65 @@ def ui_classes():
             self.finish_page()
             self.entry.grab_focus()
 
+        def ask_conflict(self, game, player, then, back):
+            """Played in two places since the last sync: which save to keep.
+            The other goes to the NAS history, so nothing is lost either way."""
+            cur = read_save(player, game) or {}
+
+            def when(rec):
+                return time.strftime("%d %b %Y, %H:%M", time.localtime(rec.get("updated", 0)))
+
+            def keep(name):
+                try:
+                    resolve_conflict(player, game, name)
+                except (OSError, ValueError) as exc:
+                    return self.message("That didn't work", str(exc), code=1, then=back)
+                then()
+            sub = f"Saved {when(cur)}"
+            if cur.get("restored"):
+                sub += "  ·  an older save, put back"
+            items = [(f"Keep the save from {cur.get('from', 'the NAS')}", sub,
+                      lambda: keep(None))]
+            for c in save_conflicts(player, game):
+                items.append((f"Keep the save from {c.get('from', 'another device')}",
+                              f"Saved {when(c)}", lambda c=c: keep(c["name"])))
+            self.page(f"{player}, your save changed in two places",
+                      f"{game['title']} was played on {len(items)} devices since they last "
+                      "matched. Pick the one to carry on with; the other is kept in the "
+                      "NAS history.", "Ⓐ choose    Ⓑ back")
+            self.choices(items)
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def ask_history(self, game, player, then, back):
+            """Older saves of this player's, newest first; one is put back."""
+            def restore(stamp):
+                try:
+                    restore_history(player, game, stamp)
+                except (OSError, ValueError) as exc:
+                    return self.message("That save can't be put back", str(exc), code=1,
+                                        then=back)
+                then("continue")
+            hist = save_history(player, game)[:30]
+            minutes = [time.strftime("%d %b %Y, %H:%M", time.localtime(h["saved"]))
+                       for h in hist]
+
+            def title(h, m):
+                # Two saved in the same minute: the seconds tell them apart.
+                fmt = "%d %b %Y, %H:%M:%S" if minutes.count(m) > 1 else "%d %b %Y, %H:%M"
+                return time.strftime(fmt, time.localtime(h["saved"]))
+            items = [(title(h, m),
+                      "  ·  ".join(x for x in (", ".join(EMU_NAMES.get(e, e)
+                                                         for e in h["emulators"]),
+                                               h["from"] and f"from {h['from']}") if x),
+                      lambda h=h: restore(h["stamp"]))
+                     for h, m in zip(hist, minutes)]
+            self.page(f"{player}'s older saves", f"{game['title']}  ·  the one there now is "
+                      "kept too, so this can be undone.", "Ⓐ put it back    Ⓑ back")
+            self.choices(items)
+            self.handlers["b"] = back
+            self.finish_page()
+
         def ask_save(self, game, session, player, then, back):
             nas = session.has_nas_save(player)
             sub = game["title"]
@@ -5094,6 +5684,11 @@ def ui_classes():
                     then("continue")
                 items.insert(len(items) - 1, ("Use the save found on the NAS",
                                               describe_found(e), use))
+            if save_history(player, game):
+                items.append(("Older saves…", "Put back one of your earlier saves",
+                              lambda: self.ask_history(
+                                  game, player, then,
+                                  lambda: self.ask_save(game, session, player, then, back))))
             if not is_installed(game):
                 sub += f"\nThe game is copied from the NAS first ({human(game['size'])})."
             self.page(f"{player}, which save?", sub, "Ⓐ choose    Ⓑ back", mode_game=game)
@@ -5130,6 +5725,11 @@ def ui_classes():
                     GLib.idle_add(cancelled)
                     return
                 except OSError as exc:
+                    if hasattr(self, "enqueue") and "not enough space" in str(exc):
+                        # The Game Library: make room, then copy through the queue.
+                        GLib.idle_add(lambda: self.enqueue_after_room(game, session, then)
+                                      and False)
+                        return
                     GLib.idle_add(self.message, "The game could not be copied", str(exc), 1,
                                   cancelled)
                     return
@@ -5407,6 +6007,14 @@ def ui_classes():
 
         def chose_player(self, player):
             self.player = player
+            if save_conflicts(player, self.game):
+                return self.ask_conflict(self.game, player,
+                                         lambda: self.after_conflict(player),
+                                         lambda: self.ask_player(self.game, self.chose_player,
+                                                                 self.quit))
+            self.after_conflict(player)
+
+        def after_conflict(self, player):
             if self.args.save or not self.session.needs_save_question(player):
                 return self.chose_save(self.args.save or "continue")
             self.ask_save(self.game, self.session, player, self.chose_save,
@@ -5483,6 +6091,11 @@ def ui_classes():
             self.art_lock = threading.Lock()
             self.art_gen = 0            # a redrawn grid: pictures for the old one dropped
             self.selected = None
+            self.queue = []             # downloads waiting: {game, session, player, choice}
+            self.downloading = None     # the one copying now, with its "done" and "total"
+            self.dl_lock = threading.Lock()
+            self.badges = {}
+            self.status_label = None
             # Each animation frame repaints the whole window: with a few hundred
             # cards in gamescope that is what made moving between them lag.
             Gtk.Settings.get_default().set_property("gtk-enable-animations", False)
@@ -5618,7 +6231,13 @@ def ui_classes():
             self.clear(wide=True)
             here = len(tabs[0][1])
             self.label("Game Library", "title")
-            self.label(f"{len(self.games)} games on your NAS  ·  {here} on this PC", "subtitle")
+            self.status_label = self.label(f"{len(self.games)} games on your NAS  ·  {here} on this "
+                                           "PC", "subtitle")
+            self.status_label.base = self.status_label.get_text()
+            self.badges = {}
+            note = self.dl_text() or getattr(self, "ready_note", "")
+            if note:
+                self.status_label.set_text(self.status_label.base + "  ·  " + note)
             strip = Gtk.Box(spacing=8)
             active = None
             for i, (tname, titems) in enumerate(tabs):
@@ -5687,8 +6306,13 @@ def ui_classes():
                 t.set_max_width_chars(18)
                 t.get_style_context().add_class("card-title")
                 card.pack_start(t, False, False, 0)
-                badge = Gtk.Label(label="On this PC" if is_installed(g, state) else
+                waiting = {q["game"]["id"] for q in self.queue}
+                busy = self.downloading and self.downloading["game"]["id"] == g["id"]
+                badge = Gtk.Label(label="Downloading" if busy else
+                                  "Waiting to download" if g["id"] in waiting else
+                                  "On this PC" if is_installed(g, state) else
                                   human(g["size"]), xalign=0.5)
+                self.badges[g["id"]] = badge
                 badge.get_style_context().add_class("card-badge")
                 card.pack_start(badge, False, False, 0)
                 child.add(card)
@@ -5845,6 +6469,9 @@ def ui_classes():
                 items = [("Play", None, lambda: self.play(game)),
                          ("Remove from this PC", "Your saves stay on the NAS",
                           lambda: self.remove(game))]
+            elif (self.downloading and self.downloading["game"]["id"] == game["id"]) or \
+                    any(q["game"]["id"] == game["id"] for q in self.queue):
+                items = [("Cancel the download", None, lambda: self.cancel_download(game))]
             else:
                 items = [("Install", f"Copy it to this PC ({human(game['size'])}) with the "
                           "save you choose", lambda: self.install(game))]
@@ -5854,6 +6481,8 @@ def ui_classes():
                               f"{ctl.EMULATORS[emu_key].name} has more than one layout",
                               lambda: self.ask_buttons(game, emu_key, self.back_to(game),
                                                        self.back_to(game), force=True)))
+            items.append(("Saves", "Older saves, and which to keep after playing in two places",
+                          lambda: self.saves_for(game)))
             items.append(("Back", None, lambda: self.show_grid(keep=game["id"])))
             self.choices(items, box=right)
             right.pack_start(self.mode_label, False, False, 0)
@@ -5865,6 +6494,24 @@ def ui_classes():
 
         def back_to(self, game):
             return lambda: self.open_game(game)
+
+        def saves_for(self, game):
+            """Who, then their conflict (if any) and older saves."""
+            back = self.back_to(game)
+
+            def chose(player):
+                def history():
+                    if not save_history(player, game):
+                        return self.message("No older saves yet",
+                                            f"{player} has no earlier save of {game['title']} "
+                                            "on the NAS.", 0, back)
+                    self.ask_history(game, player, lambda _c: self.message(
+                        "Save put back", f"{player} carries on from it the next time "
+                        f"{game['title']} is played.", 0, back), back)
+                if save_conflicts(player, game):
+                    return self.ask_conflict(game, player, history, back)
+                history()
+            self.ask_player(game, chose, back)
 
         def emulator_of(self, game):
             if getattr(self, "_parsers", None) is None:
@@ -5883,33 +6530,9 @@ def ui_classes():
                               lambda: self.ask_player(game, chose_player, self.back_to(game)))
 
             def chose_save(player, choice):
-                self.copy(game, session, lambda: ready(player, choice), self.back_to(game))
-
-            def ready(player, choice):
-                # The save goes into the emulator's own folders now, so the
-                # tile plays straight into it.
-                try:
-                    prepare_saves(game, player, choice, session.emu, session.roots,
-                                  log=lambda m: print(m, flush=True))
-                except OSError as exc:
-                    return self.message("Installed, but the save could not be set up",
-                                        str(exc), 1, self.back_to(game))
-                state = load_state()
-                state["last_player"] = player
-                save_state(state)
-                appid = live_add_tile(game, self.games)
-                text = (f"It's in your library with {player}'s "
-                        f"{'save' if choice == 'continue' else 'new save'}."
-                        if appid else
-                        "Its tile appears in your library the next time console mode starts; "
-                        "you can play it from here now.")
-                self.page(f"{game['title']} is ready", text, "Ⓐ choose    Ⓑ back")
-                self.choices([("Play now", None, lambda: self.play(game, player, choice)),
-                              ("Back to the library", None,
-                               lambda: self.show_grid(keep=game["id"]))])
-                self.handlers["b"] = self.back_to(game)
-                self.finish_page()
-                return False
+                # Copied in the background, one game at a time: the library
+                # can be browsed (and more games picked) meanwhile.
+                self.enqueue(game, session, player, choice)
             self.ask_player(game, chose_player, self.back_to(game))
 
         def play(self, game, player=None, choice=None):
@@ -5938,6 +6561,154 @@ def ui_classes():
                 else:
                     go(p, "continue")
             self.ask_player(game, chose_player, self.back_to(game))
+
+        # -- the download queue
+        def enqueue(self, game, session, player, choice):
+            with self.dl_lock:
+                if any(q["game"]["id"] == game["id"] for q in self.queue):
+                    return self.show_grid(keep=game["id"])
+                self.queue.append({"game": game, "session": session, "player": player,
+                                   "choice": choice, "cancel": threading.Event()})
+                ahead = len(self.queue) - 1 + (1 if self.downloading else 0)
+                start = not self.downloading
+            if start:
+                threading.Thread(target=self.download_worker, daemon=True).start()
+            self.message(f"Downloading {game['title']}" if ahead == 0 else
+                         f"{game['title']} will download next" if ahead == 1 else
+                         f"{game['title']} is in the queue ({ahead} ahead)",
+                         "Keep browsing; it gets its tile when it's done. Downloads stop if "
+                         "the Game Library is closed.", 0, lambda: self.show_grid(keep=game["id"]))
+            GLib.timeout_add(1000, self.tick)
+
+        def download_worker(self):
+            while not self.stop.is_set():
+                with self.dl_lock:
+                    if not self.queue:
+                        self.downloading = None
+                        return
+                    item = self.queue.pop(0)
+                    item.update(done=0, total=max(item["game"]["size"], 1))
+                    self.downloading = item
+                game = item["game"]
+                if game["size"] + DISK_SPARE > space_free():
+                    room = threading.Event()
+                    item["room"] = room
+                    GLib.idle_add(self.ask_room, item)
+                    room.wait()
+                    if item["cancel"].is_set():
+                        continue
+
+                def progress(done, total, item=item):
+                    item["done"], item["total"] = done, max(total, 1)
+                try:
+                    item["session"].install(progress, item["cancel"])
+                    prepare_saves(game, item["player"], item["choice"], item["session"].emu,
+                                  item["session"].roots, log=lambda m: print(m, flush=True))
+                    state = load_state()
+                    state["last_player"] = item["player"]
+                    save_state(state)
+                    live_add_tile(game, self.games)
+                except Cancelled:
+                    pass
+                except OSError as exc:
+                    item["error"] = str(exc)
+                    GLib.idle_add(lambda e=str(exc), t=game["title"]: self.flow is not None and
+                                  self.status_label is not None and
+                                  self.status_label.set_text(f"{t} could not be copied: {e}")
+                                  and False)
+                GLib.idle_add(self.download_done, game)
+
+        def enqueue_after_room(self, game, session, then):
+            item = {"game": game, "session": session, "cancel": threading.Event(),
+                    "room": threading.Event()}
+
+            def wait():
+                item["room"].wait()
+                if not item["cancel"].is_set():
+                    GLib.idle_add(lambda: self.copy(game, session, then, self.back_to(game))
+                                  and False)
+            threading.Thread(target=wait, daemon=True).start()
+            self.ask_room(item)
+
+        def download_done(self, game):
+            if is_installed(game):
+                self.ready_note = f"{game['title']} is ready to play"
+            if self.flow is not None:
+                self.show_grid(keep=self.current_id())
+            return False
+
+        def dl_text(self):
+            d = self.downloading
+            if not d:
+                return ""
+            pct = int(100 * d.get("done", 0) / max(d.get("total", 1), 1))
+            text = f"Downloading {d['game']['title']} {pct}%"
+            if self.queue:
+                text += f"  ·  {len(self.queue)} waiting"
+            return text
+
+        def tick(self):
+            """Once a second while downloads run: the status line and badges."""
+            if self.stop.is_set():
+                return False
+            if self.status_label is not None and self.flow is not None:
+                base = self.status_label.base
+                extra = self.dl_text()
+                self.status_label.set_text(base + (f"  ·  {extra}" if extra else ""))
+                waiting = {q["game"]["id"] for q in self.queue}
+                for gid, lab in self.badges.items():
+                    if self.downloading and gid == self.downloading["game"]["id"]:
+                        d = self.downloading
+                        lab.set_text(f"Downloading {int(100 * d['done'] / d['total'])}%")
+                    elif gid in waiting:
+                        lab.set_text("Waiting to download")
+            return bool(self.downloading or self.queue)
+
+        def cancel_download(self, game):
+            with self.dl_lock:
+                for q in list(self.queue):
+                    if q["game"]["id"] == game["id"]:
+                        self.queue.remove(q)
+                if self.downloading and self.downloading["game"]["id"] == game["id"]:
+                    self.downloading["cancel"].set()
+                    if self.downloading.get("room"):
+                        self.downloading["room"].set()
+            self.show_grid(keep=game["id"])
+
+        def ask_room(self, item):
+            """Not enough space: games whose saves are safe on the NAS, least
+            recently played first, offered for removal."""
+            game = item["game"]
+            need = game["size"] + DISK_SPARE - space_free()
+            if need <= 0:
+                item["room"].set()
+                return False
+            state = load_state()
+            items = []
+            for g in removable_games(self.games, state)[:12]:
+                rec = state["games"].get(g["id"], {})
+                when = rec.get("played") or rec.get("synced")
+                sub = human(g["size"]) + ("  ·  last played " + time.strftime(
+                    "%d %b %Y", time.localtime(when)) if when else "")
+
+                def drop(g=g):
+                    remove_local(g)
+                    live_remove_tile(g)
+                    self.ask_room(item)
+                items.append((f"Remove {g['title']}", sub, drop))
+
+            def cancel():
+                item["cancel"].set()
+                item["room"].set()
+                self.show_grid(keep=game["id"])
+            items.append((f"Don't download {game['title']}", None, cancel))
+            self.page(f"Make room for {game['title']}",
+                      f"{human(need)} more space is needed on this PC. These games' saves are "
+                      "all on the NAS; each can be downloaded again.", "Ⓐ choose    Ⓑ cancel")
+            self.choices(items)
+            self.handlers["b"] = cancel
+            self.finish_page()
+            return False
 
         def remove(self, game):
             rec = load_state()["games"].get(game["id"], {})
@@ -6036,9 +6807,15 @@ def main(argv=None):
     p = sub.add_parser("nas-upload", help="copy games only on this PC to the NAS")
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_nas_upload)
+    p = sub.add_parser("tidy", help="remove games not played for a while (saves stay on the NAS)")
+    p.add_argument("--days", type=int, default=60)
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_tidy)
     p = sub.add_parser("system-files",
                        help="keys, BIOS and firmware from the NAS library to each emulator")
     p.add_argument("--dry-run", action="store_true")
+    p.add_argument("--install-firmware", action="store_true",
+                   help="also run RPCS3's own PS3 firmware installer (shows a window)")
     p.set_defaults(func=cmd_system_files)
     p = sub.add_parser("emudeck-setup", help="ask whether to use EmuDeck with Cachy Console")
     p.set_defaults(func=cmd_emudeck_setup)
@@ -6046,6 +6823,16 @@ def main(argv=None):
                        help="use EmuDeck with Cachy Console now (--off: leave it alone)")
     p.add_argument("--off", action="store_true")
     p.set_defaults(func=cmd_emudeck_integrate)
+    p = sub.add_parser("saves-history", help="a player's older saves of one game")
+    p.add_argument("player")
+    p.add_argument("id")
+    p.add_argument("--restore", metavar="STAMP")
+    p.set_defaults(func=cmd_saves_history)
+    p = sub.add_parser("saves-resolve", help="pick which save to keep after playing in two places")
+    p.add_argument("player")
+    p.add_argument("id")
+    p.add_argument("--keep", default="current", help="current, or a conflict's name")
+    p.set_defaults(func=cmd_saves_resolve)
     p = sub.add_parser("saves", help="every save on the NAS, by game")
     p.add_argument("--json", action="store_true")
     p.set_defaults(func=cmd_saves)

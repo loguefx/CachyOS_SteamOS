@@ -312,6 +312,7 @@ def test_keep_mode_and_saves():
     write(remote, "from-the-other-pc\n")
     rec = json.load(open(rec_path))
     rec["updated"] = time.time() + 100
+    rec["version"] = g.save_version(rec) + 1           # as the other PC writes it
     write(rec_path, json.dumps(rec))
     code, out = play(game, "Alex", save="continue", fake="here")
     check("the other PC's save was used", read(sav), "from-the-other-pc\nhere\n")
@@ -885,11 +886,21 @@ def test_pocket():
     later = time.time() + 60
     os.utime(sav, (later, later))
     res = g.sync_pocket(card, "Alex", dry_run=True)
-    check("a dry run changes nothing", (res["to_nas"], read(sav)), ([game["title"]], "pocket-1\n"))
+    check("a dry run changes nothing", (len(res["conflicts"]), read(sav), g.save_conflicts(
+        "Alex", game)), (1, "pocket-1\n", []))
+    before = read(nas_file)
     res = g.sync_pocket(card, "Alex")
-    check("played on both, the Pocket's newer: it goes to the NAS",
-          (res["to_nas"], len(res["conflicts"]), read(nas_file)),
-          ([game["title"]], 1, "pocket-1\n"))
+    check("played on both: neither overwritten (the Pocket's clock can't say which is newer)",
+          (res["to_nas"], res["to_pocket"], len(res["conflicts"]), read(nas_file), read(sav)),
+          ([], [], 1, before, "pocket-1\n"))
+    kept = g.save_conflicts("Alex", game)
+    check("the Pocket's save kept beside the NAS one", [c["from"] for c in kept],
+          ["Analogue Pocket"])
+    v = g.save_version(g.read_save("Alex", game))
+    g.resolve_conflict("Alex", game, kept[0]["name"])
+    check("picked: it becomes the save, at the next version",
+          (read(nas_file), g.save_version(g.read_save("Alex", game)),
+           g.save_conflicts("Alex", game)), ("pocket-1\n", v + 1, []))
     check("the NAS's old save is in its history",
           any(f.endswith(".srm") for _t, _d, fs in os.walk(os.path.join(
               g.player_save_dir("Alex", game), "history")) for f in fs), True)
@@ -1280,6 +1291,8 @@ def test_system_files():
     eden = os.path.join(HOME, ".local", "share", "eden")
     os.makedirs(eden, exist_ok=True)
     write(os.path.join(LAUNCHERS, "pcsx2-qt.sh"), "#!/bin/sh\n", 0o755)
+    real_running = g.ctl.running
+    g.ctl.running = lambda emu: False          # never this PC's own Ryujinx
     try:
         lines = []
         n = g.sync_system_files(log=lines.append)
@@ -1298,11 +1311,16 @@ def test_system_files():
               os.path.exists(os.path.join(bios, "dc", "dc_boot.bin")), False)
         reg = os.path.join(eden, "nand", "system", "Contents", "registered")
         check("Switch firmware copied for Eden", len(os.listdir(reg)), 22)
+        ryu_reg = os.path.join(ryu, "bis", "system", "Contents", "registered")
+        sample = sorted(os.listdir(fw))[1]
+        check("and laid out as Ryujinx's own installer does (<file>/00)",
+              (len(os.listdir(ryu_reg)), read(os.path.join(ryu_reg, sample, "00"))), (22, "nca"))
         check("what is still missing is said", any("PCSX2 needs" in x for x in lines), True)
         lines2 = []
         check("a second run has nothing to do",
               (n > 0, g.sync_system_files(log=lines2.append)), (True, 0))
     finally:
+        g.ctl.running = real_running
         os.unlink(os.path.join(LAUNCHERS, "pcsx2-qt.sh"))
         shutil.rmtree(eden)
 
@@ -1376,6 +1394,244 @@ def test_emudeck_question():
           {"eden", "shadps4"} <= set(g.emulator_folder_settings()), True)
 
 
+def test_save_versions():
+    print("save versions: playing in two places never loses a save")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    play(game, "Vic", save="new", fake="vic-1")
+    rec = g.read_save("Vic", game) or {}
+    check("a save has a version, and says where it was made",
+          (rec["version"], rec["from"]), (1, g.device_name()))
+    play(game, "Vic", save="continue", fake="vic-2")
+    check("each save moves it on", g.save_version(g.read_save("Vic", game)), 2)
+    # This PC starts from version 2; meanwhile a handheld saves version 3
+    # (its clock far behind, as after days offline); then this PC sends.
+    session = g.Session(game)
+    key = f"saves/{game['stem']}.srm"
+    quiet(g.prepare_saves, game, "Vic", "continue", session.emu, session.roots)
+    nas = os.path.join(g.save_files_dir("Vic", game, "retroarch"), key)
+    write(nas, "from-the-handheld\n")
+    rec = g.read_save("Vic", game)
+    rec.update(version=3, base=2, updated=0, **{"from": "Handheld"})
+    g.write_json(os.path.join(g.player_save_dir("Vic", game), "save.json"), rec)
+    with open(srm, "a") as fh:
+        fh.write("vic-3\n")
+    quiet(g.push_saves, game, "Vic", session.emu, session.roots, [key])
+    check("the NAS's newer version is not overwritten", read(nas), "from-the-handheld\n")
+    kept = g.save_conflicts("Vic", game)
+    check("this PC's save is kept beside it", (len(kept), kept[0]["from"] if kept else None),
+          (1, g.device_name()))
+    check("and listed with the game", any("two places" in x
+                                          for x in g.save_lines(game, ["Vic"])), True)
+    g.resolve_conflict("Vic", game, None)
+    check("keeping the NAS's: version moves on, the other goes to history",
+          (g.save_version(g.read_save("Vic", game)), g.save_conflicts("Vic", game),
+           any("vic-3" in read(os.path.join(t, f)) for t, _, fs in os.walk(
+               os.path.join(g.player_save_dir("Vic", game), "history")) for f in fs)),
+          (4, [], True))
+    play(game, "Vic", save="continue", fake="vic-4")
+    check("playing again starts from the kept one", read(srm), "from-the-handheld\nvic-4\n")
+    hist = g.save_history("Vic", game)
+    check("older saves are listed, newest first",
+          len(hist) >= 2 and hist[0]["when"] >= hist[-1]["when"], True)
+    oldest = hist[-1]["stamp"]
+    g.restore_history("Vic", game, oldest)
+    check("an older save put back", read(nas).startswith("vic-1"), True)
+    check("and the one it replaced kept, so it can be undone",
+          any("vic-4" in read(os.path.join(t, f)) for t, _, fs in os.walk(
+              os.path.join(g.player_save_dir("Vic", game), "history")) for f in fs), True)
+    base = os.path.join(HOME, "prune", "history")
+    for i in range(30):
+        os.makedirs(os.path.join(base, f"2026-12-{i % 28 + 1:02d}_1200{i:02d}"))
+    for m in range(1, 7):
+        for d in (3, 9, 20):
+            os.makedirs(os.path.join(base, f"2025-{m:02d}-{d:02d}_120000"))
+    g.prune_history(os.path.dirname(base))
+    left = sorted(os.listdir(base))
+    check("history: the newest 20 kept, then one a month",
+          (len(left), sum(n.startswith("2025-") for n in left)), (26, 6))
+
+
+_BROADWAY = []
+
+
+def broadway():
+    """One off-screen display for every window test: GTK stays tied to the
+    first display it opens, so it is shared and closed when the run ends."""
+    if not _BROADWAY:
+        bw = shutil.which("broadwayd")
+        if not bw:
+            return False
+        import atexit
+        proc = subprocess.Popen([bw, ":23"], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        atexit.register(proc.terminate)
+        time.sleep(1)
+        os.environ.update(GDK_BACKEND="broadway", BROADWAY_DISPLAY=":23")
+        _BROADWAY.append(proc)
+    return True
+
+
+def test_room_and_tidy():
+    print("making room: only games whose saves are safe, least played first")
+    games, stems = [], set()
+    for x in g.read_library():
+        if x["stem"] not in stems:
+            stems.add(x["stem"])
+            games.append(x)
+    games = games[:3]
+    for x in games:
+        rom = os.path.join(x["root"], x["rel"])
+        if not os.path.exists(rom):
+            write(rom, "rom\n")
+        _installed(x)
+    state = g.load_state()
+    state["games"][games[0]["id"]]["played"] = time.time() - 90 * 86400
+    state["games"][games[1]["id"]]["played"] = time.time()
+    state["games"][games[2]["id"]].update(played=1, pending=True)
+    g.save_state(state)
+    order = [x["id"] for x in g.removable_games(games)]
+    check("a game whose save hasn't reached the NAS is never offered",
+          games[2]["id"] in order, False)
+    check("the one played longest ago first", order[:2], [games[0]["id"], games[1]["id"]])
+    code, out = quiet(g.cmd_tidy, argparse.Namespace(days=60, dry_run=False))
+    check("tidy removes only what wasn't played for the days given",
+          (g.is_installed(games[0]), g.is_installed(games[1]), g.is_installed(games[2])),
+          (False, True, True))
+
+
+def test_download_queue():
+    print("the Game Library's download queue")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    try:
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        games = [x for x in g.read_library() if x["system"] == "snes"][:2]
+        for x in games:
+            rom = os.path.join(x["root"], x["rel"])
+            if not os.path.exists(rom):
+                write(rom, "rom\n")
+            if g.is_installed(x):
+                g.remove_local(x)
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        g.live_add_tile = lambda *a, **k: None
+        seen = []
+
+        def go():
+            st.show_grid()
+            for x in games:
+                st.enqueue(x, g.Session(x), "Queue", "new")
+            seen.append(st.badges[games[1]["id"]].get_text()
+                        if games[1]["id"] in st.badges else None)
+            GLib.timeout_add(200, wait)
+            return False
+
+        def wait():
+            if st.downloading or st.queue:
+                return True
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(go)
+        GLib.timeout_add(20000, Gtk.main_quit)
+        Gtk.main()
+        check("both downloaded, one after the other, with the player's save set up",
+              ([g.is_installed(x) for x in games],
+               g.load_state()["games"][games[1]["id"]].get("owner")), ([True, True], "Queue"))
+    finally:
+        pass
+
+
+def test_rom_ids():
+    print("a game known by its contents, whatever its file is called")
+    import zlib
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    with open(rom, "rb") as fh:
+        want = f"{zlib.crc32(fh.read()) & 0xFFFFFFFF:08x}"
+    check("a cartridge's checksum", g.game_ids(game), {"rom_crc": want})
+    card = os.path.join(HOME, "pocket-renamed")
+    os.makedirs(os.path.join(card, "Assets", "snes", "common"))
+    shutil.copy(rom, os.path.join(card, "Assets", "snes", "common", "SM renamed.sfc"))
+    crc = g.file_crc(g.pocket_rom(card, "snes", "SM renamed"))
+    check("a Pocket ROM named otherwise still finds its game",
+          (g.match_game("snes", "SM renamed", g.read_library()) is None,
+           (g.match_game("snes", "SM renamed", g.read_library(), crc) or {}).get("id")),
+          (True, game["id"]))
+    play(game, "Ids", save="new", fake="ids-1")
+    check("and every save says which game it is", g.read_save("Ids", game).get("rom_crc"), want)
+
+
+def test_save_screens():
+    print("the TV screens for a save changed in two places, and older saves")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    game = snes()
+    key = f"saves/{game['stem']}.srm"
+    other = os.path.join(HOME, "handheld.srm")
+    write(other, "handheld\n")
+    g.keep_conflict("Vic", game, "retroarch", {key: other}, "Handheld",
+                    g.save_version(g.read_save("Vic", game)), g.config())
+    shots = os.environ.get("CC_SHOTS")
+    seen = {}
+    try:
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+
+        def texts(w):
+            out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    out += texts(c)
+            return out
+
+        def shoot(name):
+            seen[name] = texts(st.win)
+            if shots:
+                gw = st.win.get_window()
+                Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                    os.path.join(shots, name + ".png"), "png", [])
+
+        def step1():
+            st.win.show_all()
+            st.ask_conflict(game, "Vic", lambda: None, lambda: None)
+            GLib.timeout_add(700, step2)
+            return False
+
+        def step2():
+            shoot("conflict")
+            st.ask_history(game, "Vic", lambda c: None, lambda: None)
+            GLib.timeout_add(700, step3)
+            return False
+
+        def step3():
+            shoot("history")
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(step1)
+        GLib.timeout_add(15000, Gtk.main_quit)
+        Gtk.main()
+    finally:
+        pass
+    check("both saves offered, by where they were made",
+          [t for t in seen.get("conflict", []) if t.startswith("Keep the save from")],
+          [f"Keep the save from {g.read_save('Vic', game)['from']}",
+           "Keep the save from Handheld"])
+    check("older saves listed by date", sum(t[:2].isdigit() for t in seen.get("history", []))
+          >= 2, True)
+    g.resolve_conflict("Vic", game, None)
+
+
 def test_gtk_versions():
     print("GTK 3 loads even with GTK 4 installed")
     code = ("import importlib.machinery, importlib.util\n"
@@ -1399,7 +1655,9 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_esde, test_pocket, test_saves_layout,
              test_emulator_folders, test_more_emulator_lists,
              test_gtk_versions, test_open_emulator, test_found_saves,
-             test_system_files, test_nas_setup, test_emudeck_question):
+             test_system_files, test_nas_setup, test_emudeck_question,
+             test_save_versions, test_room_and_tidy, test_download_queue, test_rom_ids,
+             test_save_screens):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

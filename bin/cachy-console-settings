@@ -1166,7 +1166,11 @@ def run_gtk():
                 view = Gtk.Label(label=text, xalign=0, yalign=0)
                 view.set_line_wrap(True)
                 view.set_selectable(True)
+                for side in ("start", "end", "top", "bottom"):
+                    getattr(view, f"set_margin_{side}")(16 if side in ("start", "end") else 8)
                 scroll = Gtk.ScrolledWindow()
+                # Long lines wrap inside the window instead of running off its edge.
+                scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
                 scroll.set_vexpand(True)
                 scroll.add(view)
                 dialog.get_content_area().pack_start(scroll, True, True, 8)
@@ -1183,7 +1187,8 @@ def run_gtk():
                     if report["this_pc_only"]:
                         actions[3] = ("Copy this PC's games to the NAS", ["nas-upload"])
                     if report["keys_ready"]:
-                        actions[4] = ("Put keys and BIOS in place now", ["system-files"])
+                        actions[4] = ("Put keys and BIOS in place now",
+                                      ["system-files", "--install-firmware"])
                 for rid, (text_, _) in sorted(actions.items()):
                     dialog.add_button(text_, rid)
                 dialog.add_button("Close", Gtk.ResponseType.CLOSE)

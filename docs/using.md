@@ -353,11 +353,11 @@ As console mode starts, each one is copied to the emulator EmuDeck installed:
 | Files | Go to |
 |---|---|
 | `prod.keys`, `title.keys` | Ryujinx (`~/.config/Ryujinx/system`) and Eden (`~/.local/share/eden/keys`) |
-| Switch firmware (a folder of `.nca` files) | Eden, as it is. Ryujinx installs firmware itself, once: the check below says where to click |
+| Switch firmware (a folder of `.nca` files) | Eden, as it is, and Ryujinx, laid out as its own installer does (not while Ryujinx is open) |
 | Wii U `keys.txt` | merged into Cemu's `keys.txt` |
 | `aes_keys.txt`, `seeddb.bin` | Azahar |
 | BIOS files (`scph5501.bin`, `gba_bios.bin`, `bios_CD_U.bin`...) | `~/Emulation/bios`, read by RetroArch, DuckStation and PCSX2, named as their cores expect |
-| `PS3UPDAT.PUP` | RPCS3 installs it itself, once: the check says how |
+| `PS3UPDAT.PUP` | RPCS3's own installer, which shows a window: run by **Check NAS folders → Put keys and BIOS in place now**, or `system-files --install-firmware` |
 
 A file already on the PC is never replaced, except key files, where a newer
 copy replaces the old one and the old one is kept with a date. What an
@@ -404,9 +404,16 @@ gets a tile of its own. Each player's saves live on the NAS.
 **In the Game Library**: Ⓛ Ⓡ switch between *On this PC*, *All games*, each
 system, and *Not recognised*; Ⓐ opens a game. A game shows who has saves for it.
 **Install** asks who's playing and which save (**Continue my save** from the
-NAS, or **Start a new save**), copies the game with a progress bar (Ⓑ cancels),
-puts the save in place and adds the game's tile. **Remove from this PC** deletes
-the copy; its saves stay on the NAS.
+NAS, or **Start a new save**), then downloads the game in the background: keep
+browsing and install more, they wait their turn. The library's top line shows
+the progress, each game's card says **Downloading** or **Waiting to download**,
+and its screen offers **Cancel the download**. When it's done the save is put in
+place and the game gets its tile. (Downloads stop if the Game Library is
+closed.) **Remove from this PC** deletes the copy; its saves stay on the NAS.
+
+**Not enough space:** the Game Library offers to remove games whose saves are
+all on the NAS, the one played longest ago first, until the new one fits. A game
+whose last save hasn't reached the NAS is never offered.
 
 **On a game's own tile**, Play asks who's playing (and which save, when the save
 on the PC is someone else's), starts EmuDeck's emulator, and when you quit,
@@ -425,6 +432,7 @@ cachy-console games scan            # read the NAS again; lists folders it left 
 cachy-console games list            # every game, its id, and whether it is on the PC
 cachy-console games players rename "Player 2" Sam
 cachy-console games remove ID       # delete a game's copy now (its saves stay on the NAS)
+cachy-console games tidy --days 60  # remove games not played for 60 days (--dry-run to see)
 ```
 
 #### Controllers: players and buttons
@@ -504,8 +512,27 @@ saves/
 
 A console folder you already have under a usual name (`psx`, `gamecube`,
 `PlayStation 1`) is used as it is. Each player's folder has `save.json`
-(when and where it was last saved) and `history/`, where every replaced save is
-kept, dated. The address can be typed as the file manager shows it, e.g.
+(when, where and which version it was last saved) and `history/`, where every
+replaced save is kept, dated, with the device it came from.
+
+**Played in two places.** Each save on the NAS has a version number, and each
+device remembers the version it last had. A device that sends a save made
+from an older version than the NAS has (the handheld played offline in the
+car, then the PC played too) never overwrites it: both are kept, and the next
+time that player picks the game, **your save changed in two places** asks
+which to carry on with. The other goes into the history. Clocks don't decide,
+so a device whose clock is wrong can't lose a save.
+
+**Older saves.** The save question offers **Older saves…**, and the game's
+screen in the Game Library has **Saves**: pick a date and it is put back; the
+save it replaces goes into the history too, so that can be undone. The newest
+20 are kept, then one a month. From a terminal:
+`cachy-console-games saves-history PLAYER ID [--restore STAMP]` and
+`saves-resolve PLAYER ID [--keep current|NAME]`.
+
+**Which game.** Each save also records the game's own fingerprint (a
+cartridge's checksum, a GameCube or Wii disc's id), so a ROM named differently
+on another device (the Pocket's card, say) still finds its save. The address can be typed as the file manager shows it, e.g.
 `smb://nas.local/Games/saves`, once that share is connected.
 
 **Saves already on the NAS.** Saves put there before, by hand or by an older
@@ -545,10 +572,11 @@ the Pocket's openFPGA cores and RetroArch keep those saves as the same bytes.
 - A save played on the Pocket goes to the NAS as that player's save; the next
   time the game is played here it comes down, as from any other PC.
 - A save played here goes onto the card, for every game whose ROM is on it.
-- Played on both since the last sync: the newer is kept, the other goes into
-  the NAS history.
-- Saves are matched by ROM name, so give a game the same file name on the
-  Pocket (`Assets/<console>/common/`) as on the NAS. A save for a game the NAS
+- Played on both since the last sync: neither is overwritten. The card keeps
+  its save, the NAS keeps both, and the next time the game is played here you
+  are asked which to keep; the one picked then goes onto the card too.
+- Saves are matched by ROM name, or by the ROM's checksum when the Pocket's
+  copy (`Assets/<console>/common/`) is named differently. A save for a game the NAS
   does not have yet is kept under its name, ready for when it is added.
 - Whose saves: **Cachy Console → Emulators → Whose saves the Pocket has**
   (`POCKET_PLAYER`); empty means the only player, else the last who played.
