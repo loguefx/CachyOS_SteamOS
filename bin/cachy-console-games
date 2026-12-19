@@ -682,6 +682,7 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
             if g["folder"] and isinstance(launch, str) and launch and ".." not in launch:
                 g["launch"] = os.path.join(os.path.basename(g["rel"]), launch)
     games = merge_discs(games)
+    attach_switch_extras(games, root)
     titles = {}
     for g in games:
         titles.setdefault((g["system"], g["title"]), []).append(g)
@@ -691,6 +692,128 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
                 if not g.get("named"):
                     g["title"] = g["stem"]
     return sorted(games, key=lambda g: (g["system"], g["title"].lower()))
+
+
+# ---- Switch updates and DLC --------------------------------------------------------------
+# A Switch game's update and DLC files sit anywhere near it on the NAS (a
+# "DLC" or "Updates" folder, or a folder per game). Each names its game by
+# title id: an update is the game's id + 0x800, DLC the next block up
+# (+0x1000 + n). The id is in most file names, else in the ticket's name
+# inside the .nsp (no keys needed to read that). They are copied with the
+# game and handed to the emulator, which applies them itself.
+
+SWITCH_EXTRA_EXT = (".nsp", ".nsz", ".xci", ".xcz")
+SWITCH_EXTRAS = "Updates and DLC"
+TID_RE = re.compile(r"(?<![0-9A-Fa-f])(01[0-9A-Fa-f]{14})(?![0-9A-Fa-f])")
+
+
+def tid_from_name(name):
+    m = TID_RE.search(name)
+    return m.group(1).upper() if m else None
+
+
+def pfs0_names(path):
+    """The file names inside an .nsp (a PFS0 container), or []."""
+    import struct
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(16)
+            if head[:4] != b"PFS0":
+                return []
+            count, strsize = struct.unpack("<II", head[4:12])
+            if count > 4096 or strsize > 1 << 20:
+                return []
+            entries = fh.read(count * 24)
+            table = fh.read(strsize)
+    except OSError:
+        return []
+    out = []
+    for i in range(count):
+        off = struct.unpack("<I", entries[i * 24 + 16:i * 24 + 20])[0]
+        end = table.find(b"\0", off)
+        out.append(table[off:end if end >= 0 else None].decode(errors="replace"))
+    return out
+
+
+def switch_tid(path):
+    """A Switch file's title id: from its name, else its ticket's."""
+    tid = tid_from_name(os.path.basename(path))
+    if tid:
+        return tid
+    for name in pfs0_names(path):
+        if name.lower().endswith(".tik") and len(name) >= 20:
+            return tid_from_name(name[:16])
+    return None
+
+
+def tid_kind(tid):
+    """("game" | "update" | "dlc", the game's id)."""
+    n = int(tid, 16)
+    if n & 0xFFF == 0x800:
+        return "update", f"{n - 0x800:016X}"
+    if n & 0x1000:
+        return "dlc", f"{(n & ~0xFFF) - 0x1000:016X}"
+    return "game", tid
+
+
+def _extra_version(name):
+    m = re.search(r"\[v(\d+)\]", name, re.I)
+    return int(m.group(1)) if m else -1
+
+
+def attach_switch_extras(games, root):
+    """Each Switch game's update (the newest) and DLC from the NAS, as
+    game["extras"]: [{"rel", "size", "kind"}], counted in its size."""
+    switch = [g for g in games if g["system"] == "switch"]
+    if not switch:
+        return
+    own = {os.path.join(root, os.path.dirname(g["rel"]), f) for g in switch for f in g["files"]}
+    folders = {os.path.join(root, os.path.dirname(g["rel"])) for g in switch}
+    files = []
+    for top in folders:
+        for here, dirs, names in os.walk(top):
+            if here[len(top):].count(os.sep) >= 4:
+                dirs[:] = []
+            dirs.sort()
+            for n in sorted(names):
+                path = os.path.join(here, n)
+                if n.lower().endswith(SWITCH_EXTRA_EXT) and path not in own:
+                    files.append(path)
+    by_base, loose = {}, []
+    for path in files:
+        try:
+            size = os.path.getsize(path)
+        except OSError:
+            continue
+        if not size:
+            continue                    # an empty file: a download that never finished
+        tid = switch_tid(path)
+        item = {"rel": os.path.relpath(path, root), "size": size}
+        if not tid:
+            loose.append(item)
+            continue
+        kind, base = tid_kind(tid)
+        if kind != "game":
+            by_base.setdefault(base, []).append({**item, "kind": kind})
+    for g in switch:
+        tid = switch_tid(os.path.join(root, g["rel"]))
+        found = by_base.get(tid_kind(tid)[1], []) if tid else []
+        if not tid:
+            # No id anywhere: files named after the game, by its title.
+            key = norm(g["title"])
+            found = [{**i, "kind": "update" if re.search(r"upd|update", i["rel"], re.I)
+                      else "dlc"} for i in loose if norm(os.path.basename(i["rel"])).startswith(key)]
+        updates = sorted((i for i in found if i["kind"] == "update"),
+                         key=lambda i: _extra_version(i["rel"]))
+        extras = updates[-1:] + sorted((i for i in found if i["kind"] == "dlc"),
+                                       key=lambda i: i["rel"])
+        if extras:
+            g["extras"] = extras
+            g["size"] += sum(i["size"] for i in extras)
+
+
+def extras_dir(game, cfg=None):
+    return os.path.join(local_dir(game, cfg), SWITCH_EXTRAS, safe_name(game["stem"]))
 
 
 DISC_RE = re.compile(r"\s*[\(\[](?:disc|disk|cd)\s*(\d+)(?:\s*of\s*\d+)?[\)\]]", re.I)
@@ -1284,6 +1407,12 @@ def copy_game(game, progress=None, cancel=None, cfg=None):
                         pairs.append((s, os.path.join(partial, item, os.path.relpath(s, src))))
             else:
                 pairs.append((src, os.path.join(partial, item)))
+            if item == game["files"][-1]:
+                # A Switch game's update and DLC come along, in the same step.
+                for extra in game.get("extras", []):
+                    pairs.append((os.path.join(root, extra["rel"]),
+                                  os.path.join(partial, SWITCH_EXTRAS,
+                                               os.path.basename(extra["rel"]))))
             for s, d in pairs:
                 os.makedirs(os.path.dirname(d), exist_ok=True)
                 with open(s, "rb") as fi, open(d, "wb") as fo:
@@ -1306,6 +1435,11 @@ def copy_game(game, progress=None, cancel=None, cfg=None):
                 os.remove(final)
             os.makedirs(os.path.dirname(final), exist_ok=True)
             os.replace(os.path.join(partial, item), final)
+        if game.get("extras"):
+            final = extras_dir(game, cfg)
+            shutil.rmtree(final, ignore_errors=True)
+            os.makedirs(os.path.dirname(final), exist_ok=True)
+            os.replace(os.path.join(partial, SWITCH_EXTRAS), final)
         if game.get("discs"):
             # The discs in order: what the emulator starts, and changes discs from.
             with open(os.path.join(dest, game["launch"]), "w") as fh:
@@ -1321,6 +1455,8 @@ def copy_game(game, progress=None, cancel=None, cfg=None):
 
 def remove_local(game, cfg=None):
     dest = local_dir(game, cfg)
+    if game.get("extras"):
+        shutil.rmtree(extras_dir(game, cfg), ignore_errors=True)
     for item in game["files"]:
         path = os.path.join(dest, item)
         if os.path.isdir(path) and not os.path.islink(path):
@@ -4097,6 +4233,24 @@ def azahar_set(text, paths):
     return _replace_lines(text, "UI", lambda ln: ln.startswith("Paths\\gamedirs\\"), lines)
 
 
+def eden_set(text, paths):
+    """Game folders as Azahar's, and the Updates and DLC folder as one of its
+    external content folders, which Eden applies to games without installing."""
+    text = azahar_set(text, paths)
+    extras = switch_extras_root(paths)
+    span = _ini_section(text, "Data%20Storage")
+    body = text[span[0]:span[1]] if span else ""
+    old = [v.strip().strip('"') for _n, v in
+           sorted(re.findall(r"^external_content_dirs\\(\d+)\\path=(.*)$", body, re.M),
+                  key=lambda x: int(x[0]))]
+    keep = [d for d in old if not d.rstrip("/").endswith("/" + SWITCH_EXTRAS)]
+    dirs = keep + ([extras] if extras else [])
+    lines = [f"external_content_dirs\\{n}\\path={d}" for n, d in enumerate(dirs, 1)]
+    lines.append(f"external_content_dirs\\size={len(dirs)}")
+    return _replace_lines(text, "Data%20Storage",
+                          lambda ln: ln.startswith("external_content_dirs\\"), lines)
+
+
 def shadps4_folders(text):
     m = re.search(r"^installDirs\s*=\s*\[(.*?)\]\s*$", text, re.MULTILINE | re.DOTALL)
     return [json.loads(f'"{x}"') for x in re.findall(r'"((?:[^"\\]|\\.)*)"', m.group(1))] \
@@ -4153,9 +4307,23 @@ def ryujinx_folders(text):
     return list(json.loads(text).get("game_dirs") or [])
 
 
+def switch_extras_root(paths):
+    """The Updates and DLC folder beside the downloaded Switch games."""
+    for p in paths:
+        if os.path.basename(p.rstrip("/")) == "switch":
+            return os.path.join(p.rstrip("/"), SWITCH_EXTRAS)
+    return None
+
+
 def ryujinx_set(text, paths):
     data = json.loads(text)
     data["game_dirs"] = paths
+    extras = switch_extras_root(paths)
+    auto = [d for d in data.get("autoload_dirs") or []
+            if not d.rstrip("/").endswith("/" + SWITCH_EXTRAS)]
+    if extras:
+        auto.append(extras)         # Ryujinx applies updates and DLC found here itself
+    data["autoload_dirs"] = auto
     return json.dumps(data, indent=2, ensure_ascii=False) + ("\n" if text.endswith("\n") else "")
 
 
@@ -4350,7 +4518,7 @@ def emulator_folder_settings():
                                 "SYSTEM", "ppsspp.ini"), ("psp",), ppsspp_folders, ppsspp_set),
         # Eden keeps its list as Azahar does (both from the same Qt front end).
         "eden": (os.path.join(conf, "eden", "qt-config.ini"), ("switch",),
-                 azahar_folders, azahar_set),
+                 azahar_folders, eden_set),
         "shadps4": (os.path.join(home, ".local", "share", "shadPS4", "config.toml"), ("ps4",),
                     shadps4_folders, shadps4_set),
     }
@@ -7672,6 +7840,14 @@ def ui_classes():
             self.label(game["title"], "game-title", right)
             self.label(f"{DISPLAY.get(game['system'], game['system'])}  ·  {human(game['size'])}"
                        f"  ·  {'On this PC' if here else 'On the NAS'}", "facts", right)
+            extras = game.get("extras", [])
+            if extras:
+                ups = sum(e["kind"] == "update" for e in extras)
+                dlc = len(extras) - ups
+                self.label("With " + " and ".join(
+                    x for x in (("its update" if ups else ""),
+                                (_n(dlc, "DLC", "DLC") if dlc else "")) if x)
+                    + " from the NAS", "facts", right)
             lines = save_lines(game, load_players())
             owner = state["games"].get(game["id"], {}).get("owner") if here else None
             if owner:

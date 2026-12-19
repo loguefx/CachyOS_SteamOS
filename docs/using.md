@@ -453,6 +453,15 @@ questions. **Not now** opens the library and doesn't offer it again. Name each
 device with `GAMES_DEVICE_NAME` ("Living room TV"); otherwise its computer name
 is used (a Deck's is shown as "Steam Deck").
 
+**Switch updates and DLC.** Put a Switch game's update and DLC files anywhere
+in or under the Switch folder on the NAS (a "DLC" or "Updates" folder, or a
+folder per game). They're matched to the game by the title id in the file
+name, or inside the file when the name has none, and downloaded with it: the
+newest update and every DLC. Ryujinx and Eden are pointed at them (Ryujinx's
+autoload folders, Eden's external content folders) and apply them
+themselves, so nothing is installed by hand. The game's screen says what
+comes with it.
+
 **Play online.** A GameCube or Wii game's screen in the Game Library has **Play
 online**: it asks who's playing, downloads the game if needed, and opens Dolphin
 with that player's name as the NetPlay nickname and the traversal server set

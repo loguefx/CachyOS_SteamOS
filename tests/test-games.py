@@ -2102,6 +2102,87 @@ def test_carry_on_and_coop():
           (started, ordered), ([["Alex", "Sam"]], [[pads[0], pads[1]]]))
 
 
+def fake_nsp(path, inner, filler=b""):
+    """A tiny PFS0 container whose file list is `inner`."""
+    import struct
+    table = b"".join(n.encode() + b"\0" for n in inner)
+    offs, o = [], 0
+    for n in inner:
+        offs.append(o)
+        o += len(n) + 1
+    entries = b"".join(struct.pack("<QQII", 0, 0, off, 0) for off in offs)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"PFS0" + struct.pack("<II", len(inner), len(table)) + b"\0" * 4 +
+                 entries + table + filler)
+
+
+def test_switch_updates_dlc():
+    print("Switch updates and DLC: found on the NAS, copied with the game, handed over")
+    sw = os.path.join(HOME, "swnas", "Switch")
+    fake_nsp(os.path.join(sw, "Smash [01006A800016E000][v0].nsp"), ["a.nca"], b"game")
+    fake_nsp(os.path.join(sw, "Wonder.nsp"), ["x.nca", "010015100b5140000000000000000010.tik"],
+             b"wonder")
+    fake_nsp(os.path.join(sw, "Galaxy.xci"), [], b"galaxy")
+    fake_nsp(os.path.join(sw, "Updates", "Smash [01006A800016E800][v1966080].nsp"), [], b"u13")
+    fake_nsp(os.path.join(sw, "Updates", "Smash [01006A800016E800][v65536].nsp"), [], b"u1")
+    fake_nsp(os.path.join(sw, "DLC", "Smash (NSP)(2 DLCs)", "Joker [01006A800016F002][v0].nsp"),
+             [], b"d1")
+    fake_nsp(os.path.join(sw, "DLC", "Smash (NSP)(2 DLCs)", "Hero [01006A800016F003][v0].nsp"),
+             [], b"d2")
+    fake_nsp(os.path.join(sw, "Updates", "Wonder update.nsp"),
+             ["010015100b5148000000000000000010.tik"], b"wu")
+    write(os.path.join(sw, "Updates", "Galaxy v3[UPD].nsp"), "")        # never finished
+    fake_nsp(os.path.join(sw, "Updates", "Galaxy v2 Update.nsp"), [], b"gu")
+    root = os.path.dirname(sw)
+
+    def game(name):
+        return {"id": g.game_id("Switch/" + name), "system": "switch",
+                "stem": os.path.splitext(name)[0], "title": name.split(" [")[0].split(".")[0],
+                "rel": "Switch/" + name, "folder": False, "files": [name], "launch": name,
+                "size": os.path.getsize(os.path.join(sw, name)), "root": root}
+    games = [game("Smash [01006A800016E000][v0].nsp"), game("Wonder.nsp"), game("Galaxy.xci")]
+    g.attach_switch_extras(games, root)
+    names = {x["title"]: [(e["kind"], os.path.basename(e["rel"])) for e in x.get("extras", [])]
+             for x in games}
+    check("by title id in the name: the newest update and every DLC",
+          names["Smash"], [("update", "Smash [01006A800016E800][v1966080].nsp"),
+                           ("dlc", "Hero [01006A800016F003][v0].nsp"),
+                           ("dlc", "Joker [01006A800016F002][v0].nsp")])
+    check("by the ticket inside, when the name has no id", names["Wonder"],
+          [("update", "Wonder update.nsp")])
+    check("no id anywhere: by the game's name; an empty file is left out",
+          names["Galaxy"], [("update", "Galaxy v2 Update.nsp")])
+    smash = games[0]
+    check("counted in the download size",
+          smash["size"], os.path.getsize(os.path.join(sw, smash["rel"].split("/", 1)[1])) +
+          sum(e["size"] for e in smash["extras"]))
+    g.copy_game(smash)
+    there = sorted(os.listdir(g.extras_dir(smash)))
+    check("copied beside the downloaded game, in the same step",
+          there, ["Hero [01006A800016F003][v0].nsp", "Joker [01006A800016F002][v0].nsp",
+                  "Smash [01006A800016E800][v1966080].nsp"])
+    check("the game itself too", g.is_installed(smash), True)
+    g.remove_local(smash)
+    check("and removed with it", os.path.exists(g.extras_dir(smash)), False)
+    local = os.path.join(g.cache_root(), "switch")
+    cfg = json.dumps({"game_dirs": [], "autoload_dirs": ["/mine"]})
+    out = json.loads(g.ryujinx_set(cfg, [local]))
+    check("Ryujinx: the folder in its autoload folders, beside the user's own",
+          out["autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
+    check("set twice, listed once", json.loads(g.ryujinx_set(json.dumps(out), [local]))[
+        "autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
+    ini = "[UI]\nfoo=1\n\n[Data%20Storage]\nuse_virtual_sd=true\n" \
+          "external_content_dirs\\1\\path=/mine\nexternal_content_dirs\\size=1\n"
+    out = g.eden_set(ini, [local])
+    check("Eden: one of its external content folders, beside the user's own",
+          [ln for ln in out.splitlines() if ln.startswith("external_content_dirs")],
+          ["external_content_dirs\\1\\path=/mine",
+           f"external_content_dirs\\2\\path={os.path.join(local, 'Updates and DLC')}",
+           "external_content_dirs\\size=2"])
+    check("and its game folders as before", "Paths\\gamedirs\\1\\path=" + local in out, True)
+
+
 def test_gtk_versions():
     print("GTK 3 loads even with GTK 4 installed")
     code = ("import importlib.machinery, importlib.util\n"
@@ -2128,7 +2209,8 @@ for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_a
              test_system_files, test_nas_setup, test_emudeck_question,
              test_save_versions, test_room_and_tidy, test_download_queue, test_rom_ids,
              test_save_screens, test_health, test_second_device, test_tidy_library,
-             test_full_nas_never_harms_a_save, test_carry_on_and_coop):
+             test_full_nas_never_harms_a_save, test_carry_on_and_coop,
+             test_switch_updates_dlc):
     try:
         test()
     except Exception as exc:  # noqa: BLE001
