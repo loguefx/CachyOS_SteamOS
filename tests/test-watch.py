@@ -312,6 +312,21 @@ timed_out = run([BPM] * 30, up_after=999, lifetime=None, polls=30,
 check("gamescope never appearing times out and retries",
       (set(timed_out), len(timed_out) >= 2), ({"start"}, True))
 
+# A session that never comes up says why, in the launcher's own words, on the
+# desk: three silent 90-second waits on a screen the launcher could not see
+# looked exactly like the Steam button doing nothing.
+FakeSession.last_error = lambda self: "saved display HDMI-1 is off or unplugged; not using another screen (connected: none)"
+silent = run_session([BPM] * 30, up_after=999, lifetime=None, polls=30, max_starts=99)
+check("a start that never comes up is announced with the launcher's reason",
+      ("Console mode did not start",
+       "saved display HDMI-1 is off or unplugged; not using another screen (connected: none)")
+      in silent.announced, True)
+throttled = run_session([BPM] * 60, up_after=999, lifetime=None, polls=60, max_starts=2)
+said = " ".join(body for _, body in throttled.announced)
+check("and when it stops retrying it says what the last one said, not to change a Steam setting first",
+      ("connected: none" in said, "not starting another for now" in said), (True, True))
+del FakeSession.last_error
+
 print()
 print("loop protection:")
 

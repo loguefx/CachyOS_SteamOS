@@ -321,8 +321,39 @@ def update_config(updates):
     for key, value in updates.items():
         if key not in seen:
             out.append(f"{key}={value}\n")
-    with open(CONFIG_PATH, "w") as fh:
-        fh.writelines(out)
+    # Written beside it and swapped in, so a crash or power cut part-way leaves
+    # the old file (and the access tokens in it), never a half-written one.
+    # A config that is a link (dotfiles) keeps its link: the file behind it is
+    # the one replaced.
+    target = os.path.realpath(CONFIG_PATH)
+    try:
+        mode = os.stat(target).st_mode & 0o777
+    except OSError:
+        mode = 0o644
+    # A password or access token in it: nobody else on the machine reads it.
+    if any(_secret_line(line) for line in out):
+        mode = 0o600
+    tmp = f"{target}.tmp-{os.getpid()}"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
+        with os.fdopen(fd, "w") as fh:
+            fh.writelines(out)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, mode)
+        os.replace(tmp, target)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _secret_line(line):
+    key, sep, value = line.split("#", 1)[0].partition("=")
+    return bool(sep and value.strip().strip('"\'')
+                and any(w in key.upper() for w in ("PASSWORD", "TOKEN")))
 
 
 def pick(wanted=None, allow_index=False):
@@ -780,6 +811,631 @@ def cec_power(config, on):
     return False
 
 
+# -- Home Assistant -------------------------------------------------------------
+#
+# A smart plug (or relay, or any on/off entity) that Home Assistant controls and
+# that the TV or projector is plugged into. SCREEN_HA_ENTITY names it
+# (switch.projector); SCREEN_HA_URL is Home Assistant's address, found on the
+# network by itself when left empty (it announces itself over zeroconf), and
+# SCREEN_HA_TOKEN is a long-lived access token from the HA profile page.
+#
+# Cutting a projector's mains while its lamp is lit, or while its fan is still
+# cooling it, shortens the lamp's life. So the plug is switched off last, and
+# SCREEN_HA_OFF_DELAY seconds later (in the background, so leaving console mode
+# does not wait): PJLink or CEC put it in standby first, and the fan gets to
+# finish. Coming back to console mode in that window cancels the switch-off.
+
+class HomeAssistantError(Exception):
+    pass
+
+
+HA_ZEROCONF = "_home-assistant._tcp"
+HA_PENDING = os.path.join(os.path.dirname(SCREEN_STATE), "ha-off.pid")
+
+
+def ha_discover(timeout=6):
+    """Home Assistant servers announcing themselves on the network, as base URLs."""
+    found = []
+    if shutil.which("avahi-browse"):
+        try:
+            res = subprocess.run(["avahi-browse", "-tpr", HA_ZEROCONF], capture_output=True,
+                                 text=True, timeout=timeout)
+            out = res.stdout
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            out = getattr(exc, "stdout", "") or ""
+            out = out.decode() if isinstance(out, bytes) else out
+        for line in out.splitlines():
+            fields = line.split(";")
+            if fields[0] != "=" or len(fields) < 10:
+                continue
+            txt = dict(re.findall(r'"([a-z_]+)=([^"]*)"', ";".join(fields[9:])))
+            url = txt.get("internal_url") or txt.get("base_url")
+            if not url:
+                host = fields[7] if fields[2] == "IPv4" else f"[{fields[7]}]"
+                url = f"http://{host}:{fields[8]}"
+            url = url.rstrip("/")
+            if url not in found:
+                found.append(url)
+    return found
+
+
+def ha_url(config):
+    url = _setting(config, "SCREEN_HA_URL", "").rstrip("/")
+    if url and "://" not in url:
+        url = "http://" + url
+    if url:
+        return url
+    found = ha_discover()
+    if not found:
+        raise HomeAssistantError("could not find Home Assistant on the network; "
+                                 "give its address (SCREEN_HA_URL), e.g. "
+                                 "http://homeassistant.local:8123")
+    return found[0]
+
+
+def ha_request(url, token, path, body=None, timeout=8.0):
+    import urllib.error
+    import urllib.request
+    if not token:
+        raise HomeAssistantError("no access token (SCREEN_HA_TOKEN). Make one in Home "
+                                 "Assistant: your profile, Security tab, Long-lived "
+                                 "access tokens, Create token.")
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(f"{url}/api/{path}", data=data,
+                                 method="POST" if body is not None else "GET",
+                                 headers={"Authorization": f"Bearer {token}",
+                                          "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as res:
+            text = res.read().decode("utf-8", "replace")
+    except urllib.error.HTTPError as exc:
+        if exc.code == 401:
+            raise HomeAssistantError("Home Assistant refused the access token "
+                                     "(SCREEN_HA_TOKEN); make a new one")
+        if exc.code == 404:
+            raise HomeAssistantError(f"Home Assistant has no {path.split('/')[-1]}")
+        raise HomeAssistantError(f"Home Assistant answered {exc.code} {exc.reason}")
+    except (urllib.error.URLError, OSError) as exc:
+        reason = getattr(exc, "reason", exc)
+        raise HomeAssistantError(f"cannot reach Home Assistant at {url} ({reason})")
+    try:
+        return json.loads(text) if text else None
+    except ValueError:
+        raise HomeAssistantError(f"{url} did not answer as Home Assistant")
+
+
+def ha_entity(config):
+    return _setting(config, "SCREEN_HA_ENTITY", "")
+
+
+class HAWebSocket:
+    """Just enough of a websocket client for Home Assistant's API (RFC 6455).
+
+    The device and entity registries -- what tells a plug's power switch from its
+    "Child lock" setting, a helper or an add-on -- are only on the websocket."""
+
+    def __init__(self, url, token, timeout=10.0):
+        import base64
+        import ssl
+        import urllib.parse
+        parts = urllib.parse.urlsplit(url)
+        secure = parts.scheme == "https"
+        host = parts.hostname or ""
+        port = parts.port or (443 if secure else 80)
+        path = (parts.path.rstrip("/") or "") + "/api/websocket"
+        try:
+            sock = socket.create_connection((host, port), timeout=timeout)
+            if secure:
+                sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
+        except OSError as exc:
+            raise HomeAssistantError(f"cannot reach Home Assistant at {url} "
+                                     f"({exc.strerror or exc})")
+        self.sock = sock
+        self.buf = b""
+        self.next_id = 1
+        key = base64.b64encode(os.urandom(16)).decode()
+        hostport = host if port in (80, 443) else f"{host}:{port}"
+        self.sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {hostport}\r\n"
+                           "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+                           f"Sec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n")
+                          .encode())
+        while b"\r\n\r\n" not in self.buf:
+            self._fill()
+        head, self.buf = self.buf.split(b"\r\n\r\n", 1)
+        if b" 101 " not in head.split(b"\r\n", 1)[0]:
+            self.close()
+            raise HomeAssistantError(f"{url} did not open Home Assistant's websocket")
+        if self.recv().get("type") != "auth_required":
+            raise HomeAssistantError(f"{url} did not answer as Home Assistant")
+        self.send({"type": "auth", "access_token": token})
+        if self.recv().get("type") != "auth_ok":
+            self.close()
+            raise HomeAssistantError("Home Assistant refused the access token "
+                                     "(SCREEN_HA_TOKEN); make a new one")
+
+    def _fill(self):
+        try:
+            chunk = self.sock.recv(65536)
+        except OSError as exc:
+            raise HomeAssistantError(f"Home Assistant stopped answering ({exc})")
+        if not chunk:
+            raise HomeAssistantError("Home Assistant closed the connection")
+        self.buf += chunk
+
+    def _take(self, n):
+        while len(self.buf) < n:
+            self._fill()
+        out, self.buf = self.buf[:n], self.buf[n:]
+        return out
+
+    def _frame(self, opcode, payload):
+        mask = os.urandom(4)
+        n = len(payload)
+        head = bytes([0x80 | opcode])
+        if n < 126:
+            head += bytes([0x80 | n])
+        elif n < 65536:
+            head += bytes([0x80 | 126]) + n.to_bytes(2, "big")
+        else:
+            head += bytes([0x80 | 127]) + n.to_bytes(8, "big")
+        body = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+        self.sock.sendall(head + mask + body)
+
+    def send(self, message):
+        self._frame(0x1, json.dumps(message).encode())
+
+    def recv(self):
+        data = b""
+        while True:
+            b0, b1 = self._take(2)
+            n = b1 & 0x7F
+            if n == 126:
+                n = int.from_bytes(self._take(2), "big")
+            elif n == 127:
+                n = int.from_bytes(self._take(8), "big")
+            mask = self._take(4) if b1 & 0x80 else None
+            payload = self._take(n)
+            if mask:
+                payload = bytes(b ^ mask[i % 4] for i, b in enumerate(payload))
+            opcode = b0 & 0x0F
+            if opcode == 0x8:
+                raise HomeAssistantError("Home Assistant closed the connection")
+            if opcode == 0x9:
+                self._frame(0xA, payload)
+                continue
+            if opcode in (0x0, 0x1, 0x2):
+                data += payload
+                if b0 & 0x80:
+                    return json.loads(data.decode("utf-8", "replace"))
+
+    def call(self, kind, **fields):
+        ident = self.next_id
+        self.next_id += 1
+        self.send(dict(fields, id=ident, type=kind))
+        while True:
+            reply = self.recv()
+            if reply.get("id") != ident or reply.get("type") != "result":
+                continue
+            if not reply.get("success"):
+                error = (reply.get("error") or {})
+                raise HomeAssistantError(f"Home Assistant: {error.get('message') or error.get('code')}")
+            return reply.get("result")
+
+    def close(self):
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def _is_power_device(entity, state):
+    """Whether a registry entity is something that switches a device's power.
+
+    A smart plug's or relay's own switch: a switch, or a light that can only go
+    on and off (a relay wired as a light, never a dimmable or colour bulb);
+    belonging to a real device, not a helper, a group or a cloud service;
+    never one of the device's settings (Child lock, LED indicator: entity
+    category config or diagnostic); and not disabled or hidden."""
+    domain = entity.get("entity_id", "").split(".", 1)[0]
+    if domain == "light":
+        modes = (state.get("attributes") or {}).get("supported_color_modes") or []
+        if list(modes) != ["onoff"]:
+            return False
+    elif domain != "switch":
+        return False
+    return (bool(entity.get("device_id")) and not entity.get("entity_category")
+            and not entity.get("disabled_by") and not entity.get("hidden_by"))
+
+
+def ha_devices(config, url=None):
+    """[{entity, name, area, state, kind}] for every device power switch in
+    Home Assistant, plugs first. Sensors, helpers, settings switches and the
+    like are left out; see _is_power_device."""
+    url = url or ha_url(config)
+    token = _setting(config, "SCREEN_HA_TOKEN", "")
+    if not token:
+        ha_request(url, token, "")      # says how to make one
+    ws = HAWebSocket(url, token)
+    try:
+        entities = ws.call("config/entity_registry/list")
+        devices = {d["id"]: d for d in ws.call("config/device_registry/list")}
+        areas = {a["area_id"]: a.get("name") or "" for a in
+                 ws.call("config/area_registry/list")}
+        states = {st["entity_id"]: st for st in ws.call("get_states")}
+    finally:
+        ws.close()
+    picked = []
+    for entity in entities:
+        state = states.get(entity.get("entity_id"))
+        device = devices.get(entity.get("device_id") or "")
+        if state is None or device is None or not _is_power_device(entity, state):
+            continue
+        if device.get("entry_type") == "service" or device.get("disabled_by"):
+            continue
+        picked.append((entity, state, device))
+    per_device = {}
+    for entity, _, device in picked:
+        per_device[device["id"]] = per_device.get(device["id"], 0) + 1
+    rows = []
+    for entity, state, device in picked:
+        attrs = state.get("attributes") or {}
+        name = device.get("name_by_user") or device.get("name") or ""
+        own = entity.get("name") or entity.get("original_name") or ""
+        # A power strip has a switch per socket: say which one.
+        if per_device[device["id"]] > 1 or not name:
+            name = attrs.get("friendly_name") or (f"{name} {own}".strip()) or entity["entity_id"]
+        area = areas.get(entity.get("area_id") or device.get("area_id") or "", "")
+        device_class = (entity.get("device_class") or entity.get("original_device_class")
+                        or attrs.get("device_class") or "")
+        kind = ("plug" if device_class == "outlet" else
+                "relay" if entity["entity_id"].startswith("light.") else "switch")
+        rows.append({"entity": entity["entity_id"], "name": name, "area": area,
+                     "state": state.get("state") or "", "kind": kind})
+    order = ("plug", "switch", "relay")
+    rows.sort(key=lambda r: (order.index(r["kind"]), r["area"].lower(), r["name"].lower()))
+    return rows
+
+
+def ha_device_label(row):
+    where = f" — {row['area']}" if row.get("area") else ""
+    state = "offline" if row.get("state") in ("unavailable", "unknown") else row.get("state", "")
+    return f"{row['name']}{where}  ({state})"
+
+
+def ha_state(config):
+    """'on', 'off', another HA state, or None when no entity is set."""
+    entity = ha_entity(config)
+    if not entity:
+        return None
+    item = ha_request(ha_url(config), _setting(config, "SCREEN_HA_TOKEN", ""),
+                      f"states/{entity}")
+    return (item or {}).get("state")
+
+
+def ha_power(config, on):
+    """Switch SCREEN_HA_ENTITY on or off. False when none is set."""
+    entity = ha_entity(config)
+    if not entity:
+        return False
+    ha_request(ha_url(config), _setting(config, "SCREEN_HA_TOKEN", ""),
+               f"services/homeassistant/turn_{'on' if on else 'off'}",
+               {"entity_id": entity})
+    return True
+
+
+# -- a projector warming up --------------------------------------------------
+#
+# A projector's HDMI comes up while its lamp is still warming: the picture is
+# there, but dim, for a minute or more (measured on an Optoma: plug on, lamp lit
+# at 84 W 18 s later, HDMI connected at 130 W, full 277 W 93 s after the plug).
+# Many smart plugs measure power, so the wait for Big Picture can be for the
+# lamp instead: until the draw stops climbing, or reaches what it drew fully on
+# last time (remembered when console mode ends). SCREEN_WARM_WAIT caps it.
+
+POWER_STATE = os.path.join(os.environ.get("XDG_STATE_HOME")
+                           or os.path.expanduser("~/.local/state"),
+                           "cachy-console", "screen-power.json")
+WARM_FLOOR = 40.0       # watts: under this the lamp is not lit (standby is ~6 W)
+WARM_SHARE = 0.92       # of the remembered full draw: warm enough
+WARM_STEADY = 12.0      # seconds the draw must hold within 3% to count as settled
+
+
+def ha_power_sensor(config):
+    """The plug's own power sensor (W), found on the same Home Assistant device,
+    or None when it has none."""
+    entity = ha_entity(config)
+    if not entity:
+        return None
+    url = ha_url(config)
+    ws = HAWebSocket(url, _setting(config, "SCREEN_HA_TOKEN", ""))
+    try:
+        entities = ws.call("config/entity_registry/list")
+        states = {st["entity_id"]: st for st in ws.call("get_states")}
+    finally:
+        ws.close()
+    device = next((e.get("device_id") for e in entities if e.get("entity_id") == entity), None)
+    if not device:
+        return None
+    found = []
+    for e in entities:
+        eid = e.get("entity_id", "")
+        attrs = (states.get(eid) or {}).get("attributes") or {}
+        if e.get("device_id") != device or not eid.startswith("sensor.") \
+                or e.get("entity_category") or e.get("disabled_by"):
+            continue
+        if attrs.get("device_class") == "power" and attrs.get("unit_of_measurement") in ("W", "kW"):
+            found.append((eid, attrs.get("unit_of_measurement")))
+    # "…_power" before the likes of "…_instantaneous_demand", which some plugs
+    # expose as well and leave at 0.
+    found.sort(key=lambda f: (not f[0].endswith("_power"), f[0]))
+    return found[0] if found else None
+
+
+def ha_watts(config, sensor):
+    eid, unit = sensor
+    item = ha_request(ha_url(config), _setting(config, "SCREEN_HA_TOKEN", ""), f"states/{eid}")
+    try:
+        watts = float((item or {}).get("state"))
+    except (TypeError, ValueError):
+        return None
+    return watts * 1000 if unit == "kW" else watts
+
+
+def read_full_power(sensor):
+    try:
+        with open(POWER_STATE) as fh:
+            data = json.load(fh)
+        return float(data["full"]) if data.get("sensor") == sensor[0] else None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def write_full_power(sensor, watts):
+    try:
+        os.makedirs(os.path.dirname(POWER_STATE), exist_ok=True)
+        with open(POWER_STATE, "w") as fh:
+            json.dump({"sensor": sensor[0], "full": round(watts, 1)}, fh)
+    except OSError:
+        pass
+
+
+def warm_ready(samples, full):
+    """Whether the lamp is warm, from [(seconds, watts)] polled so far."""
+    if not samples:
+        return False
+    now, watts = samples[-1]
+    if watts < WARM_FLOOR:
+        return False
+    if full and watts >= WARM_SHARE * full:
+        return True
+    recent = [w for t, w in samples if t >= now - WARM_STEADY]
+    held = samples[0][0] <= now - WARM_STEADY
+    return held and max(recent) - min(recent) <= 0.03 * watts
+
+
+def wait_for_warm(config, connector, clock=time.monotonic, nap=time.sleep, limit=None):
+    """Hold on until a projector the plug just powered has warmed up.
+    Returns what to say about it, or "" when there was nothing to wait for."""
+    if _setting(config, "SCREEN_WAIT_WARM", "on").lower() in OFF_WORDS:
+        return ""
+    try:
+        sensor = ha_power_sensor(config)
+    except HomeAssistantError:
+        return ""
+    if not sensor:
+        return ""
+    if limit is None:
+        limit = warm_limit(config)
+    full = read_full_power(sensor)
+    start = clock()
+    samples = []
+    while True:
+        try:
+            watts = ha_watts(config, sensor)
+        except HomeAssistantError:
+            watts = None
+        now = clock() - start
+        if watts is not None:
+            samples.append((now, watts))
+            if warm_ready(samples, full):
+                # Settled is fully on, whatever it was before (Eco lamp mode
+                # draws less); near the remembered draw is still on its way.
+                if not full or not WARM_SHARE * full <= watts < full:
+                    write_full_power(sensor, watts)
+                return f"{connector} has warmed up ({watts:g} W, {now:.0f}s)"
+        if now >= limit:
+            got = f" at {samples[-1][1]:g} W" if samples else ""
+            return f"{connector} still warming up{got} after {limit:g}s; starting anyway"
+        nap(2)
+
+
+def ha_off_delay(config):
+    try:
+        return max(0.0, float(_setting(config, "SCREEN_HA_OFF_DELAY", "120")))
+    except ValueError:
+        return 120.0
+
+
+def ha_cancel_pending():
+    """Stop a delayed switch-off still waiting. True when there was one."""
+    try:
+        with open(HA_PENDING) as fh:
+            pid = int(fh.read().strip())
+    except (OSError, ValueError):
+        return False
+    # Removing the file is the cancelling: the waiting process checks for it
+    # before it switches anything. Stopping it is only tidying up.
+    try:
+        os.remove(HA_PENDING)
+    except OSError:
+        return False
+    try:
+        os.kill(pid, 0)
+    except OSError:
+        return False
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            # Just started, it may not be running this file yet; then it finds
+            # the file gone and stops by itself.
+            if b"ha-power" in fh.read():
+                os.kill(pid, 15)
+    except OSError:
+        pass
+    return True
+
+
+def ha_schedule_off(config):
+    """Switch the plug off after SCREEN_HA_OFF_DELAY, without waiting for it."""
+    delay = ha_off_delay(config)
+    if delay <= 0:
+        ha_power(config, False)
+        return "now"
+    ha_cancel_pending()
+    proc = subprocess.Popen([sys.executable, os.path.abspath(__file__), "ha-power", "off",
+                             "--after", str(delay), "--pending"],
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL, start_new_session=True)
+    os.makedirs(os.path.dirname(HA_PENDING), exist_ok=True)
+    with open(HA_PENDING, "w") as fh:
+        fh.write(str(proc.pid))
+    return f"in {delay:g}s"
+
+
+def cmd_ha_power(args):
+    config = read_config()
+    if args.after:
+        time.sleep(args.after)
+    if args.pending:
+        # Only the switch-off still on the books: a console mode started since
+        # has taken it off them.
+        try:
+            with open(HA_PENDING) as fh:
+                if fh.read().strip() != str(os.getpid()):
+                    return 0
+            os.remove(HA_PENDING)
+        except OSError:
+            return 0
+    try:
+        if not ha_power(config, args.state == "on"):
+            raise DisplayError("no Home Assistant device set (SCREEN_HA_ENTITY)")
+    except HomeAssistantError as exc:
+        raise DisplayError(str(exc))
+    print(f"switched {ha_entity(config)} {args.state}")
+    return 0
+
+
+def cmd_ha_devices(args):
+    config = read_config()
+    if args.url:
+        config["SCREEN_HA_URL"] = args.url
+    if args.token:
+        config["SCREEN_HA_TOKEN"] = args.token
+    try:
+        url = ha_url(config)
+        rows = ha_devices(config, url)
+    except HomeAssistantError as exc:
+        raise DisplayError(str(exc))
+    if args.json:
+        print(json.dumps({"url": url, "devices": rows}))
+        return 0
+    print(f"Home Assistant at {url} — smart plugs and switches:")
+    saved = ha_entity(config)
+    for row in rows:
+        mark = "*" if row["entity"] == saved else " "
+        print(f" {mark} {row['entity']:<36} {row['kind']:<7} {ha_device_label(row)}")
+    if not rows:
+        print("  none: no smart plug or switch that powers a device")
+    return 0
+
+
+# What a TV or projector says of its own power: "on", "warming", "standby",
+# "cooling", or None when it does not say.
+_CEC_CTL_POWER = {"on": "on", "standby": "standby", "to-on": "warming",
+                  "to-standby": "cooling"}
+_CEC_CLIENT_POWER = {"on": "on", "standby": "standby",
+                     "in transition from standby to on": "warming",
+                     "in transition from on to standby": "cooling"}
+_PJLINK_POWER = {"1": "on", "0": "standby", "3": "warming", "2": "cooling"}
+
+
+def cec_power_status(config):
+    method = cec_method(config)
+    try:
+        if method == "cec-ctl":
+            res = subprocess.run(["cec-ctl", "-d", cec_devices()[0], "--playback", "--to", "0",
+                                  "--give-device-power-status"],
+                                 capture_output=True, text=True, timeout=15)
+            match = re.search(r"pwr-state:\s*([a-z-]+)", res.stdout)
+            return _CEC_CTL_POWER.get(match.group(1)) if match else None
+        if method == "cec-client":
+            res = subprocess.run(["cec-client", "-t", "p", "-s", "-d", "1"], input="pow 0\n",
+                                 capture_output=True, text=True, timeout=30)
+            match = re.search(r"power status:\s*(.+)", res.stdout)
+            return _CEC_CLIENT_POWER.get(match.group(1).strip()) if match else None
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return None
+
+
+def pjlink_power_status(config):
+    target = pjlink_target(config)
+    if not target:
+        return None
+    try:
+        return _PJLINK_POWER.get(pjlink(*target, _setting(config, "SCREEN_PJLINK_PASSWORD", ""),
+                                        "POWR ?"))
+    except PJLinkError:
+        return None
+
+
+def warm_limit(config):
+    try:
+        return float(_setting(config, "SCREEN_WARM_WAIT", "150"))
+    except ValueError:
+        return 150.0
+
+
+def wait_until_ready(config, connector, asked, plugged, clock=time.monotonic, nap=time.sleep):
+    """After console mode powered the screen on, hold Big Picture until the
+    screen is ready: its HDMI connects long before its picture does. What it
+    says of itself over CEC or PJLink is asked until it is "on"; with a smart
+    plug that measures power, the lamp is waited for too (wait_for_warm).
+    Returns lines to say about it."""
+    if _setting(config, "SCREEN_WAIT_WARM", "on").lower() in OFF_WORDS:
+        return []
+    said = []
+    start = clock()
+    limit = warm_limit(config)
+    askers = [(name, ask) for name, ask in (("PJLink", pjlink_power_status),
+                                            ("HDMI-CEC", cec_power_status))
+              if name in asked]
+    silent = 0
+    while askers:
+        states = {name: ask(config) for name, ask in askers}
+        spent = clock() - start
+        if any(st == "on" for st in states.values()):
+            if spent >= 1:
+                said.append(f"{connector} says it is on ({spent:.0f}s)")
+            break
+        if all(st is None for st in states.values()):
+            # Not answering at all: it cannot say, so do not wait on it.
+            silent += 1
+            if silent >= 3:
+                break
+        else:
+            silent = 0
+        if spent >= limit:
+            said.append(f"{connector} still starting after {limit:g}s; starting anyway")
+            return said
+        nap(2)
+    if plugged:
+        left = max(0.0, limit - (clock() - start))
+        warm = wait_for_warm(config, connector, clock=clock, nap=nap, limit=left)
+        if warm:
+            said.append(warm)
+    return said
+
+
 # -- putting it together -------------------------------------------------------
 
 def read_screen_state():
@@ -813,8 +1469,13 @@ def cmd_screen_wake(args):
     connector = (args.name or saved_connector() or "").strip()
     if not connector:
         raise DisplayError("no display saved — open Console Mode Settings and pick one")
+    # Back within SCREEN_HA_OFF_DELAY of leaving: the plug is still on because
+    # console mode left it on, so it is still console mode's to switch off.
+    ours = ha_cancel_pending()
     state = screen_state(connector)
     if state == "on":
+        if ours:
+            write_screen_state({"connector": connector, "ha": True})
         print(f"{connector} is already on")
         return 0
     if not screen_wake_enabled(config):
@@ -822,8 +1483,29 @@ def cmd_screen_wake(args):
 
     done = read_screen_state() if read_screen_state().get("connector") == connector else {}
     done["connector"] = connector
+    if ours:
+        done["ha"] = True
+    plugged_now = False
+    powered = []
     if state in ("gone", None):
-        powered = []
+        ha_failed = ""
+        try:
+            # A plug someone else switched on is left to them, as a TV is.
+            if ha_entity(config) and ha_state(config) != "on":
+                ha_power(config, True)
+                done["ha"] = True
+                plugged_now = True
+                powered.append("Home Assistant")
+                write_screen_state(done)
+                # A screen set to power up with its mains (Optoma: Direct Power
+                # On) needs nothing more. Otherwise give its standby a moment
+                # to wake, so it can hear PJLink or CEC.
+                settle = float(_setting(config, "SCREEN_HA_SETTLE", "8"))
+                state = wait_for_screen(connector, settle)
+        except (HomeAssistantError, ValueError) as exc:
+            ha_failed = str(exc)
+            print(f"cachy-console-display: Home Assistant: {exc}", file=sys.stderr)
+    if state in ("gone", None):
         try:
             if pjlink_power(config, True):
                 done["pjlink"] = True
@@ -844,7 +1526,7 @@ def cmd_screen_wake(args):
         # An adapter that is there but cannot be used, or a TV that does not
         # answer it, is the thing to fix, so it is what is said, rather than the
         # general advice.
-        problem = cec_problem(config) or cec_silent
+        problem = ha_failed or cec_problem(config) or cec_silent
         if not powered and problem:
             raise DisplayError(f"Could not turn {connector} on: {problem}")
         if not powered:
@@ -853,7 +1535,8 @@ def cmd_screen_wake(args):
                 "nothing to switch on. Set the TV or projector's standby to Active or "
                 "Network instead of Eco, so its HDMI port stays awake. Or, on Cachy "
                 "Console's TV power tab, give a networked projector's address "
-                "(PJLink), or plug in a USB-CEC adapter (HDMI Link, Anynet+).")
+                "(PJLink), pick the Home Assistant smart plug it is plugged into, or "
+                "plug in a USB-CEC adapter (HDMI Link, Anynet+).")
         print(f"asked {connector} to power on ({', '.join(powered)}); waiting for it…")
         state = wait_for_screen(connector, float(_setting(config, "SCREEN_WAKE_WAIT", "60")))
         if state not in ("on", "off"):
@@ -868,6 +1551,10 @@ def cmd_screen_wake(args):
     write_screen_state(done)
     if state != "on":
         raise DisplayError(f"{connector} did not come on")
+    if powered:
+        # Its HDMI is up long before its picture: Big Picture waits for that.
+        for line in wait_until_ready(config, connector, powered, plugged_now):
+            print(line)
     print(f"{connector} is on")
     return 0
 
@@ -881,6 +1568,15 @@ def cmd_screen_sleep(args):
         return 0
     connector = done.get("connector", "")
     switch_off = _setting(config, "SCREEN_OFF_AFTER", "on").lower() not in OFF_WORDS
+    if done.get("ha"):
+        # Fully warm after a session: what "warm" is next time.
+        try:
+            sensor = ha_power_sensor(config)
+            watts = ha_watts(config, sensor) if sensor else None
+            if watts and watts >= WARM_FLOOR:
+                write_full_power(sensor, watts)
+        except HomeAssistantError:
+            pass
     if done.get("output"):
         switch_output(connector, False)
         print(f"switched {connector} back off")
@@ -896,6 +1592,12 @@ def cmd_screen_sleep(args):
                 print(f"put {connector} in standby (HDMI-CEC)")
         except CECError as exc:
             print(f"cachy-console-display: HDMI-CEC: {exc}", file=sys.stderr)
+    if switch_off and done.get("ha"):
+        try:
+            when = ha_schedule_off(config)
+            print(f"switching {ha_entity(config)} off {when} (Home Assistant)")
+        except HomeAssistantError as exc:
+            print(f"cachy-console-display: Home Assistant: {exc}", file=sys.stderr)
     try:
         os.remove(SCREEN_STATE)
     except OSError:
@@ -926,6 +1628,24 @@ def cmd_screen_status(args):
             print(f"  PJLink: {target[0]} — {exc}")
     else:
         print("  PJLink: not set (SCREEN_PJLINK=projector address)")
+    entity = ha_entity(config)
+    if entity:
+        try:
+            print(f"  Home Assistant: {entity} is {ha_state(config)} "
+                  f"(switched off {ha_off_delay(config):g}s after leaving)")
+            sensor = ha_power_sensor(config)
+            if sensor:
+                full = read_full_power(sensor)
+                wait = _setting(config, "SCREEN_WAIT_WARM", "on").lower() not in OFF_WORDS
+                print(f"  power: {sensor[0]} reads {ha_watts(config, sensor)} W; "
+                      + (f"Big Picture waits for the lamp to warm up"
+                         + (f" (fully on: {full:g} W)" if full else "") if wait
+                         else "not waiting for warm-up (SCREEN_WAIT_WARM=off)"))
+        except HomeAssistantError as exc:
+            print(f"  Home Assistant: {entity} — {exc}")
+    else:
+        print("  Home Assistant: not set (SCREEN_HA_ENTITY=smart plug; "
+              "list them with cachy-console screen devices)")
     method = cec_method(config)
     problem = cec_problem(config)
     print(f"  HDMI-CEC: {method or problem or 'no adapter found'}")
@@ -1952,6 +2672,20 @@ def cmd_hide_interfaces(args):
 # Right trackpad moves the pointer and clicks when pressed, right trigger is a
 # left click, left trigger a right click, left trackpad scrolls.
 MOUSE_TEMPLATE = "controller_neptune_webbrowser.vdf"
+# "Name:gamepad": a gamepad as usual -- for a game frontend like ES-DE and the
+# emulators it starts -- with the right trackpad as a pointer that clicks when
+# pressed, for an emulator's menus and pop-ups.
+GAMEPAD_MOUSE_TEMPLATE = "controller_neptune_gamepad+mouse.vdf"
+LAYOUT_TEMPLATES = {"mouse": MOUSE_TEMPLATE, "gamepad": GAMEPAD_MOUSE_TEMPLATE}
+DEFAULT_MOUSE_APPS = "Discord, Spotify, EmulationStationDE:gamepad"
+
+
+def layout_item(item):
+    """"Name" or "Name:gamepad" -> (name, template file)."""
+    name, _, kind = item.rpartition(":")
+    if name and kind.strip().lower() in LAYOUT_TEMPLATES:
+        return name.strip(), LAYOUT_TEMPLATES[kind.strip().lower()]
+    return item.strip(), MOUSE_TEMPLATE
 
 
 def steam_root():
@@ -2052,10 +2786,11 @@ def write_text_vdf(tree, depth=0):
 
 
 def mouse_apps():
-    """Names and appids from MOUSE_LAYOUT_APPS, Discord and Spotify unless set."""
+    """Names and appids from MOUSE_LAYOUT_APPS (DEFAULT_MOUSE_APPS unless set),
+    each maybe with ":gamepad"."""
     raw = read_config().get("MOUSE_LAYOUT_APPS")
     if raw is None:
-        raw = "Discord, Spotify"
+        raw = DEFAULT_MOUSE_APPS
     return [item.strip() for item in raw.split(",") if item.strip()]
 
 
@@ -2103,9 +2838,10 @@ def set_mouse_layouts(root, wanted, dry_run=False):
         shortcuts = steam_shortcuts(os.path.join(account, "config", "shortcuts.vdf"))
         apps = []
         for item in wanted:
+            item, template = layout_item(item)
             for appid, name in shortcuts:
                 if item.lower() == name.lower() or item == str(appid):
-                    apps.append((appid, name))
+                    apps.append((appid, name, template))
         if not apps:
             continue
         for path in steam_controller_configsets(config_dir):
@@ -2119,13 +2855,15 @@ def set_mouse_layouts(root, wanted, dry_run=False):
                 continue
             layouts = tree.setdefault("controller_config", {})
             changed = False
-            for appid, name in apps:
+            for appid, name, template in apps:
                 key = shortcut_layout_key(name)
                 if not key or key in layouts:
                     continue
-                layouts[key] = {"template": MOUSE_TEMPLATE}
+                layouts[key] = {"template": template}
                 changed = True
-                report.append(f"{name} ({appid}): trackpad mouse layout in "
+                kind = "gamepad with trackpad mouse" if template == GAMEPAD_MOUSE_TEMPLATE \
+                    else "trackpad mouse"
+                report.append(f"{name} ({appid}): {kind} layout in "
                               f"{os.path.basename(path)}")
             if changed and not dry_run:
                 tmp = path + ".tmp"
@@ -2387,12 +3125,24 @@ def main():
     p.set_defaults(func=cmd_kwin_resolve)
 
     p = sub.add_parser("screen-wake",
-                       help="switch on / power on the saved screen (output, PJLink, CEC)")
+                       help="switch on / power on the saved screen (output, Home Assistant, PJLink, CEC)")
     p.add_argument("name", nargs="?")
     p.set_defaults(func=cmd_screen_wake)
 
     sub.add_parser("screen-sleep", help="undo what screen-wake did, and only that") \
         .set_defaults(func=cmd_screen_sleep)
+
+    p = sub.add_parser("ha-devices", help="what Home Assistant can switch on and off")
+    p.add_argument("--url", help="Home Assistant's address (default: SCREEN_HA_URL, or found)")
+    p.add_argument("--token", help="access token (default: SCREEN_HA_TOKEN)")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_ha_devices)
+
+    p = sub.add_parser("ha-power", help="switch SCREEN_HA_ENTITY on or off")
+    p.add_argument("state", choices=("on", "off"))
+    p.add_argument("--after", type=float, default=0, help="wait this many seconds first")
+    p.add_argument("--pending", action="store_true", help=argparse.SUPPRESS)
+    p.set_defaults(func=cmd_ha_power)
 
     p = sub.add_parser("screen-status", help="how the saved screen can be woken")
     p.add_argument("name", nargs="?")

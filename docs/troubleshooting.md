@@ -42,6 +42,16 @@ Two other things that look identical from the couch: the display being turned of
 still there and gamescope neither notices nor minds; and Big Picture opening on
 the desktop rather than in console mode at all, which is the next entry.
 
+**The Steam button does nothing, or console mode never opens on the TV.**
+Run `cachy-console status` and look at **service environment**. If it says
+**BROKEN**, the background services were handed a Wayland address that no longer
+exists, so every session saw no screens; it prints the one command that fixes
+it. Console mode now repairs this by itself each time it starts, and a start
+that fails puts the reason in a desk notification. The last two attempts are in
+`/run/user/1000/cachy-console-session.log` and `.log.1`. Also check the
+projector is really on: an Optoma in Eco standby disappears from HDMI entirely,
+so `cachy-console displays` lists it as off.
+
 **The saved screen was off, and Big Picture stayed on the desktop.** This is
 deliberate — console mode will not quietly use a different screen — and it is
 also the single most convincing impostor of the bug above, because what you see
@@ -223,6 +233,12 @@ time; if it does not, the shortcut is not named Discord (add its name to
 logs the one it used in `~/.local/share/Steam/logs/controller_ui.txt`:
 `Local Selection Path ... controller_neptune_webbrowser.vdf` is the mouse layout,
 `Last Resort Path ... gamepad_fps` the gamepad one.
+
+**The trackpad does nothing in ES-DE or an emulator.** ES-DE's tile gets
+"Gamepad with Mouse Trackpad" (`EmulationStationDE:gamepad` in
+`MOUSE_LAYOUT_APPS`) the next time console mode starts; the right trackpad then
+moves a pointer in the emulators ES-DE starts. ES-DE itself is driven with the
+buttons: it has no pointer support of its own.
 
 **No cursor at all from the trackpad.** Check the controller first, because a
 Steam Controller switches itself off after a few minutes and nothing on screen

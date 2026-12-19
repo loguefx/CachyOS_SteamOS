@@ -22,6 +22,7 @@ import re
 import shlex
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -41,12 +42,17 @@ back out of, not a different way to boot the machine.
   cachy-console status       check the setup and show what would run
   cachy-console displays     list displays, their modes and gamescope indices
   cachy-console controllers  list gamepads and the ones console mode hides
+  cachy-console emudeck      EmuDeck in console mode: status, install, sync-roms,
+                             push-saves, pull-saves, history, restore-saves
+  cachy-console games        your NAS game library: status, scan, list, players,
+                             mode, remove, steam-sync, nas-add, nas-list, nas-remove
   cachy-console party-check  before friends come over: every guitar, drum kit, mic
                              and pad that will reach the game, and what would not
   cachy-console hide-controllers  hide those from games too (asks for your password)
   cachy-console compat       games with a known controller fix, and whether it is in
   cachy-console decky        Decky Loader in console mode: whether it is in, and how
   cachy-console screen on|off|status  wake the TV the way console mode does, or put it back
+  cachy-console screen devices    what Home Assistant can switch (smart plugs for the TV)
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    the setup guide (--terminal asks here instead)
   cachy-console restart-steam  bring the desktop Steam client back
@@ -93,6 +99,18 @@ CFG = {
     "PRIMARY_CONTROLLER": "steam",
     "PRIMARY_ONLY": "on",
     "STEAM_PAD_AS_XBOX": "on",
+    "EMUDECK": "on",
+    "EMUDECK_UPDATE_GAMES": "on",
+    "EMUDECK_ROMS_FROM": "",
+    "EMUDECK_SAVES_TO": "",
+    "GAMES_LIBRARY": "",
+    "GAMES_SAVES": "",
+    "GAMES_CACHE": "",
+    "GAMES_AFTER_PLAY": "keep",
+    "GAMES_FOLDERS": "",
+    "GAMES_IN_STEAM": "on",
+    "GAMES_ART_ONLINE": "on",
+    "GAMES_IN_ESDE": "on",
     "INSTRUMENTS": "on",
     "SHARE_DESK": "on",
     "TRAY_ICON": "on",
@@ -110,6 +128,9 @@ SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
                           # Waking the TV: read by cachy-console-display.
                           "SCREEN_WAKE", "SCREEN_PJLINK", "SCREEN_PJLINK_PASSWORD",
                           "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT",
+                          "SCREEN_HA_URL", "SCREEN_HA_TOKEN", "SCREEN_HA_ENTITY",
+                          "SCREEN_HA_OFF_DELAY", "SCREEN_HA_SETTLE",
+                          "SCREEN_WAIT_WARM", "SCREEN_WARM_WAIT",
                           # Read by the Cachy Console window.
                           "UPDATE_CHECK"))
 
@@ -725,6 +746,7 @@ _RELAUNCH_LOCK = None
 def restart_desktop_steam():
     global _RELAUNCH_LOCK
     restore_player_one()
+    finish_emudeck()
     restore_leftover_hdr()
     if not is_on(CFG["RESTART_STEAM"]) or not have("steam"):
         return
@@ -1459,6 +1481,8 @@ def steam_in_session():
     # ours to change in this gap between the two clients.
     if run([HELPER_DISPLAY, "pad-layouts"]).returncode != 0:
         warn("could not set the trackpad mouse layouts")
+    start_emudeck()
+    start_games()
     # Only once the desktop client has gone. Tried while it was still quitting,
     # to save a third of a second: switching the card's audio profile under a
     # quitting client made it ignore the shutdown for the full 30 seconds, until
@@ -1504,6 +1528,63 @@ def start_game_fixes():
     helper = sibling(f"{NAME}-compat")
     if helper:
         spawn([helper, "apply", "--all"], stdin=DEVNULL, stdout=sys.stderr)
+
+
+# ---- EmuDeck ---------------------------------------------------------------
+
+# Steam ROM Manager adds new ROMs to Steam only while Steam is closed, and
+# saves are only safe to bring in with no game open: this gap between the two
+# clients is both. Waited on, because the session's client must start after
+# them; each step has its own timeout, and an unchanged ROM folder costs nothing.
+EMUDECK_SETTINGS = os.path.join(os.environ.get("XDG_CONFIG_HOME")
+                                or os.path.expanduser("~/.config"), "EmuDeck", "settings.sh")
+
+
+def emudeck_on():
+    """On (the default) and EmuDeck installed: whoever installs EmuDeck gets
+    the extras without a setting to find."""
+    return is_on(CFG["EMUDECK"]) and os.path.isfile(EMUDECK_SETTINGS)
+
+
+def start_emudeck():
+    if not emudeck_on():
+        return
+    helper = sibling(f"{NAME}-emudeck")
+    if not helper:
+        return
+    mark("emudeck: saves and new games")
+    if run([helper, "before-session"], stdin=DEVNULL).returncode != 0:
+        warn("EmuDeck: saves or new games could not be brought up to date; see above")
+    mark("emudeck: done")
+
+
+# The NAS game library: saves a session could not send, the library read
+# again, and its Steam tiles -- written now because Steam is closed. Each step
+# gives up on a NAS that does not answer, so a NAS that is off costs seconds.
+def start_games():
+    if not CFG.get("GAMES_LIBRARY"):
+        return
+    helper = sibling(f"{NAME}-games")
+    if not helper:
+        return
+    mark("games: NAS library and Steam tiles")
+    try:
+        if run([helper, "before-session"], stdin=DEVNULL, timeout=120).returncode != 0:
+            warn("NAS game library: not everything could be brought up to date; see above")
+    except subprocess.TimeoutExpired:
+        warn("NAS game library: the NAS took too long; going on without it")
+    mark("games: done")
+
+
+# After a session: saves to the NAS, then new ROMs from it. Detached and at the
+# lowest priority, so the desktop Steam client comes straight back.
+def finish_emudeck():
+    if not emudeck_on():
+        return
+    helper = sibling(f"{NAME}-emudeck")
+    if helper:
+        spawn([helper, "after-session"], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
+              start_new_session=True)
 
 
 # ---- player one -----------------------------------------------------------
@@ -1637,7 +1718,9 @@ def screen_command(args):
         return run([HELPER_DISPLAY, "screen-sleep"]).returncode
     if action == "status":
         return run([HELPER_DISPLAY, "screen-status", wanted_display()]).returncode
-    die(f"screen takes on, off or status, not {action}")
+    if action == "devices":
+        return run([HELPER_DISPLAY, "ha-devices"]).returncode
+    die(f"screen takes on, off, status or devices, not {action}")
 
 
 def decky_command():
@@ -2326,7 +2409,9 @@ AUDIO_NEVER_MUTE=Discord, Spotify
 # trigger right-clicks, left trackpad scrolls. Without one Steam falls back to a
 # gamepad layout, which desktop apps ignore, so the pointer does not move. Only
 # fills in a layout you have not picked yourself. Empty turns this off.
-MOUSE_LAYOUT_APPS=Discord, Spotify
+# "Name:gamepad" keeps a gamepad and makes only the right trackpad a pointer
+# (ES-DE, and the emulators it starts, with their menus and pop-ups).
+MOUSE_LAYOUT_APPS=Discord, Spotify, EmulationStationDE:gamepad
 
 # Hold the streams named above on the devices below, moving them if they end up
 # elsewhere. Discord keeps its own output and input choice, so without this it
@@ -2392,6 +2477,41 @@ TRAY_ICON={TRAY_ICON}
 # something else put there. See them with: cachy-console compat
 GAME_FIXES={GAME_FIXES}
 
+# EmuDeck's emulators in console mode (cachy-console emudeck status). On, new
+# ROMs are added to Steam as console mode starts (EMUDECK_UPDATE_GAMES), ROMs
+# are copied from a NAS folder to the PC after each session (EMUDECK_ROMS_FROM,
+# e.g. /mnt/nas/roms), and emulator saves are kept on the NAS like a local cloud
+# save: sent there when a session ends, newer ones fetched when one starts
+# (EMUDECK_SAVES_TO, e.g. /mnt/nas/saves). Replaced saves are kept, dated.
+EMUDECK={EMUDECK}
+EMUDECK_UPDATE_GAMES={EMUDECK_UPDATE_GAMES}
+EMUDECK_ROMS_FROM={EMUDECK_ROMS_FROM}
+EMUDECK_SAVES_TO={EMUDECK_SAVES_TO}
+
+# Your NAS game library (cachy-console games status). The "Game Library" tile
+# in Big Picture browses every game in GAMES_LIBRARY (a mounted NAS folder, e.g.
+# /mnt/nas/Game_Roms; several separated by ";" -- another drive, another share;
+# connect a share with: cachy-console games nas-add //NAS/Share [--username U]);
+# an installed game gets a tile of its own. Play asks who
+# is playing and which save, copies the game to
+# GAMES_CACHE (default ~/Emulation/nas-games) and runs EmuDeck's emulator. Each
+# player's saves go to GAMES_SAVES (default <library>/saves/cachy-console).
+# GAMES_AFTER_PLAY: keep (on this PC until deleted) or remove (copied every
+# time); each game can be switched with Y on its Play screen. GAMES_FOLDERS
+# names folders it does not recognise: "My Arcade=mame, Old Sega=genesis".
+GAMES_LIBRARY={GAMES_LIBRARY}
+GAMES_SAVES={GAMES_SAVES}
+GAMES_CACHE={GAMES_CACHE}
+GAMES_AFTER_PLAY={GAMES_AFTER_PLAY}
+GAMES_FOLDERS={GAMES_FOLDERS}
+GAMES_IN_STEAM={GAMES_IN_STEAM}
+# Box art, title screens and logos from libretro's thumbnail collection when
+# the NAS has no pictures of its own for a game (sends the game's file name).
+GAMES_ART_ONLINE={GAMES_ART_ONLINE}
+# ES-DE gets a "NAS Game Library" system with every game on the NAS; picking
+# one asks who is playing, copies it here with the save, and plays it.
+GAMES_IN_ESDE={GAMES_IN_ESDE}
+
 # Quick Access → Performance. "auto" starts the performance overlay (mangoapp,
 # from the mangohud package) hidden, so its level slider works from the couch.
 # Off leaves it out.
@@ -2417,12 +2537,26 @@ DECKY={DECKY}
 # a projector on the network (address, or address:port) to power on with
 # PJLink; SCREEN_CEC=auto uses a USB-CEC adapter if one is plugged in.
 # SCREEN_OFF_AFTER puts back only what console mode turned on.
+# SCREEN_HA_ENTITY is a Home Assistant smart plug (switch.projector) the screen
+# is plugged into: list them with `cachy-console screen devices`. SCREEN_HA_URL
+# is found on the network when empty; SCREEN_HA_TOKEN is a long-lived access
+# token (HA profile, Security tab). The plug is switched off SCREEN_HA_OFF_DELAY
+# seconds after leaving, so a projector can cool down first.
 # See: cachy-console screen status
 SCREEN_WAKE=auto
 SCREEN_PJLINK=
 SCREEN_PJLINK_PASSWORD=
 SCREEN_CEC=auto
 SCREEN_OFF_AFTER=on
+# A screen console mode turned on connects its HDMI before its picture is ready.
+# Big Picture waits until it is (HDMI-CEC or PJLink say "on", a smart plug's
+# power reading stops climbing), at most SCREEN_WARM_WAIT seconds.
+SCREEN_WAIT_WARM=on
+SCREEN_WARM_WAIT=150
+SCREEN_HA_URL=
+SCREEN_HA_TOKEN=
+SCREEN_HA_ENTITY=
+SCREEN_HA_OFF_DELAY=120
 
 # Extra arguments passed straight to gamescope, for anything not covered above.
 # For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled
@@ -2533,6 +2667,67 @@ def retire_home_install():
         say("  removed leftover home-install copies so /usr is what runs")
 
 
+def heal_wayland_display(environ=None, runtime=None):
+    """Point WAYLAND_DISPLAY at the live compositor if it names a dead one.
+
+    Everything console mode asks about screens goes through the compositor
+    WAYLAND_DISPLAY names, and the services take it from systemd's user
+    manager -- where a test, a crashed session or a stray import can leave a
+    socket that no longer exists. Then every session saw no screens at all and
+    refused to start on the TV. A name that works is never touched; a dead one
+    is swapped for the one live wayland-* socket. Returns the new name, or "".
+    """
+    environ = os.environ if environ is None else environ
+    name = environ.get("WAYLAND_DISPLAY", "")
+    if not name:
+        return ""
+    runtime = runtime or environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = name if os.path.isabs(name) else os.path.join(runtime, name)
+    if os.path.exists(path):
+        return ""
+    live = []
+    try:
+        for entry in sorted(os.listdir(runtime)):
+            if not entry.startswith("wayland-") or entry.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(os.path.join(runtime, entry)).st_mode):
+                    live.append(entry)
+            except OSError:
+                pass
+    except OSError:
+        return ""
+    if len(live) != 1:
+        return ""
+    environ["WAYLAND_DISPLAY"] = live[0]
+    return live[0]
+
+
+def session_env_names():
+    """The desktop variables worth handing the user's services, and only those
+    that point at something real.
+
+    The services pass these on to every console-mode session, and a session
+    asks the Wayland compositor they name which screens exist. A WAYLAND_DISPLAY
+    with no socket behind it -- a test's, or a dead session's -- made every
+    later session see no screens at all and refuse to start on any of them,
+    until the next login. So a Wayland name is only exported when its socket is
+    there, and an X display only with a value."""
+    names = []
+    wayland = os.environ.get("WAYLAND_DISPLAY", "")
+    if wayland:
+        sock = wayland if os.path.isabs(wayland) else os.path.join(
+            os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", wayland)
+        if os.path.exists(sock):
+            names.append("WAYLAND_DISPLAY")
+        else:
+            warn(f"not handing the services WAYLAND_DISPLAY={wayland}: {sock} does not exist")
+    for name in ("DISPLAY", "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"):
+        if os.environ.get(name):
+            names.append(name)
+    return names
+
+
 def first_run(args=()):
     # In a desktop session the setup guide asks the same questions in a window,
     # and calls back here with --terminal to do the rest.
@@ -2550,8 +2745,9 @@ def first_run(args=()):
         say("The guide could not open; asking here instead.")
     say(f"== {NAME} first-run ==")
     retire_home_install()
-    ok(["systemctl", "--user", "import-environment", "DISPLAY", "WAYLAND_DISPLAY",
-        "XAUTHORITY", "XDG_SESSION_TYPE", "XDG_CURRENT_DESKTOP"])
+    names = session_env_names()
+    if names:
+        ok(["systemctl", "--user", "import-environment", *names])
     if ok(["systemctl", "--user", "list-unit-files", "cachy-console-watch.service"]):
         run(["systemctl", "--user", "daemon-reload"])
         run(["systemctl", "--user", "enable", "--now", "cachy-console-watch.service"])
@@ -2870,7 +3066,18 @@ def status():
     # never reacts to the Steam button, and the only clue is a line in its
     # journal. Say so here instead.
     _, sd_env = output(["systemctl", "--user", "show-environment"])
-    if "DISPLAY=" in sd_env and "XAUTHORITY=" in sd_env:
+    sd_vars = dict(line.split("=", 1) for line in sd_env.splitlines() if "=" in line)
+    sd_wayland = sd_vars.get("WAYLAND_DISPLAY", "")
+    sd_sock = sd_wayland if os.path.isabs(sd_wayland) else os.path.join(
+        os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}", sd_wayland)
+    if sd_wayland and not os.path.exists(sd_sock):
+        row("service environment", "BROKEN")
+        say(f"     The services have WAYLAND_DISPLAY={sd_wayland}, which does not")
+        say("     exist, so console mode started from the Steam button sees no")
+        say("     screens and will not start. Fix it with:")
+        say(f"       systemctl --user set-environment WAYLAND_DISPLAY={os.environ.get('WAYLAND_DISPLAY') or 'wayland-0'}")
+        problems += 1
+    elif "DISPLAY=" in sd_env and "XAUTHORITY=" in sd_env:
         row("service environment", "ok")
     else:
         row("service environment", "INCOMPLETE")
@@ -2961,6 +3168,16 @@ def status():
                     say(f"        systemctl --user start {unit}")
         else:
             say(f"  {unit:<24} not installed")
+
+    if emudeck_on():
+        say()
+        say("== emulators (EmuDeck) ==")
+        helper = sibling(f"{NAME}-emudeck")
+        if helper:
+            run([helper, "status"])
+        else:
+            warn(f"{NAME}-emudeck is missing; reinstall")
+            warnings += 1
 
     say()
     say("== steam ==")
@@ -3616,7 +3833,8 @@ def report(args):
 COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays",
                       "controllers", "hide-controllers", "compat", "exit", "stop",
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
-                      "decky", "screen", "version", "report", "party-check",
+                      "decky", "screen", "version", "report", "party-check", "emudeck",
+                      "games",
                       "update", "restore-hdr", "cpu-power", "realtime"))
 
 
@@ -3662,6 +3880,9 @@ def main(argv):
         print(f"{NAME} {version()}")
         return 0
 
+    healed = heal_wayland_display()
+    if healed:
+        warn(f"WAYLAND_DISPLAY named a compositor that is gone; using {healed}.")
     load_config()
     HELPER_DISPLAY = find_helper(f"{NAME}-display")
     if command in ("start", "status", "check"):
@@ -3679,6 +3900,10 @@ def main(argv):
         return run([HELPER_DISPLAY, "list"]).returncode
     if command == "controllers":
         return run([HELPER_DISPLAY, "controllers"]).returncode
+    if command == "emudeck":
+        exec_helper(f"{NAME}-emudeck", args)
+    if command == "games":
+        exec_helper(f"{NAME}-games", args)
     if command == "party-check":
         return party_check()
     if command == "hide-controllers":

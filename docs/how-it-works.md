@@ -95,10 +95,33 @@ it, using whichever of these the screen supports:
    to whoever is at the computer and keeping ModemManager off it.
    `cachy-console screen status` says if the adapter is there but `libcec` is
    missing or the rule is not in yet.
+4. **A Home Assistant smart plug** the screen is plugged into: set
+   an access token on the TV power tab and pick the plug from the list that
+   appears (Home Assistant is found on the network by itself). The list comes
+   from Home Assistant's device and entity registries, so it holds only switches
+   that power a real device: no sensors, helpers, a plug's own settings
+   switches, bulbs or cloud services. The plug
+   is switched on first. A projector set to power up when it gets power
+   (Optoma's *Direct Power On*) then comes on by itself; one that waits in
+   standby is turned on with PJLink or CEC as above, a few seconds later. On
+   leaving, PJLink or CEC put it in standby first, and the plug goes off
+   `SCREEN_HA_OFF_DELAY` seconds later (120 by default), so the lamp is never
+   cut while it is lit or cooling. A plug someone else had on is left on.
+
+**Waiting for the picture.** A screen's HDMI connects before its picture is
+ready: a TV is still starting, and a projector's lamp takes a minute or more to
+warm up (on an Optoma, about 50 seconds after its HDMI connects). So when
+console mode turned the screen on, Big Picture waits until the screen says it
+is on over HDMI-CEC or PJLink, and, with a smart plug that measures power,
+until the draw stops climbing (`SCREEN_WAIT_WARM`, at most `SCREEN_WARM_WAIT`
+seconds). The Big Picture the Steam button opened on the desk is closed
+straight away, so the desktop is not taken over while it waits, and opened
+again there if the screen cannot be woken.
 
 Leaving console mode puts back exactly what it did, and nothing else: the
 output is switched back off, and with `SCREEN_OFF_AFTER=on` a screen it
-powered on over PJLink or CEC goes back to standby. A TV someone else had on is
+powered on over PJLink or CEC goes back to standby (and a Home Assistant plug
+console mode switched on goes off after the cool-down). A TV someone else had on is
 never switched off. `cachy-console screen status` shows which of these your
 screen can use; `cachy-console screen on` and `screen off` try them by hand. All
 of it is on Cachy Console's **TV power** tab.
@@ -385,3 +408,22 @@ Wayland, XWayland turns that into an xdg-desktop-portal request — the "allow
 remote interaction" dialog — and the permission dies with the Steam process, so
 it returns on every restart. libextest implements those calls against
 `/dev/uinput` instead, so there is nothing to approve.
+
+**How the NAS game library finds a game's save.** Every emulator keeps saves
+its own way: RetroArch a file per game, Dolphin and PCSX2 a memory card several
+games share, RPCS3 and Vita3K folders named by title id. EmuDeck already links
+each emulator's save folders under `~/Emulation/saves/<emulator>`, so
+`cachy-console-games` looks there: before the emulator starts it notes the
+size and time of every file in those folders, and afterwards whatever changed
+is that game's save, for that player. Files shared by every game (Dolphin's Wii
+system menu, settings and Miis) are never anyone's save. Next time, those files
+are what gets swapped: put aside for a new save or another player's, and
+brought back from the NAS to continue. A shared memory card simply becomes one
+card per game per player. Two emulators cannot be split like that — xemu keeps
+every Xbox save in one hard-disk image, and Ryujinx keeps an index of all its
+saves — so for those the whole save folder is the save, and a new save starts
+from the folder as it was before the first game was played through here.
+
+Which emulator runs a system, and with what arguments, comes from EmuDeck's own
+Steam ROM Manager parsers (the ones enabled in Steam ROM Manager first), so
+every system EmuDeck supports is covered and follows EmuDeck when it changes.

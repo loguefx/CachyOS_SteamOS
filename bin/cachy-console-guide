@@ -162,7 +162,6 @@ def build():
         for child in tv_list.get_children():
             tv_list.remove(child)
         rows, saved = cs.snapshot()
-        group = None
         # What was picked before a Refresh, else the saved TV, else -- a TV is
         # usually on HDMI -- the first HDMI screen.
         pick = answers["display"] or saved or next(
@@ -170,10 +169,14 @@ def build():
              if r["connected"] and "HDMI" in r["connector"].upper()), "")
         answers["display"] = answers["model"] = ""
         a.set_page_complete(tv, False)
+        # Led by a button never shown, so that with nothing to suggest nothing
+        # looks picked and Next waits for a choice. GTK otherwise shows the
+        # first screen as chosen, and Apply saved it -- the desk monitor, with
+        # the TV asleep and missing from the list.
+        group = Gtk.RadioButton()
         for r in rows:
             label = f"{r['connector']}  —  {r['model']}  ({r['mode']})"
             radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
-            group = group or radio
 
             def chosen(button, r=r):
                 if button.get_active():
@@ -184,13 +187,9 @@ def build():
                 radio.set_active(True)
                 chosen(radio)
             tv_list.pack_start(radio, False, False, 0)
-        # GTK shows a group's first button as chosen without saying so; make
-        # that true, or Next stays grey with something visibly picked.
         if rows and not answers["display"]:
-            first = tv_list.get_children()[0]
-            first.set_active(True)
-            answers["display"], answers["model"] = rows[0]["connector"], rows[0]["model"]
-            a.set_page_complete(tv, True)
+            text(tv_list, "Pick the TV or projector. If it is not listed, turn it on "
+                          "and press Refresh.")
         if not rows:
             text(tv_list, "No screens found. Turn the TV on, then press Refresh.")
         tv_list.show_all()

@@ -290,3 +290,183 @@ black. The route that does work is the PipeWire portal, and the portal's source
 picker is a window on the *desktop* compositor, which is exactly the thing a
 session on the television cannot reach. So: share from the Discord at your desk,
 where picking the television as the source captures console mode along with it.
+
+## Emulators (EmuDeck)
+
+Console mode works with [EmuDeck](https://www.emudeck.com/). Turn it on in
+**Cachy Console → Emulators**, then:
+
+```
+cachy-console emudeck install   # Flathub for your user, then EmuDeck's installer page
+cachy-console emudeck status    # what is set up, and what is missing
+```
+
+EmuDeck installs the emulators and Steam ROM Manager. Steam ROM Manager adds
+every emulator and ES-DE to Big Picture's **Emulation** collection (Library →
+Collections) and each system's games to their own collection. It only works
+while Steam is closed, so console mode runs it for you in the moment Steam is
+closed as it starts, whenever the ROM folders have changed.
+
+**ROMs on a NAS.** Set `EMUDECK_ROMS_FROM` to the mounted NAS folder (laid out
+like `~/Emulation/roms`). After each session the new ROMs are copied to the PC,
+quietly and at the lowest priority, so games load from a local disk; the next
+start adds them to Steam. Nothing is ever deleted on either side.
+`cachy-console emudeck sync-roms` copies now.
+
+**Saves on the NAS, like a cloud save.** Set `EMUDECK_SAVES_TO` to a NAS
+folder. When you finish playing, saves go to the NAS; when you start, any newer
+ones there (from another machine) come back. The newer copy of each file wins,
+both ways, and a save either side replaces is kept in a dated folder first:
+
+```
+cachy-console emudeck history               # the dated folders, newest first
+cachy-console emudeck restore-saves STAMP   # put one back (with no game open)
+cachy-console emudeck push-saves            # send them now
+```
+
+### Your NAS game library
+
+Games stay on the NAS. The **Game Library** tile in Big Picture is a store for
+them: browse every game by system with its box art, install one to the PC (with
+the save you pick, put straight into the emulator's own save folders), and it
+gets a tile of its own. Each player's saves live on the NAS.
+
+1. Connect the NAS: **Cachy Console → Emulators → NAS game library → Connect a
+   NAS share**. Type its address (`//192.168.1.20/Share`, `smb://nas/Share` or
+   `\\nas\Share`), and a username and password if the NAS asks for one; press
+   **Connect** and give your own password once. Or from a terminal:
+
+   ```
+   cachy-console games nas-add //192.168.1.20/Games
+   cachy-console games nas-add //nas/Games2 --username sam    # asks for the NAS password
+   cachy-console games nas-list
+   cachy-console games nas-remove //nas/Games2
+   ```
+
+   The share mounts at `/mnt/nas/<share>` the first time something looks there
+   and lets go after ten idle minutes. The NAS login is kept in
+   `/etc/cachy-console/nas/`, readable only by root, never in Cachy Console's
+   config. Without polkit, `--print` writes a script to run with `sudo`.
+2. The folder of games on the share is found and added to **Games folders on the
+   NAS** for you (or name it in the address: `//nas/Share/Game_Roms`). **More than
+   one folder** — a second drive when the first fills up, another share —
+   goes in the same box separated by `;`:
+   `/mnt/nas/games/Game_Roms; /mnt/nas/games2/Games`. Every folder is
+   one library; a drive that is off keeps its games listed until it is back.
+3. Start console mode and open **Game Library** (Library → Collections →
+   Emulation).
+
+**In the Game Library**: Ⓛ Ⓡ switch between *On this PC*, *All games*, each
+system, and *Not recognised*; Ⓐ opens a game. A game shows who has saves for it.
+**Install** asks who's playing and which save (**Continue my save** from the
+NAS, or **Start a new save**), copies the game with a progress bar (Ⓑ cancels),
+puts the save in place and adds the game's tile. **Remove from this PC** deletes
+the copy; its saves stay on the NAS.
+
+**On a game's own tile**, Play asks who's playing (and which save, when the save
+on the PC is someone else's), starts EmuDeck's emulator, and when you quit,
+sends your save to the NAS. With **Remove after playing** the game is then
+deleted from the PC (its tile goes the next time the Game Library opens); with
+**Keep on this PC** it stays. Ⓨ switches that per game.
+
+If the NAS is off when you finish, the save stays on the PC, the game is kept
+until it is safe, and the save is sent the next time console mode starts.
+Nothing is ever deleted to make room for another player's save: what was there
+is kept in `~/.local/state/cachy-console/games/stash` for 30 days.
+
+```
+cachy-console games status          # library, players, saves not sent yet
+cachy-console games scan            # read the NAS again; lists folders it left out
+cachy-console games list            # every game, its id, and whether it is on the PC
+cachy-console games players rename "Player 2" Sam
+cachy-console games remove ID       # delete a game's copy now (its saves stay on the NAS)
+```
+
+#### Controllers: players and buttons
+
+Open **⚙ Controllers & players** at the top of ES-DE's NAS Game Library (or Ⓨ in
+the Game Library, or `cachy-console games controllers`).
+
+- **Players.** Every game and emulator sees Steam's controllers in one order.
+  Pick a player to make it player 1, 2, 3 or 4: another controller joining is
+  the next player.
+- **Buttons, per emulator.** Change the buttons in the emulator itself (its own
+  Controllers settings; in console mode the right trackpad is a mouse), then
+  **Save its buttons now** under a name. Save as many layouts as you like.
+  **Use for every game** picks the one games use; buttons not saved are kept
+  as "Previous buttons" first, so nothing is lost. For Dolphin, Cemu and
+  Azahar and melonDS, **Add ready-made** gives EmuDeck's Xbox or Nintendo button
+  positions.
+- **Buttons, per game.** When an emulator has two or more layouts, a game asks
+  once which it plays with, and keeps it (change it on the game's page in the
+  Game Library). It is put in place just before the game starts and the usual
+  one comes back after; a change made to the buttons while that game ran is
+  kept in its layout.
+- **Kept.** EmuDeck's AutoMap resets Dolphin's, Cemu's and Ryujinx's buttons
+  every time they start; saving a layout turns that off for that emulator, so
+  your buttons stay. `cachy-console-controllers automap dolphin on` hands it back.
+- **On the NAS.** Layouts, and which game uses which, are kept beside the
+  players' saves (`<saves>/_controllers`), so every PC has them. The newer copy
+  wins; a layout deleted on one PC is deleted on the others.
+
+RetroArch keeps its own layouts per game: in a game open the Quick Menu, then
+Controls → Manage Remap Files → Save Game Remap File.
+
+```
+cachy-console-controllers list               every emulator's layouts
+cachy-console-controllers save dolphin "Mario Kart"
+cachy-console-controllers use dolphin "Xbox style"
+cachy-console-controllers sync               to and from the NAS now
+```
+
+#### Laying out the NAS
+
+Any layout with folders named after systems works: `Nintendo/n64`,
+`playstation/PlayStation 1`, `SNES`, `GameBoy Advanced`… This is the layout
+that always works, Jellyfin-style:
+
+```
+Games/                                  GAMES_LIBRARY
+  library.json                          optional, see below
+  snes/                                 a system: EmuDeck's folder name, or its usual name
+    Super Metroid (USA).sfc             a game that is one file
+    Super Metroid (USA)-cover.png       optional pictures beside it: -cover -hero -logo -banner
+    Chrono Trigger (USA)/               or a folder per game, copied whole
+      Chrono Trigger (USA).sfc
+      cover.png  hero.png  logo.png     optional pictures (also poster, fanart, clearlogo…)
+      game.json                         optional: {"title": "…", "launch": "file to start"}
+  psx/
+    Final Fantasy VII (USA)/            several discs: one folder with an .m3u playlist
+      Final Fantasy VII (USA).m3u
+      Final Fantasy VII (USA) (Disc 1).cue / .bin …
+  switch/
+    Super Mario Odyssey [0100000000010000].nsp   updates and DLC beside it are copied,
+                                                 not listed as games
+```
+
+System folder names: EmuDeck's (`nes snes n64 gb gbc gba nds n3ds gc wii wiiu
+switch psx ps2 ps3 psp psvita xbox xbox360 genesis mastersystem gamegear segacd
+sega32x saturn dreamcast mame` and the rest of `~/Emulation/roms`), or the usual
+names (Super Nintendo, GameCube, PlayStation 2, Game Boy Advance, 3DS, Mega
+Drive…). Name files as No-Intro and Redump do ("Title (Region)") and box art is
+found on its own.
+
+`library.json` at the top of the library is shared by every PC that reads it:
+
+```json
+{
+  "folders": {"My Arcade": "mame", "Sega/Old Stuff": "genesis"},
+  "ignore":  ["PC Decomps", "Nintendo/Switch 2"],
+  "games":   {"snes/Chrono Trigger (USA).sfc": {"title": "Chrono Trigger"}}
+}
+```
+
+`folders` names a folder by its name or by its path in the library; `ignore`
+leaves folders out; `games` renames a game or picks which file it starts. The
+Game Library's **Not recognised** list, and `cachy-console games scan`, show
+every folder with files in it that was left out.
+
+**Pictures** come from the NAS first, then (unless **Box art from libretro** is
+off) from libretro's free thumbnail collection, matched by the game's file
+name. A game with neither gets a title card in its system's colour.
+

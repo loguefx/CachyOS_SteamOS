@@ -1,0 +1,715 @@
+#!/usr/bin/env python3
+"""Button layouts for EmuDeck's emulators: saved, kept, and picked per game.
+
+Change the buttons in the emulator itself (its own Controllers settings), then
+save them here as a layout. A layout is the emulator's controller settings and
+nothing else -- the files or the sections of its settings file that hold the
+buttons -- so its graphics and the rest are never touched.
+
+What the emulator has set now is what every game uses. A game can have a
+layout of its own: Cachy Console puts it in place just before the game starts,
+and once it closes puts back what was there (keeping any change made to the
+game's buttons in the emulator meanwhile, in that game's layout).
+
+EmuDeck's AutoMap puts its own buttons back every time Dolphin, Cemu or
+Ryujinx starts. Saving a layout for one of those switches AutoMap off for it,
+so the buttons saved are the buttons used.
+
+Layouts, and which game uses which, are kept on the NAS beside the players'
+saves (<saves>/_controllers), so every PC has them.
+
+Who is player 1, 2, 3, 4 is Steam's controller order: every emulator sees
+Steam's controllers in that order (cachy-console-pads swap changes it).
+
+    cachy-console-controllers list [EMULATOR]
+    cachy-console-controllers save EMULATOR NAME     the emulator's buttons now, as a layout
+    cachy-console-controllers use EMULATOR NAME      that layout for every game
+    cachy-console-controllers delete EMULATOR NAME
+    cachy-console-controllers game GAME EMULATOR [NAME|--clear]
+    cachy-console-controllers ready EMULATOR STYLE   EmuDeck's xbox or nintendo button positions
+    cachy-console-controllers automap EMULATOR on|off
+    cachy-console-controllers sync                   layouts to and from the NAS
+"""
+import argparse
+import glob
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import time
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                         NAME, "controllers")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+EMUDECK_DIR = os.path.join(CONFIG_HOME, "EmuDeck")
+FLATPAK = os.path.join(HOME, ".var", "app")
+DOLPHIN = os.path.join(FLATPAK, "org.DolphinEmu.dolphin-emu", "config", "dolphin-emu")
+PRIMEHACK = os.path.join(FLATPAK, "io.github.shiiion.primehack", "config", "dolphin-emu")
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(f"cachy-console-controllers: {msg}", file=sys.stderr, flush=True)
+
+
+# ---- where each emulator keeps its buttons -------------------------------------------
+# ("file", path): the whole file holds only controller settings.
+# ("files", folder, pattern): a file per controller.
+# ("ini", path, regex): the [sections] whose names match, in a settings file
+#   shared with everything else (TOML tables are sections too).
+# ("json", path, [keys]): those keys of a JSON settings file.
+
+class Emu:
+    def __init__(self, key, name, plays, parts, automap=None, styles=None, process=None):
+        self.key, self.name, self.plays, self.parts = key, name, plays, parts
+        self.automap = automap          # EmuDeck's AutoMap: (settings.sh key, settings.json key)
+        self.styles = styles            # EmuDeck's ready-made positions: its function prefix
+        self.process = process or key   # the running emulator, by /proc comm
+
+
+EMULATORS = {e.key: e for e in (
+    Emu("dolphin", "Dolphin", "GameCube & Wii",
+        [("file", os.path.join(DOLPHIN, "GCPadNew.ini")),
+         ("file", os.path.join(DOLPHIN, "WiimoteNew.ini"))],
+        automap=("autoMapDolphin", "dolphin"), styles="Dolphin", process="dolphin-emu"),
+    Emu("primehack", "PrimeHack", "Metroid Prime Trilogy",
+        [("file", os.path.join(PRIMEHACK, "GCPadNew.ini")),
+         ("file", os.path.join(PRIMEHACK, "WiimoteNew.ini"))], process="primehack"),
+    Emu("cemu", "Cemu", "Wii U",
+        [("files", os.path.join(CONFIG_HOME, "Cemu", "controllerProfiles"),
+          r"controller[0-7]\.xml")],
+        automap=("autoMapCemu", "cemu"), styles="Cemu", process="Cemu"),
+    Emu("ryujinx", "Ryujinx", "Nintendo Switch",
+        [("json", os.path.join(CONFIG_HOME, "Ryujinx", "Config.json"),
+          ["input_config", "player_input_assignments"])],
+        automap=("autoMapSwitch", "yuzu"), process="Ryujinx"),
+    Emu("duckstation", "DuckStation", "PlayStation",
+        [("ini", os.path.join(HOME, ".local", "share", "duckstation", "settings.ini"),
+          r"Pad\d+|ControllerPorts")], process="duckstation"),
+    Emu("pcsx2", "PCSX2", "PlayStation 2",
+        [("ini", os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini"), r"Pad\d*")],
+        process="pcsx2-qt"),
+    Emu("azahar", "Azahar", "Nintendo 3DS",
+        [("ini", os.path.join(CONFIG_HOME, "azahar-emu", "qt-config.ini"), r"Controls")],
+        styles="Azahar", process="azahar"),
+    Emu("melonds", "melonDS", "Nintendo DS",
+        [("ini", os.path.join(FLATPAK, "net.kuribo64.melonDS", "config", "melonDS",
+                              "melonDS.toml"), r"Instance\d+\.(Joystick|Keyboard)")],
+        styles="melonDS", process="melonDS"),
+    Emu("ppsspp", "PPSSPP", "PSP",
+        [("file", os.path.join(FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
+                               "SYSTEM", "controls.ini"))], process="PPSSPPSDL"),
+    Emu("rpcs3", "RPCS3", "PlayStation 3",
+        [("file", os.path.join(CONFIG_HOME, "rpcs3", "input_configs", "global",
+                               "Default.yml"))], process="rpcs3"),
+    Emu("xemu", "xemu", "Xbox",
+        [("ini", os.path.join(FLATPAK, "app.xemu.xemu", "data", "xemu", "xemu", "xemu.toml"),
+          r"input\.bindings")], process="xemu"),
+)}
+
+# RetroArch saves buttons per game itself: Quick Menu > Controls > Manage Remap
+# Files > Save Game Remap File (or Core Remap File for every game of a console).
+RETROARCH_NOTE = ("RetroArch keeps its own layouts per game: in a game, open the Quick Menu "
+                  "(Select + X), then Controls > Manage Remap Files > Save Game Remap File.")
+
+
+def installed(emu):
+    for part in emu.parts:
+        if part[0] == "files":
+            if os.path.isdir(part[1]):
+                return True
+        elif os.path.isfile(part[1]):
+            return True
+    return False
+
+
+# ---- reading and writing the controller part of the settings ------------------------------
+
+SECTION = re.compile(r"^\s*\[([^\]]+)\]\s*$")
+
+
+def ini_sections(text):
+    """[(name or None for the lines before the first, lines)]."""
+    out = [(None, [])]
+    for line in text.splitlines(keepends=True):
+        m = SECTION.match(line)
+        if m and not line.lstrip().startswith("[["):
+            out.append((m.group(1).strip(), [line]))
+        else:
+            out[-1][1].append(line)
+    return out
+
+
+def ini_take(text, pattern):
+    rx = re.compile(rf"^(?:{pattern})$")
+    return "".join("".join(lines) for name, lines in ini_sections(text)
+                   if name is not None and rx.match(name))
+
+
+def ini_put(text, pattern, block):
+    """Those sections replaced by block's, each where it was; one block has and
+    the file does not goes after the last of them."""
+    rx = re.compile(rf"^(?:{pattern})$")
+    wanted = {name: "".join(lines) for name, lines in ini_sections(block) if name is not None}
+    out, last, done = [], None, set()
+    for name, lines in ini_sections(text):
+        if name is not None and rx.match(name):
+            if name in wanted:
+                out.append(wanted[name])
+                done.add(name)
+            last = len(out)
+            continue
+        out.append("".join(lines))
+    rest = "".join(body for name, body in wanted.items() if name not in done)
+    if rest:
+        at = last if last is not None else len(out)
+        if at and out[at - 1] and not out[at - 1].endswith("\n"):
+            out[at - 1] += "\n"
+        out.insert(at, rest)
+    text = "".join(out)
+    return text
+
+
+def _read(path):
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+        return fh.read()
+
+
+def _write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".cc-tmp"
+    with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+        fh.write(text)
+    if os.path.exists(path):
+        shutil.copymode(path, tmp)
+    os.replace(tmp, path)
+
+
+def capture(emu):
+    """The emulator's buttons now: {part id: text}."""
+    out = {}
+    for i, part in enumerate(emu.parts):
+        kind = part[0]
+        try:
+            if kind == "file":
+                out[f"{i}"] = _read(part[1])
+            elif kind == "files":
+                for name in sorted(os.listdir(part[1])):
+                    if re.fullmatch(part[2], name):
+                        out[f"{i}/{name}"] = _read(os.path.join(part[1], name))
+            elif kind == "ini":
+                out[f"{i}"] = ini_take(_read(part[1]), part[2])
+            elif kind == "json":
+                data = json.loads(_read(part[1]))
+                # In the file's own order, so putting it back changes nothing.
+                out[f"{i}"] = json.dumps({k: data.get(k) for k in part[2]}, indent=2)
+        except (OSError, ValueError):
+            continue
+    return out
+
+
+def apply(emu, parts):
+    """Put a layout's buttons in the emulator's settings, and nothing else."""
+    for pid, text in sorted(parts.items()):
+        i, _, name = pid.partition("/")
+        part = emu.parts[int(i)]
+        kind = part[0]
+        if kind == "file":
+            _write(part[1], text)
+        elif kind == "files":
+            _write(os.path.join(part[1], name), text)
+        elif kind == "ini":
+            try:
+                live = _read(part[1])
+            except FileNotFoundError:
+                live = ""
+            _write(part[1], ini_put(live, part[2], text))
+        elif kind == "json":
+            data = json.loads(_read(part[1]))
+            data.update(json.loads(text))
+            _write(part[1], json.dumps(data, indent=2) + "\n")
+
+
+def fingerprint(parts):
+    return hashlib.sha1(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+# ---- saved layouts ----------------------------------------------------------------------
+
+def safe(name):
+    return re.sub(r"[\x00-\x1f/\\:*?\"<>|]", "_", name).strip(" .") or "_"
+
+
+def layout_dir(emu_key, name):
+    return os.path.join(STATE_DIR, emu_key, safe(name))
+
+
+def _metas(base, emu_key):
+    """{folder name: layout.json contents}, deleted ones included."""
+    out = {}
+    for meta in sorted(glob.glob(os.path.join(base, emu_key, "*", "layout.json"))):
+        try:
+            with open(meta) as fh:
+                data = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(data, dict) and data.get("name"):
+            out[os.path.basename(os.path.dirname(meta))] = data
+    return out
+
+
+def layouts(emu_key):
+    """[{name, parts, saved}] by name."""
+    out = [d for d in _metas(STATE_DIR, emu_key).values()
+           if not d.get("deleted") and isinstance(d.get("parts"), dict)]
+    return sorted(out, key=lambda d: d["name"].lower())
+
+
+def find_layout(emu_key, name):
+    for item in layouts(emu_key):
+        if item["name"].lower() == (name or "").lower():
+            return item
+    return None
+
+
+def store(emu_key, name, parts):
+    folder = layout_dir(emu_key, name)
+    os.makedirs(folder, exist_ok=True)
+    _write(os.path.join(folder, "layout.json"),
+           json.dumps({"name": name, "parts": parts, "saved": time.time()}, indent=1))
+
+
+def remove_layout(emu_key, name):
+    # A marker, not nothing: the NAS and other PCs learn it was deleted,
+    # instead of handing it back.
+    _write(os.path.join(layout_dir(emu_key, name), "layout.json"),
+           json.dumps({"name": name, "deleted": time.time()}))
+    games = load_choices()
+    for gid in list(games):
+        if games[gid].get(emu_key, "").lower() == name.lower():
+            del games[gid][emu_key]
+            if not games[gid]:
+                del games[gid]
+    save_choices(games)
+
+
+def in_use(emu):
+    """The saved layout the emulator has now, or None (buttons not saved)."""
+    now = fingerprint(capture(emu))
+    for item in layouts(emu.key):
+        if fingerprint(item["parts"]) == now:
+            return item["name"]
+    return None
+
+
+# Which game uses which layout: {game id: {emulator: layout name}}.
+CHOICES = os.path.join(STATE_DIR, "games.json")
+
+
+def load_choices():
+    try:
+        with open(CHOICES) as fh:
+            data = json.load(fh)
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def save_choices(data):
+    os.makedirs(STATE_DIR, exist_ok=True)
+    _write(CHOICES, json.dumps(data, indent=1, sort_keys=True))
+    _write(CHOICES + ".changed", str(time.time()))
+
+
+# A game set to the buttons every game uses: asked, so not asked again.
+EVERY_GAME = "*"
+
+
+def game_choice_made(game_id, emu_key):
+    return emu_key in load_choices().get(game_id, {})
+
+
+def game_layout(game_id, emu_key):
+    name = load_choices().get(game_id, {}).get(emu_key)
+    return name if name and find_layout(emu_key, name) else None
+
+
+def set_game_layout(game_id, emu_key, name):
+    data = load_choices()
+    if name:
+        data.setdefault(game_id, {})[emu_key] = name
+    else:
+        data.get(game_id, {}).pop(emu_key, None)
+        if game_id in data and not data[game_id]:
+            del data[game_id]
+    save_choices(data)
+
+
+# ---- on the NAS ------------------------------------------------------------------------
+# Layouts and which game uses which go to the NAS beside the players' saves,
+# so every PC has them. Each copy carries when it was saved (or deleted): the
+# newer one wins, both ways.
+
+def nas_folder():
+    """<players' saves>/_controllers, or "" with no NAS game library set."""
+    try:
+        here = os.path.dirname(os.path.realpath(__file__))
+        loader = importlib.machinery.SourceFileLoader(
+            "cc_games_for_controllers", os.path.join(here, f"{NAME}-games"))
+        games = importlib.util.module_from_spec(
+            importlib.util.spec_from_loader(loader.name, loader))
+        loader.exec_module(games)
+        root = games.saves_root()
+    except Exception:  # noqa: BLE001 -- no library, no NAS copy
+        return ""
+    return os.path.join(root, "_controllers") if root else ""
+
+
+def _stamp(meta):
+    return max(float(meta.get("saved") or 0), float(meta.get("deleted") or 0))
+
+
+def _copy_meta(src_base, dst_base, emu_key, folder):
+    src = os.path.join(src_base, emu_key, folder, "layout.json")
+    _write(os.path.join(dst_base, emu_key, folder, "layout.json"), _read(src))
+
+
+def sync(nas=None):
+    """Bring this PC and the NAS in step. Returns (down, up) counts, or None
+    when there is no NAS folder to sync with."""
+    nas = nas if nas is not None else nas_folder()
+    if not nas or not os.path.isdir(os.path.dirname(nas.rstrip("/")) or nas):
+        return None
+    down = up = 0
+    emus = set(EMULATORS)
+    for base in (STATE_DIR, nas):
+        try:
+            emus |= {d for d in os.listdir(base) if os.path.isdir(os.path.join(base, d))}
+        except OSError:
+            pass
+    for emu_key in sorted(emus):
+        here, there = _metas(STATE_DIR, emu_key), _metas(nas, emu_key)
+        for folder in sorted(set(here) | set(there)):
+            a, b = here.get(folder), there.get(folder)
+            if b is not None and (a is None or _stamp(b) > _stamp(a)):
+                _copy_meta(nas, STATE_DIR, emu_key, folder)
+                down += 1
+            elif a is not None and (b is None or _stamp(a) > _stamp(b)):
+                _copy_meta(STATE_DIR, nas, emu_key, folder)
+                up += 1
+
+    def changed(base):
+        try:
+            return float(_read(os.path.join(base, "games.json.changed")))
+        except (OSError, ValueError):
+            return 0.0
+    mine, theirs = changed(STATE_DIR), changed(nas)
+    if theirs > mine and os.path.isfile(os.path.join(nas, "games.json")):
+        for name in ("games.json", "games.json.changed"):
+            _write(os.path.join(STATE_DIR, name), _read(os.path.join(nas, name)))
+        down += 1
+    elif mine > theirs and os.path.isfile(CHOICES):
+        for name in ("games.json", "games.json.changed"):
+            _write(os.path.join(nas, name), _read(os.path.join(STATE_DIR, name)))
+        up += 1
+    return down, up
+
+
+# ---- EmuDeck's AutoMap ---------------------------------------------------------------
+
+def _emudeck_settings_files():
+    return (os.path.join(EMUDECK_DIR, "settings.sh"), os.path.join(HOME, "emudeck", "settings.sh"))
+
+
+def automap(emu):
+    """True, False, or None when EmuDeck has no AutoMap for it."""
+    if not emu.automap:
+        return None
+    for path in _emudeck_settings_files():
+        try:
+            m = re.search(rf"^{emu.automap[0]}=(\S*)", _read(path), re.MULTILINE)
+        except OSError:
+            continue
+        if m:
+            return m.group(1).strip("\"'") != "false"
+    return None
+
+
+def set_automap(emu, on):
+    """In settings.sh, which EmuDeck's launchers read, and settings.json, from
+    which the EmuDeck app writes settings.sh again."""
+    if not emu.automap:
+        return False
+    sh_key, json_key = emu.automap
+    value = "true" if on else "false"
+    changed = False
+    for path in _emudeck_settings_files():
+        if os.path.islink(path) or not os.path.isfile(path):
+            continue
+        text = _read(path)
+        new, n = re.subn(rf"^{sh_key}=.*$", f"{sh_key}={value}", text, flags=re.MULTILINE)
+        if n == 0:
+            new = text + ("" if text.endswith("\n") else "\n") + f"{sh_key}={value}\n"
+        if new != text:
+            _write(path, new)
+            changed = True
+    path = os.path.join(EMUDECK_DIR, "settings.json")
+    try:
+        data = json.loads(_read(path))
+        if isinstance(data.get("automap"), dict) and data["automap"].get(json_key) != on:
+            data["automap"][json_key] = on
+            _write(path, json.dumps(data, indent=2))
+            changed = True
+    except (OSError, ValueError):
+        pass
+    return changed
+
+
+# ---- the emulator running ----------------------------------------------------------------
+
+def running(emu, proc="/proc"):
+    """An emulator writes its settings as it closes: a layout put in place
+    while it runs would be lost."""
+    want = emu.process.lower()[:15]
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "comm")) as fh:
+                if fh.read().strip().lower() == want:
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+# ---- the operations the screens and commands share -----------------------------------------
+
+class LayoutError(Exception):
+    pass
+
+
+def emulator(key):
+    emu = EMULATORS.get(key)
+    if not emu:
+        raise LayoutError(f"no emulator {key!r}: {', '.join(sorted(EMULATORS))}")
+    return emu
+
+
+def save_current(emu, name):
+    """The emulator's buttons now, as a layout. Switches AutoMap off for it,
+    or EmuDeck puts its own buttons back the next time it starts."""
+    name = name.strip()
+    if not name:
+        raise LayoutError("a layout needs a name")
+    parts = capture(emu)
+    if not parts:
+        raise LayoutError(f"{emu.name}'s controller settings were not found; "
+                          f"open {emu.name} once first")
+    store(emu.key, name, parts)
+    notes = []
+    if automap(emu):
+        set_automap(emu, False)
+        notes.append(f"EmuDeck's AutoMap is off for {emu.name}, so it no longer puts its own "
+                     "buttons back.")
+    return notes
+
+
+def use_for_every_game(emu, name):
+    """That layout in the emulator's settings. Buttons that were not saved are
+    kept as "Previous buttons" first, so nothing is lost."""
+    item = find_layout(emu.key, name)
+    if not item:
+        raise LayoutError(f"no layout {name!r} for {emu.name}")
+    if running(emu):
+        raise LayoutError(f"{emu.name} is open; close it first")
+    if in_use(emu) is None and capture(emu):
+        store(emu.key, "Previous buttons", capture(emu))
+    apply(emu, item["parts"])
+    if automap(emu):
+        set_automap(emu, False)
+
+
+def before_game(emu_key, game_id):
+    """A game's own layout put in place; returns what to hand after_game, or None."""
+    emu = EMULATORS.get(emu_key)
+    if not emu:
+        return None
+    name = game_layout(game_id, emu_key)
+    if not name:
+        return None
+    item = find_layout(emu_key, name)
+    now = capture(emu)
+    if fingerprint(now) == fingerprint(item["parts"]):
+        return None
+    apply(emu, item["parts"])
+    return {"emu": emu_key, "name": name, "restore": now, "applied": fingerprint(item["parts"])}
+
+
+def after_game(token):
+    """What was there before put back. A change made to the buttons in the
+    emulator while the game ran belongs to the game's layout, and is kept there."""
+    if not token:
+        return None
+    emu = EMULATORS[token["emu"]]
+    now = capture(emu)
+    kept = None
+    if now and fingerprint(now) != token["applied"]:
+        store(emu.key, token["name"], now)
+        kept = token["name"]
+    apply(emu, token["restore"])
+    return kept
+
+
+def ready_made(emu, style):
+    """EmuDeck's own button positions for this emulator, saved as a layout. The
+    emulator's buttons now are put back afterwards: picking it is up to you."""
+    if not emu.styles:
+        raise LayoutError(f"EmuDeck has no ready-made layouts for {emu.name}")
+    func = {"xbox": "setABXYstyle", "nintendo": "setBAYXstyle"}.get(style)
+    if not func:
+        raise LayoutError("style is xbox or nintendo")
+    if running(emu):
+        raise LayoutError(f"{emu.name} is open; close it first")
+    functions = os.path.join(EMUDECK_DIR, "backend", "functions", "all.sh")
+    if not os.path.isfile(functions):
+        raise LayoutError("EmuDeck is not installed")
+    before = capture(emu)
+    rc = subprocess.run(["bash", "-c", f'. "$1" >/dev/null 2>&1; {emu.styles}_{func}',
+                         "bash", functions], stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL, timeout=120).returncode
+    made = capture(emu)
+    apply(emu, before)
+    if rc != 0 or not made:
+        raise LayoutError(f"EmuDeck could not make the layout for {emu.name}")
+    name = "Xbox positions (A at the bottom)" if style == "xbox" else \
+        "Nintendo positions (A on the right)"
+    store(emu.key, name, made)
+    return name
+
+
+# ---- commands ------------------------------------------------------------------------------
+
+def cmd_list(args):
+    _sync_quietly()
+    keys = [args.emulator] if args.emulator else sorted(EMULATORS)
+    for key in keys:
+        emu = emulator(key)
+        if not args.emulator and not installed(emu):
+            continue
+        current = in_use(emu)
+        state = automap(emu)
+        extra = "" if state is None else f"   (EmuDeck AutoMap {'on' if state else 'off'})"
+        say(f"{emu.name} ({emu.plays}){extra}")
+        for item in layouts(key):
+            mark = "  ← every game" if item["name"] == current else ""
+            say(f"    {item['name']}{mark}")
+        if current is None:
+            say("    (its buttons now are not saved as a layout)")
+    say()
+    say(RETROARCH_NOTE)
+    return 0
+
+
+def _run(func, *a):
+    try:
+        out = func(*a)
+    except LayoutError as exc:
+        warn(str(exc))
+        return 1
+    for line in out or []:
+        say(line)
+    _sync_quietly()
+    return 0
+
+
+def _sync_quietly():
+    try:
+        sync()
+    except OSError as exc:
+        warn(f"the NAS copy of the layouts was not updated: {exc}")
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog="cachy-console-controllers",
+                                 description="Button layouts for EmuDeck's emulators")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("list")
+    p.add_argument("emulator", nargs="?")
+    p.set_defaults(func=cmd_list)
+    p = sub.add_parser("save")
+    p.add_argument("emulator")
+    p.add_argument("name")
+    p.set_defaults(func=lambda a: _run(lambda: save_current(emulator(a.emulator), a.name)))
+    p = sub.add_parser("use")
+    p.add_argument("emulator")
+    p.add_argument("name")
+    p.set_defaults(func=lambda a: _run(lambda: use_for_every_game(emulator(a.emulator), a.name)))
+    p = sub.add_parser("delete")
+    p.add_argument("emulator")
+    p.add_argument("name")
+    p.set_defaults(func=lambda a: _run(lambda: remove_layout(emulator(a.emulator).key, a.name)))
+    p = sub.add_parser("game")
+    p.add_argument("game")
+    p.add_argument("emulator")
+    p.add_argument("name", nargs="?")
+    p.add_argument("--clear", action="store_true")
+    p.set_defaults(func=cmd_game)
+    p = sub.add_parser("ready")
+    p.add_argument("emulator")
+    p.add_argument("style", choices=("xbox", "nintendo"))
+    p.set_defaults(func=lambda a: _run(lambda: [
+        f"Saved as {ready_made(emulator(a.emulator), a.style)!r}"]))
+    p = sub.add_parser("sync", help="layouts to and from the NAS")
+    p.set_defaults(func=cmd_sync)
+    p = sub.add_parser("automap")
+    p.add_argument("emulator")
+    p.add_argument("state", choices=("on", "off"))
+    p.set_defaults(func=lambda a: _run(lambda: set_automap(emulator(a.emulator),
+                                                           a.state == "on") and None))
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+def cmd_sync(args):
+    result = sync()
+    if result is None:
+        say("No NAS game library set, so layouts stay on this PC.")
+        return 0
+    say(f"Layouts: {result[0]} from the NAS, {result[1]} to it.")
+    return 0
+
+
+def cmd_game(args):
+    try:
+        emu = emulator(args.emulator)
+    except LayoutError as exc:
+        warn(str(exc))
+        return 1
+    if args.clear or not args.name:
+        if args.clear:
+            set_game_layout(args.game, emu.key, None)
+        say(game_layout(args.game, emu.key) or "the layout every game uses")
+        return 0
+    if not find_layout(emu.key, args.name):
+        warn(f"no layout {args.name!r} for {emu.name}")
+        return 1
+    set_game_layout(args.game, emu.key, args.name)
+    _sync_quietly()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

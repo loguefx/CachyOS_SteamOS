@@ -37,6 +37,19 @@ def cli(home, *args, wrapper=WRAPPER, env_extra=None):
            if not k.startswith(("XDG_CONFIG", "CACHY_CONSOLE"))}
     env.update(HOME=home, XDG_CONFIG_HOME=os.path.join(home, ".config"))
     env.update(env_extra or {})
+    # Never the real systemctl: first-run hands variables to the user's systemd
+    # manager, and a test's fake WAYLAND_DISPLAY landing in the real one left
+    # every console-mode session after it seeing no screens at all. The stub
+    # only writes down what it was asked.
+    stub = os.path.join(home, ".stub-bin")
+    os.makedirs(stub, exist_ok=True)
+    with open(os.path.join(stub, "systemctl"), "w") as fh:
+        fh.write('#!/bin/sh\necho "$*" >> "%s"\n'
+                 '[ "$*" = "--user show-environment" ] && [ -f "%s" ] && cat "%s" && exit 0\n'
+                 'exit 1\n' % (os.path.join(home, "systemctl.log"),
+                                os.path.join(home, "sd-env"), os.path.join(home, "sd-env")))
+    os.chmod(os.path.join(stub, "systemctl"), 0o755)
+    env["PATH"] = stub + os.pathsep + env.get("PATH", "")
     return subprocess.run([sys.executable, wrapper, *args], env=env,
                           stdin=subprocess.DEVNULL, capture_output=True,
                           text=True, timeout=300)
@@ -166,10 +179,39 @@ with tempfile.TemporaryDirectory() as home:
         fh.write("DISPLAY=HDMI-A-1\n")
     res = cli(home, "first-run", "--terminal", "--no-tiles",
               env_extra={"WAYLAND_DISPLAY": "wayland-test",
+                         # No compositor here at all, so there is nothing live
+                         # to repair the dead name to.
+                         "XDG_RUNTIME_DIR": home,
                          "PATH": os.path.join(home, "nothing") + ":/usr/bin:/bin"})
     check("--terminal stays in the terminal",
           ("setup guide" in res.stdout, "display already saved: HDMI-A-1" in res.stdout),
           (False, True))
+    try:
+        with open(os.path.join(home, "systemctl.log")) as fh:
+            asked = fh.read()
+    except OSError:
+        asked = ""
+    check("a WAYLAND_DISPLAY with no socket behind it is never handed to the services",
+          ("import-environment" in asked, "WAYLAND_DISPLAY" in asked), (True, False))
+    check("and the user's real systemd manager is never touched by the tests",
+          os.popen("systemctl --user show-environment 2>/dev/null").read().count(
+              "WAYLAND_DISPLAY=wayland-test"), 0)
+print()
+print("status and the services' environment:")
+with tempfile.TemporaryDirectory() as home:
+    os.makedirs(os.path.join(home, ".config", "cachy-console"))
+    with open(os.path.join(home, ".config", "cachy-console", "config"), "w") as fh:
+        fh.write("DISPLAY=HDMI-A-1\n")
+    with open(os.path.join(home, "sd-env"), "w") as fh:
+        fh.write("DISPLAY=:0\nXAUTHORITY=/run/user/1000/xauth\nWAYLAND_DISPLAY=wayland-test\n")
+    res = cli(home, "status", env_extra={"XDG_RUNTIME_DIR": home})
+    check("a WAYLAND_DISPLAY the services have that does not exist is called broken, with the fix",
+          ("service environment  BROKEN" in res.stdout,
+           "systemctl --user set-environment WAYLAND_DISPLAY=" in res.stdout), (True, True))
+    open(os.path.join(home, "wayland-test"), "w").close()
+    res = cli(home, "status", env_extra={"XDG_RUNTIME_DIR": home})
+    check("and one whose socket is there is fine", "service environment  ok" in res.stdout, True)
+
 with open(os.path.join(ROOT, "share", "applications",
                        "cachy-console-settings.desktop")) as fh:
     check("the app-menu entry offers the setup guide",

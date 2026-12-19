@@ -191,6 +191,34 @@ ALL_SETTINGS = (
         Setting("SCREEN_PJLINK_PASSWORD", "text", "PJLink password", "",
                 hint="Only if the projector has one set."),
         Setting("SCREEN_WAKE_WAIT", "text", "Seconds to wait for it to warm up", "60"),
+        Setting("SCREEN_WAIT_WARM", "bool",
+                "Start Big Picture only once the TV has finished starting", "on",
+                hint="A TV or projector connects its HDMI before its picture is ready, "
+                     "and a projector's lamp takes a minute or more to warm up. When "
+                     "console mode turned it on, it asks the screen (HDMI-CEC, PJLink) "
+                     "and watches the smart plug's power reading, and Big Picture "
+                     "opens once it is ready. The desktop is left alone meanwhile."),
+        Setting("SCREEN_WARM_WAIT", "text", "Longest to wait for it (seconds)", "150"),
+    )),
+    ("tv", "Home Assistant smart plug", (
+        Setting("SCREEN_HA_TOKEN", "text", "Home Assistant access token", "",
+                hint="In Home Assistant: click your name (bottom left), Security tab, "
+                     "Long-lived access tokens, Create token. Paste it here and your "
+                     "smart plugs are listed below."),
+        Setting("SCREEN_HA_ENTITY", "text", "Smart plug the TV is plugged into", "",
+                hint="Only smart plugs and switches that power a device are listed: "
+                     "no sensors, helpers or a plug's own settings. Set the projector "
+                     "to power up when it gets power (Optoma: Direct Power On), or also "
+                     "use HDMI-CEC or PJLink above to turn it on once the plug is."),
+        Setting("SCREEN_HA_URL", "text", "Home Assistant's address", "",
+                hint="Leave empty to find it on the network, or e.g. "
+                     "http://homeassistant.local:8123"),
+        Setting("SCREEN_HA_OFF_DELAY", "text", "Seconds before the plug is switched off", "120",
+                hint="After leaving console mode. Lets a projector's fan cool the lamp "
+                     "before its power is cut; 0 switches it off straight away."),
+        Setting("SCREEN_HA_SETTLE", "text", "Seconds to let it start from the plug", "8",
+                hint="Once the plug is on, how long to wait for a projector that powers "
+                     "up by itself before turning it on with HDMI-CEC or PJLink."),
     )),
     ("steam", "Steam and the Steam button", (
         Setting("STEAM_BUTTON", "bool", "Pressing the Steam button twice opens console mode",
@@ -226,7 +254,9 @@ ALL_SETTINGS = (
         Setting("IGNORE_CONTROLLERS", "text", "Not gamepads (USB ids)", "",
                 hint="e.g. 0x31e3/0x1400, comma separated. See: cachy-console controllers"),
         Setting("MOUSE_LAYOUT_APPS", "text", "Apps with a trackpad mouse layout",
-                "Discord, Spotify", hint="Empty turns this off."),
+                "Discord, Spotify, EmulationStationDE:gamepad",
+                hint="Name:gamepad keeps the gamepad and makes the right trackpad a "
+                     "pointer (ES-DE and its emulators). Empty turns this off."),
     )),
     ("audio", "Sound", (
         Setting("AUDIO_FOCUS", "bool", "Only the game you are looking at is audible", "on",
@@ -240,12 +270,63 @@ ALL_SETTINGS = (
         Setting("EXTRA_GAMESCOPE_ARGS", "text", "Extra gamescope arguments", "",
                 hint="Passed straight to gamescope, e.g. --hdr-itm-enabled"),
     )),
+    ("emulators", "EmuDeck", (
+        Setting("EMUDECK", "bool", "Use EmuDeck's emulators in console mode", "on",
+                hint="Its emulators and ES-DE appear in Big Picture's \"Emulation\" "
+                     "collection. Set it up with: cachy-console emudeck install"),
+        Setting("EMUDECK_UPDATE_GAMES", "bool", "Add new ROMs to Steam when console mode starts",
+                "on", hint="Runs Steam ROM Manager while Steam is closed, and only when "
+                           "the ROM folders changed, so a normal start does not wait."),
+    )),
+    ("emulators", "Your NAS", (
+        Setting("EMUDECK_ROMS_FROM", "text", "Copy ROMs from this NAS folder", "",
+                hint="A mounted folder laid out like ~/Emulation/roms, e.g. /mnt/nas/roms. "
+                     "New ROMs are copied to the PC after each session, so games load "
+                     "from a local disk. Nothing is ever deleted on either side."),
+        Setting("EMUDECK_SAVES_TO", "text", "Keep emulator saves on this NAS folder", "",
+                hint="Your local cloud save, e.g. /mnt/nas/saves. Saves go there when "
+                     "you finish playing and newer ones come back when you start. Any "
+                     "save that gets replaced is kept, dated: cachy-console emudeck history"),
+    )),
+    ("emulators", "NAS game library", (
+        Setting("GAMES_LIBRARY", "text", "Games folders on the NAS", "",
+                hint="A mounted NAS folder with your games, sorted into folders by system "
+                     "(e.g. /mnt/nas/Game_Roms with Nintendo/n64, PlayStation 1…). Browse "
+                     "and install them from the Game Library tile in Big Picture. Several "
+                     "folders (another drive, another share) go in separated by ; — "
+                     "Connect below adds a share's folder for you."),
+        Setting("GAMES_AFTER_PLAY", "choice", "After playing", "keep",
+                (("keep", "Keep the game on this PC until I delete it"),
+                 ("remove", "Remove it, and copy it again next time")),
+                hint="Each game can be switched with Ⓨ on its Play screen. A game whose "
+                     "save has not reached the NAS yet is never removed."),
+        Setting("GAMES_SAVES", "text", "Players' saves on the NAS", "",
+                hint="Empty: a saves/cachy-console folder inside the games folder. One "
+                     "folder per player, and per game; replaced saves are kept, dated."),
+        Setting("GAMES_CACHE", "text", "Copy games to", "",
+                hint="A folder on a fast local disk. Empty: ~/Emulation/nas-games"),
+        Setting("GAMES_FOLDERS", "text", "Folder names it does not recognise", "",
+                hint="Which system a folder is, e.g. My Arcade=mame, Old Sega=genesis. "
+                     "Folders named after a system (SNES, Wii, PlayStation 2, GameBoy "
+                     "Advance…) are found on their own."),
+        Setting("GAMES_IN_STEAM", "bool", "Keep the Game Library's tiles in Steam",
+                "on", hint="The Game Library tile, and a tile for each game installed on "
+                           "this PC, in the Emulation collection."),
+        Setting("GAMES_ART_ONLINE", "bool", "Box art from libretro when the NAS has none",
+                "on", hint="Covers, title screens and logos from libretro's free thumbnail "
+                           "collection, found by the game's file name. Pictures on the NAS "
+                           "(cover.png, hero.png, logo.png) always come first."),
+        Setting("GAMES_IN_ESDE", "bool", "Show the NAS library in ES-DE", "on",
+                hint="A \"NAS Game Library\" system in ES-DE: pick a game to copy it to "
+                     "this PC with your save and play it."),
+    )),
 )
 
 
 # The window's tabs, in order. Each group of settings above names its tab.
 TABS = (("video", "Video"), ("audio", "Audio"), ("controllers", "Controllers"),
-        ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"))
+        ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"),
+        ("emulators", "Emulators"))
 
 
 def groups_for(tab):
@@ -314,6 +395,16 @@ def save_all(values):
         except (OSError, subprocess.TimeoutExpired):
             pass
     return " Other settings saved; they apply the next time console mode starts."
+
+
+def save_ha_token(token):
+    """Save the Home Assistant access token by itself. Returns what to say."""
+    token = clean_text(token).replace(" ", "")
+    ccd.update_config({"SCREEN_HA_TOKEN": token})
+    if not token:
+        return "Home Assistant token removed."
+    return ("Home Assistant token saved, readable only by you. It is kept through "
+            "updates and reinstalls. Now pick the smart plug below and Save.")
 
 
 def save_perf(fps, upscale, overlay):
@@ -650,6 +741,43 @@ def run_gtk():
     gi.require_version("Gio", "2.0")
     from gi.repository import Gio, GLib, Gtk
 
+    class DevicePicker(Gtk.ComboBoxText):
+        """Home Assistant's smart plugs, by name and room. Reads and writes the
+        entity id with get_text/set_text, like the text box it stands in for."""
+
+        NONE = "-"
+
+        def __init__(self):
+            super().__init__()
+            self.value = ""
+            self.rows = []
+            self.connect("changed", self._changed)
+            self.fill([])
+
+        def _changed(self, _combo):
+            active = self.get_active_id()
+            if active is not None:
+                self.value = "" if active == self.NONE else active
+
+        def fill(self, rows):
+            keep = self.value
+            self.rows = rows
+            self.remove_all()
+            self.append(self.NONE, "None (don't use a smart plug)")
+            for row in rows:
+                self.append(row["entity"], ccd.ha_device_label(row))
+            if keep and keep not in {r["entity"] for r in rows}:
+                self.append(keep, f"{keep} (saved; not found in Home Assistant now)")
+            self.value = keep
+            self.set_active_id(keep or self.NONE)
+
+        def set_text(self, value):
+            self.value = (value or "").strip()
+            self.fill(self.rows)
+
+        def get_text(self):
+            return self.value
+
     class Window(Gtk.ApplicationWindow):
         def __init__(self, app):
             super().__init__(application=app, title=APP_NAME)
@@ -730,6 +858,7 @@ def run_gtk():
                 self._privilege_row(page, *spec)
 
             self._settings(pages["tv"], "tv")
+            self._settings(pages["emulators"], "emulators")
 
             # Steam: the button, the client, Decky, the couch tiles.
             page = pages["steam"]
@@ -830,6 +959,191 @@ def run_gtk():
 
             button.connect("clicked", clicked)
             refresh()
+
+        def _ha_token_row(self, box, entry):
+            """Show / Save token, under the token box.
+
+            Saved on its own, straight away: the window's Save waits for a
+            display to be picked, and a pasted token should not wait on that."""
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            show = Gtk.CheckButton(label="Show")
+            show.connect("toggled", lambda b: entry.set_visibility(b.get_active()))
+            button = Gtk.Button(label="Save token")
+            button.get_style_context().add_class("suggested-action")
+            row.pack_end(button, False, False, 0)
+            row.pack_end(show, False, False, 0)
+            box.pack_start(row, False, False, 0)
+
+            def clicked(_button):
+                self.status.set_text(save_ha_token(entry.get_text()))
+                entry.set_text(load_all()["SCREEN_HA_TOKEN"])
+
+            button.connect("clicked", clicked)
+            entry.connect("activate", clicked)
+
+        def _nas_row(self, box, library_entry):
+            """Under "Games on the NAS": connect a share, with its login if it
+            needs one. One password prompt (polkit) sets up the mount; the
+            NAS login is kept in a file only root can read, and the share's
+            games folder is added to the library list above."""
+            import threading
+            frame = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            frame.set_margin_start(12)
+            title = Gtk.Label(xalign=0)
+            title.set_markup("<b>Connect a NAS share</b>")
+            frame.pack_start(title, False, False, 0)
+            address = Gtk.Entry()
+            address.set_placeholder_text("//192.168.1.20/Share  or  smb://nas/Share/Games")
+            user = Gtk.Entry()
+            user.set_placeholder_text("empty if anyone on your network can open it")
+            password = Gtk.Entry()
+            password.set_visibility(False)
+            for text, widget in (("Address", address), ("Username", user),
+                                 ("Password", password)):
+                self._row(frame, text, widget)
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            label = Gtk.Label(xalign=0)
+            label.set_line_wrap(True)
+            label.set_max_width_chars(52)
+            label.get_style_context().add_class("dim-label")
+            button = Gtk.Button(label="Connect")
+            button.get_style_context().add_class("suggested-action")
+            row.pack_start(label, True, True, 0)
+            row.pack_end(button, False, False, 0)
+            frame.pack_start(row, False, False, 0)
+            box.pack_start(frame, False, False, 0)
+            helper = os.path.join(HERE, "cachy-console-games")
+
+            def shares():
+                try:
+                    out = subprocess.run([helper, "nas-list"], capture_output=True, text=True,
+                                         timeout=60).stdout
+                except (OSError, subprocess.TimeoutExpired):
+                    return ""
+                return out.strip()
+
+            def show_shares():
+                text = shares()
+                label.set_text("Connected: " + "; ".join(" ".join(ln.split()[:2])
+                                                        for ln in text.splitlines())
+                               if text and not text.startswith("No NAS") else
+                               "Add a share from your NAS; more can be added later, e.g. "
+                               "when a drive fills up.")
+                return False
+
+            def work(addr, name, secret):
+                argv = [helper, "nas-add", addr]
+                if name:
+                    argv += ["--username", name, "--password-stdin"]
+                try:
+                    res = subprocess.run(argv, input=(secret + "\n") if name else "",
+                                         capture_output=True, text=True, timeout=180)
+                    out = (res.stdout + res.stderr).strip().splitlines()
+                    return res.returncode, out[-3:] if out else []
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    return 1, [str(exc)]
+
+            def done(result):
+                code, lines = result
+                button.set_sensitive(True)
+                text = " ".join(ln.replace("cachy-console-games: ", "") for ln in lines)
+                label.set_text(text or ("Connected." if code == 0 else "Not connected."))
+                if code == 0:
+                    password.set_text("")
+                    library_entry.set_text(load_all().get("GAMES_LIBRARY", ""))
+                return False
+
+            def clicked(_button):
+                addr = address.get_text().strip()
+                if not addr:
+                    label.set_text("Type the share's address first, e.g. //192.168.1.20/Share")
+                    return
+                button.set_sensitive(False)
+                label.set_text("Connecting… (asks for your password)")
+                args = (addr, user.get_text().strip(), password.get_text())
+                threading.Thread(target=lambda: GLib.idle_add(done, work(*args)),
+                                 daemon=True).start()
+
+            button.connect("clicked", clicked)
+            password.connect("activate", clicked)
+            threading.Thread(target=lambda: GLib.idle_add(show_shares), daemon=True).start()
+
+        def _ha_devices_row(self, box, picker):
+            """Under the plug list: what was found, and a button to look again.
+
+            The list fills by itself once there is a token (pasted, or saved)."""
+            row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+            label = Gtk.Label()
+            label.set_xalign(0)
+            label.set_line_wrap(True)
+            label.set_max_width_chars(52)
+            label.get_style_context().add_class("dim-label")
+            label.set_text("Paste your Home Assistant access token above to list your "
+                           "smart plugs.")
+            button = Gtk.Button(label="Refresh list")
+            row.pack_start(label, True, True, 0)
+            row.pack_end(button, False, False, 0)
+            box.pack_start(row, False, False, 0)
+            asked = {"n": 0, "timer": 0}
+
+            def entries():
+                return (self.setting_widgets["SCREEN_HA_URL"][1],
+                        self.setting_widgets["SCREEN_HA_TOKEN"][1])
+
+            def work(url, token):
+                config = ccd.read_config()
+                config["SCREEN_HA_URL"], config["SCREEN_HA_TOKEN"] = url, token
+                try:
+                    url = ccd.ha_url(config)
+                    return url, ccd.ha_devices(config, url), ""
+                except ccd.HomeAssistantError as exc:
+                    return url, None, str(exc)
+
+            def load(*_):
+                asked["timer"] = 0
+                url_entry, token_entry = entries()
+                url, token = url_entry.get_text().strip(), token_entry.get_text().strip()
+                if not token:
+                    label.set_text("Paste your Home Assistant access token above to "
+                                   "list your smart plugs.")
+                    return False
+                asked["n"] += 1
+                n = asked["n"]
+                label.set_text("Asking Home Assistant…")
+                button.set_sensitive(False)
+
+                def deliver(result):
+                    if n != asked["n"]:     # an older answer, for an older token
+                        return
+                    button.set_sensitive(True)
+                    url, rows, problem = result
+                    if problem:
+                        label.set_text(problem)
+                        return
+                    if not url_entry.get_text().strip():
+                        asked["filling"] = True     # found, not typed: no new ask
+                        url_entry.set_text(url)
+                        asked["filling"] = False
+                    picker.fill(rows)
+                    label.set_text(
+                        f"{len(rows)} smart plug{'s' if len(rows) != 1 else ''} and "
+                        f"switches on Home Assistant at {url}. Pick one, then Save."
+                        if rows else
+                        f"Home Assistant at {url} has no smart plug or switch that "
+                        "powers a device.")
+                in_background(lambda: work(url, token), deliver, GLib.idle_add)
+                return False
+
+            def soon(*_):
+                # Typing or pasting: ask once it has settled, not per keystroke.
+                if asked.get("filling"):
+                    return
+                if asked["timer"]:
+                    GLib.source_remove(asked["timer"])
+                asked["timer"] = GLib.timeout_add(700, load)
+
+            button.connect("clicked", load)
+            self._ha_watch = soon
 
         def update_hdr_label(self):
             combo = self.setting_widgets["HDR"][1]
@@ -951,13 +1265,29 @@ def run_gtk():
                             widget = Gtk.ComboBoxText()
                             for value, text in s.choices:
                                 widget.append(value, text)
+                        elif s.key == "SCREEN_HA_ENTITY":
+                            widget = DevicePicker()
                         else:
                             widget = Gtk.Entry()
                             widget.set_width_chars(26)
+                            if any(w in s.key for w in ("PASSWORD", "TOKEN")):
+                                widget.set_visibility(False)
                         self._row(box, s.label, widget)
                     if s.hint:
                         widget.set_tooltip_text(s.hint)
                     self.setting_widgets[s.key] = (s, widget)
+                    if s.key == "SCREEN_HA_ENTITY":
+                        self._ha_devices_row(box, widget)
+                    if s.key == "SCREEN_HA_TOKEN":
+                        self._ha_token_row(box, widget)
+                    if s.key == "GAMES_LIBRARY":
+                        self._nas_row(box, widget)
+                # The plug list follows the token and the address as they change.
+                if "SCREEN_HA_TOKEN" in self.setting_widgets and \
+                        not getattr(self, "_ha_watched", False):
+                    self._ha_watched = True
+                    for key in ("SCREEN_HA_TOKEN", "SCREEN_HA_URL"):
+                        self.setting_widgets[key][1].connect("changed", self._ha_watch)
 
         def reload(self):
             for child in list(self.list_box.get_children()):
@@ -976,13 +1306,19 @@ def run_gtk():
                     Gtk.Label(label="No displays detected."), True, True, 0)
                 self.choice = None
             else:
-                group = None
-                self.choice = saved
+                # GTK always shows one button of a group as chosen, the first by
+                # default, and Save writes whichever is chosen. So the group is
+                # led by a button that is never shown: with nothing saved, or a
+                # saved screen not in the list, nothing looks picked and Save
+                # asks for a choice, instead of quietly saving whichever screen
+                # happened to be listed first (the desk monitor, usually).
+                group = Gtk.RadioButton()
+                group.connector = None
+                self.no_choice = group
+                self.choice = None
                 for row in rows:
                     label = f"{row['connector']}  —  {row['model']}  ({row['mode']})"
                     radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
-                    if group is None:
-                        group = radio
                     radio.connector = row["connector"]
                     radio.model = row["model"]
                     if saved and ccd.connectors_match(row["connector"], saved):
@@ -991,22 +1327,28 @@ def run_gtk():
                         self.choice_model = row["model"]
                     radio.connect("toggled", self.on_toggle, row)
                     self.list_box.pack_start(radio, False, False, 0)
-            if not audio_rows:
-                self.audio_box.pack_start(
-                    Gtk.Label(label="No audio devices detected."), True, True, 0)
-            else:
-                group = None
-                for row in audio_rows:
-                    label = f"{row['label']}  ({row['detail']})"
-                    radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
-                    if group is None:
-                        group = radio
-                    radio.audio_id = row["id"]
-                    if saved_audio and row["id"].lower() == saved_audio.lower():
-                        radio.set_active(True)
-                        self.choice_audio = row["id"]
-                    radio.connect("toggled", self.on_audio_toggle, row)
-                    self.audio_box.pack_start(radio, False, False, 0)
+            # As the display list: GTK shows the first button of a group as
+            # chosen, and Save wrote it. A projector in standby has no HDMI
+            # audio, so it was missing and the desk monitor, listed first, got
+            # saved. So: led by a button never shown; following the display is
+            # always offered; a saved output stays listed while it is asleep.
+            really_saved = ccd.saved_audio_device() or ""
+            rows = [{"id": "", "label": "The console display's own audio",
+                     "detail": "follows the display"}] + list(audio_rows)
+            if really_saved and not any(r["id"].lower() == really_saved.lower()
+                                        for r in rows):
+                rows.insert(1, {"id": really_saved, "label": really_saved,
+                                "detail": "not connected right now; used once it wakes"})
+            group = Gtk.RadioButton()
+            for row in rows:
+                label = f"{row['label']}  ({row['detail']})"
+                radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
+                radio.audio_id = row["id"]
+                if row["id"].lower() == really_saved.lower():
+                    radio.set_active(True)
+                    self.choice_audio = row["id"]
+                radio.connect("toggled", self.on_audio_toggle, row)
+                self.audio_box.pack_start(radio, False, False, 0)
 
             # Always offered, so there is a way back to not touching input.
             group = Gtk.RadioButton.new_with_label_from_widget(
@@ -1079,13 +1421,19 @@ def run_gtk():
                 return
             model = self.choice_model
             for child in self.list_box.get_children():
-                if isinstance(child, Gtk.RadioButton) and child.get_active():
+                if isinstance(child, Gtk.RadioButton) and child.get_active() \
+                        and getattr(child, "connector", None):
                     model = getattr(child, "model", model)
                     self.choice = child.connector
-            audio = self.choice_audio
+            if not self.choice:
+                self.stack.set_visible_child_name("video")
+                self.status.set_text("Pick a display first.")
+                return
+            audio = None        # nothing chosen: the saved output is left alone
             for child in self.audio_box.get_children():
-                if isinstance(child, Gtk.RadioButton) and child.get_active():
-                    audio = getattr(child, "audio_id", audio)
+                if isinstance(child, Gtk.RadioButton) and child.get_active() \
+                        and hasattr(child, "audio_id"):
+                    audio = child.audio_id
                     self.choice_audio = audio
             mic = self.choice_input
             for child in self.input_box.get_children():
@@ -1097,7 +1445,7 @@ def run_gtk():
                 if isinstance(child, Gtk.RadioButton) and child.get_active():
                     primary = child.primary
             save_connector(self.choice, model)
-            if audio:
+            if audio is not None:
                 save_audio(audio)
             # Written even when empty: that is how the session default is chosen.
             save_audio_input(mic)
@@ -1216,8 +1564,13 @@ def run_tk():
                         values=[t for _, t in s.choices]))
                 else:
                     v = tk.StringVar()
-                    row(page, s.label, lambda parent, v=v: ttk.Entry(
-                        parent, textvariable=v, width=38))
+                    secret = any(w in s.key for w in ("PASSWORD", "TOKEN"))
+                    row(page, s.label, lambda parent, v=v, secret=secret: ttk.Entry(
+                        parent, textvariable=v, width=38, show="•" if secret else ""))
+                    if s.key == "SCREEN_HA_TOKEN":
+                        ttk.Button(page, text="Save token", command=lambda v=v: (
+                            status.set(save_ha_token(v.get())),
+                            v.set(load_all()["SCREEN_HA_TOKEN"]))).pack(anchor="e", pady=1)
                 variables[s.key] = (s, v)
 
     page = pages["video"]
@@ -1304,6 +1657,7 @@ def run_tk():
         privilege_row(*spec)
 
     settings(pages["tv"], "tv")
+    settings(pages["emulators"], "emulators")
 
     page = pages["steam"]
     settings(page, "steam", skip=("Advanced",))

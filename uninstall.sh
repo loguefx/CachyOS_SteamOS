@@ -36,7 +36,8 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
-            cachy-console-tray cachy-console-guide; do
+            cachy-console-tray cachy-console-guide cachy-console-emudeck \
+            cachy-console-games cachy-console-controllers; do
     if [[ -e "$BIN_DIR/$tool" ]]; then
         rm -f "$BIN_DIR/$tool"
         say "  removed $tool"

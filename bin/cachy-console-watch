@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -784,6 +785,18 @@ class WakeUnlock:
         return None
 
 
+def leave_big_picture(reopen=False):
+    """Ask the desktop Steam client to leave Big Picture (or, reopen, go back
+    into it). Does not wait."""
+    try:
+        url = "steam://open/bigpicture" if reopen else "steam://close/bigpicture"
+        subprocess.Popen(["steam", url], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        log(f"could not ask Steam to leave Big Picture: {exc}")
+
+
 class Session:
     """Starts and tracks the console-mode gamescope session."""
 
@@ -813,6 +826,9 @@ class Session:
         return self.wake()
 
     def _has(self):
+        healed = heal_wayland_display()
+        if healed:
+            log(f"WAYLAND_DISPLAY named a compositor that is gone; using {healed}.")
         try:
             res = subprocess.run(
                 [self.helper, "has", self.display],
@@ -842,12 +858,23 @@ class Session:
         if self.dry_run:
             log(f"would wake {self.display}")
             return False
-        notify("Turning on the TV", f"Console mode is switching {self.display} on.")
+        # The Steam button put the desktop client in Big Picture on the desk's
+        # monitor, and that is what started this. Waking the TV can take a
+        # minute or two (a projector warming its lamp), and Big Picture would
+        # sit on the wrong screen all that time: leave it now, not when console
+        # mode starts.
+        leave_big_picture()
+        notify("Turning on the TV",
+               f"Console mode is switching {self.display} on. Big Picture opens on "
+               "it once it is ready; a projector can take a minute or two.")
         try:
+            # Long enough for a projector to be powered from its plug, show up,
+            # and warm its lamp (SCREEN_WARM_WAIT): two minutes and more.
             res = subprocess.run([self.helper, "screen-wake", self.display],
-                                 capture_output=True, text=True, timeout=120)
+                                 capture_output=True, text=True, timeout=360)
         except (OSError, subprocess.TimeoutExpired):
             log(f"waking {self.display} took too long")
+            leave_big_picture(reopen=True)
             return False
         detail = (res.stdout + res.stderr).strip()
         if detail:
@@ -858,6 +885,9 @@ class Session:
             if line.startswith("cachy-console-display: ") and "PJLink:" not in line:
                 self.wake_error = line[len("cachy-console-display: "):]
                 break
+        # No TV after all: Big Picture goes back where the button put it, as
+        # the message about it says.
+        leave_big_picture(reopen=True)
         return False
 
     def wake_screen(self):
@@ -895,6 +925,19 @@ class Session:
             return False
         return any(line.startswith("SINK ") for line in out.splitlines())
 
+    def last_error(self):
+        """The launcher's own last complaint in the session log, if any: the
+        line that says why a session never came up."""
+        try:
+            with open(self.log_path, errors="replace") as fh:
+                lines = [line.strip() for line in fh if line.strip()]
+        except OSError:
+            return ""
+        for line in reversed(lines):
+            if line.startswith("cachy-console: "):
+                return line[len("cachy-console: "):]
+        return ""
+
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a
         # dead session cannot pin us in GAME forever.
@@ -915,6 +958,14 @@ class Session:
         if not self.display:
             log("no display saved; not starting.")
             return False
+        # The last session's log is kept beside this one: a start that fails
+        # is usually retried at once, and the retry used to overwrite the only
+        # record of why the first one failed.
+        try:
+            if os.path.exists(self.log_path):
+                os.replace(self.log_path, self.log_path + ".1")
+        except OSError:
+            pass
         try:
             out = open(self.log_path, "w")
         except OSError as exc:
@@ -1445,6 +1496,42 @@ def discover(xprop, bpm_re, interval):
         time.sleep(interval)
 
 
+def heal_wayland_display(environ=None, runtime=None):
+    """Point WAYLAND_DISPLAY at the live compositor if it names a dead one.
+
+    Everything console mode asks about screens goes through the compositor
+    WAYLAND_DISPLAY names, and the services take it from systemd's user
+    manager -- where a test, a crashed session or a stray import can leave a
+    socket that no longer exists. Then every session saw no screens at all and
+    refused to start on the TV. A name that works is never touched; a dead one
+    is swapped for the one live wayland-* socket. Returns the new name, or "".
+    """
+    environ = os.environ if environ is None else environ
+    name = environ.get("WAYLAND_DISPLAY", "")
+    if not name:
+        return ""
+    runtime = runtime or environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = name if os.path.isabs(name) else os.path.join(runtime, name)
+    if os.path.exists(path):
+        return ""
+    live = []
+    try:
+        for entry in sorted(os.listdir(runtime)):
+            if not entry.startswith("wayland-") or entry.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(os.path.join(runtime, entry)).st_mode):
+                    live.append(entry)
+            except OSError:
+                pass
+    except OSError:
+        return ""
+    if len(live) != 1:
+        return ""
+    environ["WAYLAND_DISPLAY"] = live[0]
+    return live[0]
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -1690,6 +1777,10 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             elif now() >= deadline:
                 log(f"gamescope did not appear within {args.start_timeout:.0f}s; "
                     f"see {session.log_path}")
+                why = session.last_error() if hasattr(session, "last_error") else ""
+                if why:
+                    log(f"it said: {why}")
+                    announce("Console mode did not start", why)
                 state = IDLE
                 engage_streak = 0
 
@@ -1798,12 +1889,18 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
 
                     starts[:] = [t for t in starts if now() - t < args.start_window]
                     if len(starts) >= args.max_starts:
+                        why = session.last_error() if hasattr(session, "last_error") else ""
                         stand_down("throttled",
                                    f"{len(starts)} sessions started in the last "
-                                   f"{args.start_window:.0f}s; refusing to loop. "
-                                   f"Turn off Steam's 'start in Big Picture' "
-                                   f"setting, then restart this service.",
-                                   headline="Console mode stopped restarting")
+                                   f"{args.start_window:.0f}s, so it is not starting "
+                                   f"another for now"
+                                   + (f". The last one said: {why}" if why else "")
+                                   + f". It tries again once {args.start_window / 60:.0f} "
+                                   f"minutes have passed; the logs are "
+                                   f"{session.log_path} and .1. If Big Picture keeps "
+                                   f"opening by itself, turn off Steam's 'start in "
+                                   f"Big Picture' setting.",
+                                   headline="Console mode stopped retrying")
                         sleep(args.interval * 10)
                         continue
 
