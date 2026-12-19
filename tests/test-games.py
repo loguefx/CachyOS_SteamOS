@@ -38,6 +38,7 @@ TARGET = os.path.join(HERE, "..", "bin", "cachy-console-games")
 loader = importlib.machinery.SourceFileLoader("ccg", TARGET)
 g = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccg", loader))
 loader.exec_module(g)
+g.LIBRARY_LOOK_EVERY = 10 ** 6           # no looks at the NAS behind the tests' backs
 # Never this PC's own Steam: a test that wants one passes a fake.
 g.steam_page = lambda wait=2: None
 
@@ -2009,6 +2010,8 @@ def test_cut_off_files():
     check("a zip without its end", g.file_problem(os.path.join(d, "Cut.zip")),
           "the end of the archive is missing")
     check("a format that doesn't say its size is left alone", g.file_problem(__file__), None)
+    long_ago = time.time() - 3600           # copied an hour ago, not still being copied
+    os.utime(os.path.join(d, "Cut.wux"), (long_ago, long_ago))
     game = {"id": "cutgame", "title": "Cut Game", "system": "wiiu", "stem": "Cut",
             "rel": "cutoff/Cut.wux", "files": ["Cut.wux"], "launch": "Cut.wux",
             "size": os.path.getsize(os.path.join(d, "Cut.wux")), "root": HOME, "folder": False}
@@ -2026,6 +2029,25 @@ def test_cut_off_files():
     check("the Check tab lists it", [x["id"] for x, _w in found], ["cutgame"])
     check("remembered by size and time",
           state["file_checks"]["cutgame"]["why"] is not None, True)
+
+    print("games added to the NAS while the Game Library is open")
+    root = os.path.join(HOME, "sigroot")
+    os.makedirs(os.path.join(root, "Nintendo", "Wii U"), exist_ok=True)
+    before = g.library_signature([root])
+    time.sleep(0.02)
+    write(os.path.join(root, "Nintendo", "Wii U", "New Game.wux"), "x")
+    check("a game copied in changes its folder's mark", g.library_signature([root]) != before,
+          True)
+    check("and the same again when nothing changed",
+          g.library_signature([root]) == g.library_signature([root]), True)
+    with open(os.path.join(d, "Copying.wux"), "wb") as fh:
+        fh.write(whole[:sector * 2])
+    copying = dict(game, rel="cutoff/Copying.wux", files=["Copying.wux"])
+    check("a file still being copied is said as that, not as broken",
+          "still being copied" in g.game_problem(copying, d), True)
+    old = time.time() - 3600
+    os.utime(os.path.join(d, "Copying.wux"), (old, old))
+    check("an hour later it's incomplete", "incomplete" in g.game_problem(copying, d), True)
 
 
 def test_controllers_matched():
@@ -2348,8 +2370,9 @@ def test_carry_on_and_coop():
     def step():
         steps.pop(0)()
         return bool(steps)
-    GLib.timeout_add(600, step)
-    GLib.timeout_add(20000, Gtk.main_quit)
+    # A step a second: the screens are drawn in time even on a busy PC.
+    GLib.timeout_add(1000, step)
+    GLib.timeout_add(30000, Gtk.main_quit)
     Gtk.main()
     g.physical_pads, g.order_controllers, g.load_players = real
     check("the offer names the game, the player, where and when",

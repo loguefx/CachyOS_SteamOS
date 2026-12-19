@@ -1059,6 +1059,28 @@ def one_per_game(games, state=None, cfg=None):
     return shown, others
 
 
+def library_signature(roots=None):
+    """When each folder of the NAS library last changed, two levels down
+    (console folders and the folders in them): a game copied in changes its
+    folder's time. A few dozen quick looks, not a scan."""
+    out = []
+    for root in roots if roots is not None else library_roots():
+        try:
+            out.append((root, os.stat(root).st_mtime_ns))
+            tops = [e for e in os.scandir(root) if e.is_dir() and not e.name.startswith(".")]
+        except OSError:
+            out.append((root, None))
+            continue
+        for e in sorted(tops, key=lambda e: e.name):
+            try:
+                out.append((e.path, e.stat().st_mtime_ns))
+                out += sorted((f.path, f.stat().st_mtime_ns) for f in os.scandir(e.path)
+                              if f.is_dir() and not f.name.startswith("."))
+            except OSError:
+                continue
+    return tuple(out)
+
+
 def read_library():
     return read_json(LIBRARY_CACHE, {}).get("games", [])
 
@@ -1596,6 +1618,13 @@ def game_problem(game, folder):
         for one in paths:
             why = file_problem(one)
             if why:
+                try:
+                    recent = time.time() - os.path.getmtime(one) < 300
+                except OSError:
+                    recent = False
+                if recent:
+                    return (f"{game['title']} is still being copied to the NAS ({why} so "
+                            "far). Try again once the copy has finished.")
                 return (f"{game['title']}: {os.path.basename(one)} is incomplete ({why}). "
                         "It was probably cut off while being copied -- a NAS that filled "
                         "up does this. Copy it to the NAS again.")
@@ -4060,6 +4089,7 @@ def cmd_before_session(args):
 # NAS -- so nothing has to be moved by hand on the desktop. The files hold only
 # the game's id; the games themselves stay on the NAS until played.
 
+LIBRARY_LOOK_EVERY = 60      # seconds between looks for games added to the NAS
 ESDE_SYSTEM = "naslibrary"
 ESDE_EXT = ".nasgame"
 ESDE_MARK = "cachy-console games"
@@ -7944,24 +7974,71 @@ def ui_classes():
                 self.show_grid()
                 threading.Thread(target=self.look_for_carry_on, daemon=True).start()
             threading.Thread(target=self.refresh, daemon=True).start()
+            # Games copied to the NAS while this is open show up by themselves.
+            self.nas_mark = None
+            GLib.timeout_add_seconds(LIBRARY_LOOK_EVERY, self.look_for_new_games)
             threading.Thread(target=self.read_saves, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
             threading.Thread(target=self.tidy_tiles, daemon=True).start()
 
-        def refresh(self):
-            """Read the NAS again in the background; redraw if anything changed."""
+        def look_for_new_games(self):
+            """Every minute: has a folder on the NAS changed? Then read it
+            again. Never more than one look at a time."""
+            if getattr(self, "looking", False):
+                return True
+            self.looking = True
+
+            win = getattr(self, "win", None)
+            if win is None or not win.get_visible():
+                self.looking = False
+                return win is not None          # hidden while a game runs; gone: stop
+
+            def work():
+                try:
+                    done, mark = with_timeout(library_signature, timeout=30)
+                    if done and self.nas_mark is not None and mark != self.nas_mark:
+                        self.refresh(quiet=True)
+                finally:
+                    self.looking = False
+            threading.Thread(target=work, daemon=True).start()
+            return True
+
+        def refresh(self, quiet=False):
+            """Read the NAS again in the background; redraw if anything changed.
+            quiet: only redraw the grid if that's what is on screen (a game's
+            page, a download or a question is never taken away)."""
+            # What the NAS folders looked like before this read: anything copied
+            # in from now on is noticed by the next look.
+            done, mark = with_timeout(library_signature, timeout=30)
+            if done:
+                self.nas_mark = mark
             try:
                 code = cmd_scan(quiet=True)
             except Exception:  # noqa: BLE001
                 code = 1
             games = read_library()
             if games != self.games or (code and not self.games):
+                old = {g["id"] for g in self.games}
                 self.games = games
                 if getattr(self, "asking", False):
                     return                  # drawn once the EmuDeck question is answered
+                if quiet:
+                    new = [g for g in games if g["id"] not in old]
+                    GLib.idle_add(lambda: (self.flow is not None and
+                                           self.show_grid(keep=self.current_id()),
+                                           new and self.note_new(new)) and False)
+                    return
                 GLib.idle_add(self.show_grid if games else lambda: self.message(
                     "No games found", f"Nothing in {', '.join(library_roots())} looked like a game. "
                     "See cachy-console games scan for what was left out.", 1))
+
+        def note_new(self, new):
+            """A word that games were added, where the grid shows it."""
+            label = getattr(self, "status_label", None)
+            if label is not None:
+                names = ", ".join(g["title"] for g in new[:3]) + (" …" if len(new) > 3 else "")
+                label.set_text(f"New on your NAS: {names}")
+            return False
 
         def read_saves(self):
             """Every save on the NAS, for the Saves tab; the tab strip is drawn
@@ -8288,7 +8365,8 @@ def ui_classes():
             strip = Gtk.Box(spacing=8)
             active = None
             for i, (tname, titems) in enumerate(tabs):
-                lab = Gtk.Label(label=f"{tname}  {len(titems)}")
+                # The count in brackets: "PlayStation 6" read as a console.
+                lab = Gtk.Label(label=f"{tname} ({len(titems)})")
                 lab.get_style_context().add_class("tab-on" if i == self.tab else "tab")
                 strip.pack_start(lab, False, False, 0)
                 if i == self.tab:

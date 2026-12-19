@@ -453,6 +453,12 @@ questions. **Not now** opens the library and doesn't offer it again. Name each
 device with `GAMES_DEVICE_NAME` ("Living room TV"); otherwise its computer name
 is used (a Deck's is shown as "Steam Deck").
 
+**New games show up by themselves.** While the Game Library is open it looks at
+the NAS folders every minute (just when each last changed, a few dozen quick
+looks); when one changed, it reads the library again and the new games appear in
+the grid, where you are, with "New on your NAS: …" at the top. A game still being
+copied says so if you try it before the copy has finished.
+
 **ES-DE.** Every game on the NAS is in ES-DE's **NAS Game Library**, a folder per
 console, and each console is also on ES-DE's first page with the theme's own
 picture for it (GameCube, Wii U, …): picking a game there copies it here and
