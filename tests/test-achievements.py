@@ -341,9 +341,9 @@ def test_library_counts():
          "path": ""},
         {"id": "c", "system": "gb", "title": "Not On RetroAchievements", "path": ""}])
     check("matched by the ROM's fingerprint, with your progress", out.get("a"),
-          {"ra": 10, "got": 12, "total": 40})
+          {"ra": 10, "got": 12, "total": 40, "icon": ""})
     check("matched by title when the file can't say", out.get("b"),
-          {"ra": 11, "got": 0, "total": 30})
+          {"ra": 11, "got": 0, "total": 30, "icon": ""})
     check("a game without achievements left out", "c" in out, False)
     check("Game Boy isn't taken for Game Boy Color", a.console_id(acct, "gbc"), 6)
     check("SNES found in a two-name console", a.console_id(acct, "snes"), 3)

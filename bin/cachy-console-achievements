@@ -337,7 +337,8 @@ def library_counts(acct, games):
                 continue
             got, total = progress.get(r.get("ID"), (0, 0))
             out[g["id"]] = {"ra": r.get("ID"), "got": got,
-                            "total": total or int(r.get("NumAchievements") or 0)}
+                            "total": total or int(r.get("NumAchievements") or 0),
+                            "icon": r.get("ImageIcon") or ""}
     return out
 
 

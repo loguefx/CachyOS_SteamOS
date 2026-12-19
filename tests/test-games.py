@@ -2493,7 +2493,8 @@ def test_library_screen_and_achievements():
     _, Store, _ = g.ui_classes()
     first, batch = g.GRID_FIRST, g.GRID_BATCH
     orig_config, orig = g.config, {k: getattr(g.ach, k) for k in (
-        "load_account", "profile", "recent_games", "game_progress", "image")}
+        "load_account", "profile", "recent_games", "game_progress", "image", "library_counts",
+        "status")}
     g.GRID_FIRST, g.GRID_BATCH = 2, 2
     seen = {}
 
@@ -2510,6 +2511,8 @@ def test_library_screen_and_achievements():
         g.config = lambda: {**orig_config(), "RETROACHIEVEMENTS": "on"}
         g.ach.load_account = lambda: {"user": "Player1", "key": "k"}
         g.ach.image = lambda url: ""
+        g.ach.library_counts = lambda acct, games: {}
+        g.ach.status = lambda: {"retroarch": True}
         g.ach.profile = lambda acct: {"User": "Player1", "TotalPoints": 1500}
         g.ach.recent_games = lambda acct: [{"GameID": 9, "Title": "Fake Quest",
                                             "ConsoleName": "SNES", "NumPossibleAchievements": 10,
@@ -2522,6 +2525,19 @@ def test_library_screen_and_achievements():
             {"ID": 2, "Title": "Boss Down", "Description": "Win", "Points": 20,
              "BadgeName": "2"}]}
         seen["tabs on"] = [t[0] for t in st.tabs()]
+        game = st.games[0]
+        st.ra_counts = {game["id"]: {"ra": 9, "got": 1, "total": 2, "icon": ""}}
+        st.open_game(game)
+        labels = []
+
+        def walk(w):
+            if isinstance(w, Gtk.Label):
+                labels.append(w.get_text())
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    walk(c)
+        walk(st.win)
+        seen["entry"] = ("Achievements" in labels, "1 of 2 unlocked" in labels)
 
         def go():
             st.win.show_all()
@@ -2569,8 +2585,10 @@ def test_library_screen_and_achievements():
         g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
         for k, v in orig.items():
             setattr(g.ach, k, v)
-    check("no Achievements tab while it's off, one when on",
-          ("Achievements" in seen["tabs off"], "Achievements" in seen["tabs on"]), (False, True))
+    check("no Achievements tab while it's off, one when on, next to All games",
+          ("Achievements" in seen["tabs off"], seen["tabs on"].index("Achievements")),
+          (False, 2))
+    check("Achievements on each game's page, with its count", seen["entry"], (True, True))
     check("a few cards at once, the rest soon after",
           (seen.get("cards at once"), seen.get("cards later")),
           (min(2, seen.get("all", 0)), seen.get("all")))

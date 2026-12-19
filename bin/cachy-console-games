@@ -7198,6 +7198,9 @@ flowboxchild:selected .cover, flowboxchild:focus .cover {
 .ach-user { font-size: 28px; font-weight: bold; color: #ffffff; }
 .ach-badge { border-radius: 8px; }
 .ach-locked { font-size: 24px; color: #8b949e; }
+row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
+.ach-note { font-size: 18px; color: #ffd25a; background-color: rgba(255, 210, 90, 0.08);
+            border-radius: 10px; padding: 12px 16px; }
 .ach-points { font-size: 22px; font-weight: bold; color: #ffd25a; min-width: 48px; }
 .ach-mastered { font-size: 18px; font-weight: bold; color: #ffd25a; }
 .ach-bar trough { min-height: 8px; border-radius: 4px; }
@@ -8219,7 +8222,8 @@ def ui_classes():
             if report:
                 out.append(("Not recognised", report))
             if achievements_on():
-                out.append(("Achievements", getattr(self, "ach_games", None) or []))
+                # Next to All games, where it's found: not past every console.
+                out.insert(2, ("Achievements", getattr(self, "ach_games", None) or []))
             checks = getattr(self, "checks", None)
             out.append(("Check", [c for c in checks if c["level"] != "ok"]
                         if checks is not None else []))
@@ -8537,10 +8541,14 @@ def ui_classes():
                        f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
             head.pack_start(who, True, True, 0)
             inner.pack_start(head, False, False, 0)
+            if not (prof.get("emulators") or {}).get("retroarch"):
+                self.label("Your emulators aren't earning achievements yet: sign in once in "
+                           "RetroArch (Settings → Achievements). Cachy Console then signs in "
+                           "Dolphin, PCSX2 and PPSSPP for you.", "ach-note", inner)
             if not games:
-                self.label("No games with achievements played yet. Play one in RetroArch, "
-                           "Dolphin, PCSX2, PPSSPP or DuckStation and it shows here.",
-                           "facts", inner)
+                self.label("None of the games on this PC have achievements yet. Every "
+                           "game's page has Achievements, to see a game's list before "
+                           "playing it.", "facts", inner)
             self.list = Gtk.ListBox()
             self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.list.connect("row-activated", lambda lb, row: row.callback())
@@ -8555,9 +8563,10 @@ def ui_classes():
                 text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
                 text.set_valign(Gtk.Align.CENTER)
                 self.label(g.get("Title", ""), "choice", text, wrap=False)
-                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements  ·  "
-                           f"{int(g.get('ScoreAchieved') or 0)} of "
-                           f"{int(g.get('PossibleScore') or 0)} points", "detail", text)
+                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements" +
+                           ("  ·  on this PC, not played yet" if g.get("on_pc") else
+                            f"  ·  {int(g.get('ScoreAchieved') or 0)} of "
+                            f"{int(g.get('PossibleScore') or 0)} points"), "detail", text)
                 bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
                 bar.get_style_context().add_class("ach-bar")
                 text.pack_start(bar, False, False, 0)
@@ -8594,10 +8603,27 @@ def ui_classes():
                 prof = ach.profile(acct)
                 prof["pic_path"] = ach.image(ach.media_url(prof.get("UserPic")))
                 games = ach.recent_games(acct)
+                # Then the games on this PC that have achievements, played or not.
+                state = load_state()
+                here = [x for x in self.games if is_installed(x, state)]
+                counts = ach.library_counts(acct, [
+                    {"id": x["id"], "system": x["system"], "title": x["title"],
+                     "path": local_launch(x)} for x in here])
+                self.ra_counts = {**(getattr(self, "ra_counts", None) or {}), **counts}
+                played = {x.get("GameID") for x in games}
+                for x in here:
+                    c = counts.get(x["id"])
+                    if c and c["ra"] not in played:
+                        games.append({"GameID": c["ra"], "Title": x["title"],
+                                      "ConsoleName": DISPLAY.get(x["system"], x["system"]),
+                                      "NumPossibleAchievements": c["total"],
+                                      "NumAchieved": c["got"], "on_pc": True,
+                                      "ImageIcon": c.get("icon", "")})
                 for g in games:
                     g["icon_path"] = ach.image(ach.media_url(g.get("ImageIcon")))
+                prof["emulators"] = ach.status()
                 err = ""
-            except ach.RAError as exc:
+            except (ach.RAError, OSError) as exc:
                 prof, games, err = None, None, str(exc)
 
             def done():
@@ -8613,9 +8639,41 @@ def ui_classes():
 
         def ach_back(self):
             self.ach_open = None
-            self.show_grid()
+            back, self.ach_return = getattr(self, "ach_return", None), None
+            (back or self.show_grid)()
 
-        def open_achievement_game(self, g):
+        def game_achievements(self, game):
+            """A game's page -> its achievements, played or not."""
+            def opened(c):
+                if not c:
+                    return self.message("No achievements", f"RetroAchievements has no "
+                                        f"achievements for {game['title']}, or knows it by "
+                                        "another name.", 0, self.back_to(game))
+                self.open_achievement_game(
+                    {"GameID": c["ra"], "Title": game["title"],
+                     "ConsoleName": DISPLAY.get(game["system"], game["system"])},
+                    back=self.back_to(game))
+            c = (getattr(self, "ra_counts", None) or {}).get(game["id"])
+            if c:
+                return opened(c)
+            self.page(game["title"], "Finding it on RetroAchievements…", "Ⓑ back")
+            self.handlers["b"] = self.back_to(game)
+            self.finish_page()
+
+            def work():
+                try:
+                    found = ach.library_counts(ach.load_account(), [{
+                        "id": game["id"], "system": game["system"], "title": game["title"],
+                        "path": local_launch(game) if is_installed(game) else ""}])
+                except (ach.RAError, OSError):
+                    found = {}
+                if found:
+                    self.ra_counts = {**(getattr(self, "ra_counts", None) or {}), **found}
+                GLib.idle_add(lambda: opened(found.get(game["id"])) and False)
+            threading.Thread(target=work, daemon=True).start()
+
+        def open_achievement_game(self, g, back=None):
+            self.ach_return = back
             self.ach_open = g
             self.page(g.get("Title", ""), f"{g.get('ConsoleName', '')}  ·  loading achievements…",
                       "Ⓑ back")
@@ -9389,6 +9447,11 @@ def ui_classes():
                               "Dolphin's NetPlay", lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
+            if achievements_on() and game["system"] in ach.RA_SYSTEMS:
+                c = (getattr(self, "ra_counts", None) or {}).get(game["id"])
+                items.append(("Achievements", f"{c['got']} of {c['total']} unlocked" if c
+                              else "This game's achievements on RetroAchievements",
+                              lambda: self.game_achievements(game)))
             key = version_key(game)
             others = [x for x in self.games if x["id"] != game["id"] and version_key(x) == key]
             if others:
