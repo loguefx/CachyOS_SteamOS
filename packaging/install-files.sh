@@ -31,7 +31,7 @@ exec "$(dirname -- "$(readlink -f -- "$0" || echo "$0")")/cachy-console-exit" "$
 EOF
 chmod 755 "$ROOT/bin/projector-exit"
 
-for unit in cachy-console-watch cachy-console-audio; do
+for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
     install -Dm644 "$SRC/systemd/$unit.service" \
         "$DESTDIR/usr/lib/systemd/user/$unit.service"
     sed -i 's|%h/.local/bin|/usr/bin|g' \

@@ -10,6 +10,7 @@ console mode is already running, and is kept until you pick a different output.
 
 import importlib.machinery
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -278,47 +279,55 @@ ALL_SETTINGS = (
                 "on", hint="Runs Steam ROM Manager while Steam is closed, and only when "
                            "the ROM folders changed, so a normal start does not wait."),
     )),
-    ("emulators", "Your NAS", (
-        Setting("EMUDECK_ROMS_FROM", "text", "Copy ROMs from this NAS folder", "",
-                hint="A mounted folder laid out like ~/Emulation/roms, e.g. /mnt/nas/roms. "
-                     "New ROMs are copied to the PC after each session, so games load "
-                     "from a local disk. Nothing is ever deleted on either side."),
-        Setting("EMUDECK_SAVES_TO", "text", "Keep emulator saves on this NAS folder", "",
-                hint="Your local cloud save, e.g. /mnt/nas/saves. Saves go there when "
-                     "you finish playing and newer ones come back when you start. Any "
-                     "save that gets replaced is kept, dated: cachy-console emudeck history"),
+    ("emulators", "Games on your NAS", (
+        Setting("GAMES_LIBRARY", "text", "Where your games are on the NAS", "",
+                hint="The NAS folder with your games, one folder per console, e.g. "
+                     "/mnt/nas/share/Games. Connect below adds it for you. More than "
+                     "one (another drive or share): separate them with ;"),
+        Setting("GAMES_SAVES", "text", "Where game saves go on the NAS", "",
+                hint="One folder for every emulator's saves, sorted by console, then game, "
+                     "then player: saves/snes/Super Metroid/Alex. Console folders already "
+                     "there (psx, gamecube…) are used. Empty: the saves folder inside your "
+                     "games folder."),
+        Setting("GAMES_CACHE", "text", "Where downloaded games go on this PC", "",
+                hint="Games are copied here from the NAS to play, so they load fast: pick a "
+                     "fast drive in this PC. Empty: ~/Emulation/nas-games"),
+        Setting("GAMES_AFTER_PLAY", "choice", "When you finish playing", "keep",
+                (("keep", "Keep the game on this PC until I remove it"),
+                 ("remove", "Delete it from this PC (it downloads again next time)")),
+                hint="Your save goes to the NAS first either way. Each game can be "
+                     "changed with Ⓨ on its page."),
+        Setting("GAMES_FOLDERS", "text", "Console folders it does not recognise", "",
+                hint="Only for a folder listed under \"Not recognised\": say which console it "
+                     "is, e.g. My Arcade=mame, Old Sega=genesis. Usual names (SNES, Wii, "
+                     "PlayStation 2, GameBoy Advance…) are found on their own."),
+        Setting("GAMES_IN_STEAM", "bool", "Show the Game Library and installed games in Steam",
+                "on", hint="A Game Library tile, and a tile for each game on this PC, in "
+                           "Steam's Emulation collection."),
+        Setting("GAMES_IN_ESDE", "bool", "Show your NAS games in ES-DE", "on",
+                hint="A \"NAS Game Library\" system in ES-DE: pick a game to download it "
+                     "with your save and play it."),
+        Setting("GAMES_ART_ONLINE", "bool", "Download box art when the NAS has none",
+                "on", hint="From libretro's free thumbnail collection, matched by the game's "
+                           "file name. cover.png, hero.png or logo.png beside a game on the "
+                           "NAS always come first."),
     )),
-    ("emulators", "NAS game library", (
-        Setting("GAMES_LIBRARY", "text", "Games folders on the NAS", "",
-                hint="A mounted NAS folder with your games, sorted into folders by system "
-                     "(e.g. /mnt/nas/Game_Roms with Nintendo/n64, PlayStation 1…). Browse "
-                     "and install them from the Game Library tile in Big Picture. Several "
-                     "folders (another drive, another share) go in separated by ; — "
-                     "Connect below adds a share's folder for you."),
-        Setting("GAMES_AFTER_PLAY", "choice", "After playing", "keep",
-                (("keep", "Keep the game on this PC until I delete it"),
-                 ("remove", "Remove it, and copy it again next time")),
-                hint="Each game can be switched with Ⓨ on its Play screen. A game whose "
-                     "save has not reached the NAS yet is never removed."),
-        Setting("GAMES_SAVES", "text", "Players' saves on the NAS", "",
-                hint="Empty: a saves/cachy-console folder inside the games folder. One "
-                     "folder per player, and per game; replaced saves are kept, dated."),
-        Setting("GAMES_CACHE", "text", "Copy games to", "",
-                hint="A folder on a fast local disk. Empty: ~/Emulation/nas-games"),
-        Setting("GAMES_FOLDERS", "text", "Folder names it does not recognise", "",
-                hint="Which system a folder is, e.g. My Arcade=mame, Old Sega=genesis. "
-                     "Folders named after a system (SNES, Wii, PlayStation 2, GameBoy "
-                     "Advance…) are found on their own."),
-        Setting("GAMES_IN_STEAM", "bool", "Keep the Game Library's tiles in Steam",
-                "on", hint="The Game Library tile, and a tile for each game installed on "
-                           "this PC, in the Emulation collection."),
-        Setting("GAMES_ART_ONLINE", "bool", "Box art from libretro when the NAS has none",
-                "on", hint="Covers, title screens and logos from libretro's free thumbnail "
-                           "collection, found by the game's file name. Pictures on the NAS "
-                           "(cover.png, hero.png, logo.png) always come first."),
-        Setting("GAMES_IN_ESDE", "bool", "Show the NAS library in ES-DE", "on",
-                hint="A \"NAS Game Library\" system in ES-DE: pick a game to copy it to "
-                     "this PC with your save and play it."),
+    ("emulators", "Analogue Pocket", (
+        Setting("POCKET_SYNC", "bool", "Sync saves when the Pocket's microSD card is put in",
+                "on", hint="Game Boy, GBC, GBA, NES, SNES, Master System and Game Gear: the "
+                           "card's saves and the NAS's, the newer one winning."),
+        Setting("POCKET_PLAYER", "text", "Whose saves are on the Pocket", "",
+                hint="A player's name, as on the Who's playing? screen. Empty: the only "
+                     "player, or else whoever played last."),
+    )),
+    ("emulators", "Older: EmuDeck folders mirrored to a NAS", (
+        Setting("EMUDECK_ROMS_FROM", "text", "Copy ROMs from the NAS into ~/Emulation/roms", "",
+                hint="A NAS folder laid out like ~/Emulation/roms. New ROMs are copied to "
+                     "this PC after each session. Not needed with Games on your NAS."),
+        Setting("EMUDECK_SAVES_TO", "text", "Back up ~/Emulation/saves to the NAS", "",
+                hint="Leave empty when using Games on your NAS: it keeps saves per player "
+                     "itself, and the two would overwrite each other. Otherwise: saves go "
+                     "here after playing and newer ones come back before."),
     )),
 )
 
@@ -1005,7 +1014,6 @@ def run_gtk():
             label = Gtk.Label(xalign=0)
             label.set_line_wrap(True)
             label.set_max_width_chars(52)
-            label.get_style_context().add_class("dim-label")
             button = Gtk.Button(label="Connect")
             button.get_style_context().add_class("suggested-action")
             row.pack_start(label, True, True, 0)
@@ -1016,19 +1024,35 @@ def run_gtk():
 
             def shares():
                 try:
-                    out = subprocess.run([helper, "nas-list"], capture_output=True, text=True,
-                                         timeout=60).stdout
-                except (OSError, subprocess.TimeoutExpired):
-                    return ""
-                return out.strip()
+                    out = subprocess.run([helper, "nas-list", "--json"], capture_output=True,
+                                         text=True, timeout=60).stdout
+                    return json.loads(out or "[]")
+                except (OSError, subprocess.TimeoutExpired, ValueError):
+                    return None
 
-            def show_shares():
-                text = shares()
-                label.set_text("Connected: " + "; ".join(" ".join(ln.split()[:2])
-                                                        for ln in text.splitlines())
-                               if text and not text.startswith("No NAS") else
-                               "Add a share from your NAS; more can be added later, e.g. "
-                               "when a drive fills up.")
+            def say(kind, text):
+                """Green with a tick when connected, red when not, plain otherwise."""
+                colour = {"ok": "#26a269", "bad": "#e01b24"}.get(kind)
+                mark = {"ok": "✓ ", "bad": "✗ "}.get(kind, "")
+                body = GLib.markup_escape_text(mark + text)
+                label.set_markup(f'<span foreground="{colour}" weight="bold">{body}</span>'
+                                 if colour else body)
+
+            def show_shares(found):
+                if not found:
+                    say("", "Add a share from your NAS; more can be added later, e.g. when "
+                            "a drive fills up.")
+                    return False
+                up = [sh for sh in found if sh["reachable"]]
+                down = [sh for sh in found if not sh["reachable"]]
+                lines = [f"{sh['what']} at {sh['where']}" for sh in up]
+                if up and not down:
+                    say("ok", "Connected: " + "; ".join(lines))
+                else:
+                    say("bad", "Not reachable: " + "; ".join(
+                        f"{sh['what']}" for sh in down) +
+                        (" — is the NAS on? Connect again to fix its login."
+                         if not up else f" (connected: {'; '.join(lines)})"))
                 return False
 
             def work(addr, name, secret):
@@ -1047,7 +1071,8 @@ def run_gtk():
                 code, lines = result
                 button.set_sensitive(True)
                 text = " ".join(ln.replace("cachy-console-games: ", "") for ln in lines)
-                label.set_text(text or ("Connected." if code == 0 else "Not connected."))
+                say("ok" if code == 0 else "bad",
+                    text or ("Connected." if code == 0 else "Not connected."))
                 if code == 0:
                     password.set_text("")
                     library_entry.set_text(load_all().get("GAMES_LIBRARY", ""))
@@ -1056,17 +1081,20 @@ def run_gtk():
             def clicked(_button):
                 addr = address.get_text().strip()
                 if not addr:
-                    label.set_text("Type the share's address first, e.g. //192.168.1.20/Share")
+                    say("bad", "Type the share's address first, e.g. //192.168.1.20/Share")
                     return
                 button.set_sensitive(False)
-                label.set_text("Connecting… (asks for your password)")
+                say("", "Connecting… (asks for your password)")
                 args = (addr, user.get_text().strip(), password.get_text())
                 threading.Thread(target=lambda: GLib.idle_add(done, work(*args)),
                                  daemon=True).start()
 
             button.connect("clicked", clicked)
             password.connect("activate", clicked)
-            threading.Thread(target=lambda: GLib.idle_add(show_shares), daemon=True).start()
+            # Asked off the window's thread: a NAS that is slow to answer
+            # must not freeze the window.
+            threading.Thread(target=lambda: GLib.idle_add(show_shares, shares()),
+                             daemon=True).start()
 
         def _ha_devices_row(self, box, picker):
             """Under the plug list: what was found, and a button to look again.
@@ -1251,6 +1279,14 @@ def run_gtk():
             row.pack_end(widget, False, False, 0)
             box.pack_start(row, False, False, 0)
 
+        def _hint_under(self, box, text):
+            label = Gtk.Label(label=text, xalign=0)
+            label.set_line_wrap(True)
+            label.set_max_width_chars(70)
+            label.set_margin_start(12)
+            label.get_style_context().add_class("dim-label")
+            box.pack_start(label, False, False, 0)
+
         def _settings(self, box, tab, skip=(), only=None):
             for title, group in groups_for(tab):
                 if title in skip or (only and title not in only):
@@ -1275,6 +1311,8 @@ def run_gtk():
                         self._row(box, s.label, widget)
                     if s.hint:
                         widget.set_tooltip_text(s.hint)
+                        if tab == "emulators":
+                            self._hint_under(box, s.hint)
                     self.setting_widgets[s.key] = (s, widget)
                     if s.key == "SCREEN_HA_ENTITY":
                         self._ha_devices_row(box, widget)

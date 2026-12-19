@@ -1,0 +1,23 @@
+[Unit]
+Description=Sync an Analogue Pocket's saves with the NAS when its microSD card goes in
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+# Its notifications need the desktop session.
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=5min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Asleep until the kernel says the mount table changed; then only a card with
+# the Pocket's Cores, Platforms and Saves folders is touched.
+ExecStart=%h/.local/bin/cachy-console-games pocket watch
+Restart=on-failure
+RestartSec=10
+# POCKET_SYNC=off: stopped on purpose, not a failure.
+RestartPreventExitStatus=78
+SuccessExitStatus=78
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

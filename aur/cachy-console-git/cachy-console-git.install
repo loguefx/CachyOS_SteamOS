@@ -30,7 +30,7 @@ post_upgrade() {
     echo "  Restart the user services so they pick up the new files:"
     echo
     echo "    systemctl --user daemon-reload"
-    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service"
+    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service cachy-console-pocket.service"
     echo
     echo "  On Plasma, console mode now runs gamescope's Wayland backend (BACKEND=auto)"
     echo "  and can follow the TV's HDR setting. A config written before has HDR=off;"

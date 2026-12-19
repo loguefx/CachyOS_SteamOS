@@ -111,6 +111,8 @@ CFG = {
     "GAMES_IN_STEAM": "on",
     "GAMES_ART_ONLINE": "on",
     "GAMES_IN_ESDE": "on",
+    "POCKET_SYNC": "on",
+    "POCKET_PLAYER": "",
     "INSTRUMENTS": "on",
     "SHARE_DESK": "on",
     "TRAY_ICON": "on",
@@ -2495,7 +2497,8 @@ EMUDECK_SAVES_TO={EMUDECK_SAVES_TO}
 # an installed game gets a tile of its own. Play asks who
 # is playing and which save, copies the game to
 # GAMES_CACHE (default ~/Emulation/nas-games) and runs EmuDeck's emulator. Each
-# player's saves go to GAMES_SAVES (default <library>/saves/cachy-console).
+# player's saves go to GAMES_SAVES, sorted <console>/<game>/<player>/ (default
+# <library>/saves; an smb:// address of a connected share works too).
 # GAMES_AFTER_PLAY: keep (on this PC until deleted) or remove (copied every
 # time); each game can be switched with Y on its Play screen. GAMES_FOLDERS
 # names folders it does not recognise: "My Arcade=mame, Old Sega=genesis".
@@ -2511,6 +2514,12 @@ GAMES_ART_ONLINE={GAMES_ART_ONLINE}
 # ES-DE gets a "NAS Game Library" system with every game on the NAS; picking
 # one asks who is playing, copies it here with the save, and plays it.
 GAMES_IN_ESDE={GAMES_IN_ESDE}
+# Analogue Pocket: with its microSD card in this PC, each game's save on the
+# card and POCKET_PLAYER's save on the NAS are brought in step, the newer one
+# winning (Game Boy, GBC, GBA, NES, SNES, Master System, Game Gear).
+# POCKET_PLAYER empty: the only player, else the last one who played.
+POCKET_SYNC={POCKET_SYNC}
+POCKET_PLAYER={POCKET_PLAYER}
 
 # Quick Access → Performance. "auto" starts the performance overlay (mangoapp,
 # from the mangohud package) hidden, so its level slider works from the couch.
@@ -2644,7 +2653,8 @@ def retire_home_install():
                  "cachy-console-app", "cachy-console-art", "cachy-console-settings",
                  "cachy-console-session", "cachy-console-pads", "projector-exit",
                  "cachy-console-prompt", "cachy-console-compat", "cachy-console-splash",
-                 "cachy-console-tray", "cachy-console-guide"):
+                 "cachy-console-tray", "cachy-console-guide", "cachy-console-emudeck",
+                 "cachy-console-games", "cachy-console-controllers"):
         path = os.path.join(bin_dir, tool)
         if os.path.lexists(path):
             os.remove(path)
@@ -2657,7 +2667,8 @@ def retire_home_install():
         if os.path.lexists(path):
             os.remove(path)
             removed = True
-    for unit in ("cachy-console-watch.service", "cachy-console-audio.service"):
+    for unit in ("cachy-console-watch.service", "cachy-console-audio.service",
+                 "cachy-console-pocket.service"):
         path = os.path.join(unit_dir, unit)
         if os.path.lexists(path):
             os.remove(path)
@@ -2752,6 +2763,7 @@ def first_run(args=()):
         run(["systemctl", "--user", "daemon-reload"])
         run(["systemctl", "--user", "enable", "--now", "cachy-console-watch.service"])
         run(["systemctl", "--user", "enable", "--now", "cachy-console-audio.service"])
+        run(["systemctl", "--user", "enable", "--now", "cachy-console-pocket.service"])
         say("  services enabled")
     else:
         warn("user services are not installed; run ./install.sh or install the package")

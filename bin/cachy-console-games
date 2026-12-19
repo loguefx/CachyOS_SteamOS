@@ -48,6 +48,7 @@ game ever played through here.
     cachy-console-games nas-list                 the shares connected here
     cachy-console-games esde-sync [--art]        ES-DE's "NAS Game Library" system
     cachy-console-games controllers              who is which player, and button layouts
+    cachy-console-games pocket [--dry-run]       Analogue Pocket card saves to and from the NAS
     cachy-console-games nas-remove //NAS/Share
 """
 
@@ -66,6 +67,7 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 
 NAME = "cachy-console"
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -124,11 +126,28 @@ def expand(value):
     return emudeck._expand(value) if value else ""
 
 
+def nas_path(value, shares=None):
+    """A folder as the file manager shows it (smb://nas/Share/Games, or
+    //nas/Share/Games) as the folder its connected share is mounted on; any
+    other path as it is."""
+    value = value.strip()
+    m = re.match(r"^(?:smb:)?//([^/]+)/([^/]+)/?(.*)$", value, re.IGNORECASE)
+    if not m:
+        return expand(value)
+    host, share, rest = m.group(1).lower(), m.group(2).lower(), m.group(3)
+    rest = urllib.parse.unquote(rest).strip("/")
+    for sh in (nas_shares() if shares is None else shares):
+        w = re.match(r"^//([^/]+)/([^/]+)", sh["what"])
+        if w and w.group(1).lower() == host and w.group(2).lower() == share:
+            return os.path.join(sh["where"], rest) if rest else sh["where"]
+    return expand(value)
+
+
 def library_roots(cfg=None):
     """Every NAS games folder: GAMES_LIBRARY holds one or more, separated by
     ";" -- a second drive or share is added when the first fills up."""
     value = (cfg or config()).get("GAMES_LIBRARY", "")
-    return [expand(v) for v in re.split(r"[;\n]", value) if v.strip()]
+    return [nas_path(v) for v in re.split(r"[;\n]", value) if v.strip()]
 
 
 def library_root(cfg=None):
@@ -138,11 +157,21 @@ def library_root(cfg=None):
 
 def saves_root(cfg=None):
     cfg = cfg or config()
-    value = expand(cfg.get("GAMES_SAVES", ""))
+    value = (cfg.get("GAMES_SAVES") or "").strip()
     if value:
-        return value
+        return nas_path(value)
     lib = library_root(cfg)             # the first games folder
-    return os.path.join(lib, "saves", "cachy-console") if lib else ""
+    return os.path.join(lib, "saves") if lib else ""
+
+
+# What Cachy Console keeps for itself in the saves folder (players, button
+# layouts), out of the way of the console folders.
+META = ".cachy-console"
+
+
+def meta_dir(cfg=None):
+    root = saves_root(cfg)
+    return os.path.join(root, META) if root else ""
 
 
 def cache_root(cfg=None):
@@ -1294,9 +1323,49 @@ def safe_name(text):
     return text or "_"
 
 
+# <saves>/<console>/<game>/<player>/<emulator>/<its save folder>/<file>, with
+# save.json and history/ beside the emulator folder. A console folder already
+# there under another usual name ("gamecube", "PlayStation 1") is used as is.
+_CONSOLE_DIRS = {}
+
+
+def system_of_folder(name):
+    n = norm(name)
+    for system, names in ALIASES.items():
+        if n == norm(system) or n in names:
+            return system
+    return None
+
+
+def console_dir(system, cfg=None):
+    root = saves_root(cfg)
+    if not root:
+        return ""
+    key = (root, system)
+    if key not in _CONSOLE_DIRS:
+        name = system
+        try:
+            for entry in sorted(os.listdir(root)):
+                if not entry.startswith(".") and system_of_folder(entry) == system and \
+                        os.path.isdir(os.path.join(root, entry)):
+                    name = entry
+                    break
+        except OSError:
+            pass
+        _CONSOLE_DIRS[key] = name
+    return os.path.join(root, _CONSOLE_DIRS[key])
+
+
+def game_save_dir(game, cfg=None):
+    return os.path.join(console_dir(game["system"], cfg), safe_name(game["stem"]))
+
+
 def player_save_dir(player, game, cfg=None):
-    return os.path.join(saves_root(cfg), safe_name(player), game["system"],
-                        safe_name(game["stem"]))
+    return os.path.join(game_save_dir(game, cfg), safe_name(player))
+
+
+def save_files_dir(player, game, emu_key, cfg=None):
+    return os.path.join(player_save_dir(player, game, cfg), emu_key)
 
 
 def read_save(player, game, cfg=None):
@@ -1310,14 +1379,13 @@ def all_known_files(game, emu_key, state, cfg=None):
     """Every save file any player has had for this game: what has to go before
     someone else's save, or a new one, can take its place."""
     known = set(state["games"].get(game["id"], {}).get("known", []))
-    root = saves_root(cfg)
+    base = game_save_dir(game, cfg)
     try:
-        players = os.listdir(root)
+        players = os.listdir(base)
     except OSError:
         players = []
     for p in players:
-        rec = read_json(os.path.join(root, p, game["system"], safe_name(game["stem"]),
-                                     "save.json"), None)
+        rec = read_json(os.path.join(base, p, "save.json"), None)
         if isinstance(rec, dict) and rec.get("emulator") == emu_key:
             known.update(rec.get("files", []))
     return known
@@ -1405,7 +1473,7 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     rec = state["games"].setdefault(game["id"], {})
     emu = EMULATORS[emu_key]
     nas = read_save(player, game, cfg)
-    nas_dir = os.path.join(player_save_dir(player, game, cfg), "files", emu_key)
+    nas_dir = save_files_dir(player, game, emu_key, cfg)
     nas_ok = bool(nas) and nas.get("emulator") == emu_key and os.path.isdir(nas_dir)
     mine_here = rec.get("owner") == player and rec.get("emulator") == emu_key
     nas_newer = nas_ok and nas.get("updated", 0) > rec.get("synced", 0) + 1
@@ -1450,7 +1518,7 @@ def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
     same as `files`; anything it replaces or drops goes to history first."""
     cfg = cfg or config()
     gdir = player_save_dir(player, game, cfg)
-    fdir = os.path.join(gdir, "files", emu_key)
+    fdir = save_files_dir(player, game, emu_key, cfg)
     history = os.path.join(gdir, "history", _stamp())
     want = {k for k in files if key_path(k, roots) and os.path.isfile(key_path(k, roots))}
     os.makedirs(fdir, exist_ok=True)
@@ -1465,13 +1533,13 @@ def push_saves(game, player, emu_key, roots, files, cfg=None, log=say):
             dt = os.stat(dst)
             if dt.st_size == st.st_size and int(dt.st_mtime) == int(st.st_mtime):
                 continue
-            keep = os.path.join(history, "files", emu_key, key)
+            keep = os.path.join(history, emu_key, key)
             os.makedirs(os.path.dirname(keep), exist_ok=True)
             shutil.move(dst, keep)
         _copy_in(src, dst)
         sent += 1
     for key in sorted(have - want):
-        keep = os.path.join(history, "files", emu_key, key)
+        keep = os.path.join(history, emu_key, key)
         os.makedirs(os.path.dirname(keep), exist_ok=True)
         shutil.move(os.path.join(fdir, key), keep)
     updated = time.time()
@@ -1532,8 +1600,8 @@ def push_pending(cfg=None, log=say):
 # ---- players -------------------------------------------------------------------------
 
 def players_file(cfg=None):
-    root = saves_root(cfg)
-    return os.path.join(root, "players.json") if root else ""
+    meta = meta_dir(cfg)
+    return os.path.join(meta, "players.json") if meta else ""
 
 
 def load_players(cfg=None):
@@ -1568,6 +1636,28 @@ def save_players(names, cfg=None):
     return names
 
 
+def rename_player_saves(old, new, cfg=None):
+    """Each game's folder for the player, in every console folder, renamed."""
+    root = saves_root(cfg)
+    moved = 0
+    try:
+        consoles = [c for c in os.listdir(root) if not c.startswith(".")]
+    except OSError:
+        return 0
+    for console in consoles:
+        try:
+            games = os.listdir(os.path.join(root, console))
+        except OSError:
+            continue
+        for game in games:
+            a = os.path.join(root, console, game, safe_name(old))
+            b = os.path.join(root, console, game, safe_name(new))
+            if os.path.isdir(a) and not os.path.exists(b):
+                os.rename(a, b)
+                moved += 1
+    return moved
+
+
 def cmd_players(args):
     names = load_players()
     if args.action == "add":
@@ -1578,10 +1668,7 @@ def cmd_players(args):
         if not args.new:
             warn("rename needs the new name too")
             return 2
-        old = os.path.join(saves_root(), safe_name(args.name))
-        new = os.path.join(saves_root(), safe_name(args.new))
-        if os.path.isdir(old) and not os.path.exists(new):
-            os.rename(old, new)
+        rename_player_saves(args.name, args.new)
         names = save_players([args.new if n == args.name else n for n in names])
     for n in names:
         say(n)
@@ -2333,6 +2420,345 @@ def cmd_play_file(args):
     return cmd_play(argparse.Namespace(id=gid, player=None, save=None, no_ui=False))
 
 
+# ---- Analogue Pocket ---------------------------------------------------------------------
+# The Pocket's openFPGA cores keep each game's battery save, raw, in
+# /Saves/<platform>/common/<ROM name>.sav on its microSD card. RetroArch's cores
+# for the same consoles keep the same bytes in <ROM name>.srm, so a save moves
+# between them as it is. With the card in this PC, each Pocket save and the
+# player's save on the NAS are brought in step: whichever changed since the
+# last time goes to the other, and when both did, the newer wins and the other
+# is kept in the NAS history. The PC's own copy follows from the NAS the next
+# time the game is played here, as any save from another PC does.
+
+# Pocket platform -> library system. Only consoles whose Pocket and RetroArch
+# saves are the same bytes (Genesis and PC Engine cores store theirs otherwise).
+POCKET_SYSTEMS = {
+    "gb": ("gb", "gbc"), "gbc": ("gbc", "gb"), "gba": ("gba",), "nes": ("nes", "famicom"),
+    "snes": ("snes", "sfc"), "sms": ("mastersystem",), "gg": ("gamegear",),
+}
+POCKET_STATE = os.path.join(STATE_DIR, "pocket.json")
+POCKET_SAVE_EXT = (".sav",)
+BATTERY_EXT = (".srm", ".sav")
+
+
+def is_pocket(root):
+    """An Analogue Pocket's card: its Cores, Platforms and Saves folders."""
+    return all(os.path.isdir(os.path.join(root, d)) for d in ("Cores", "Platforms", "Saves"))
+
+
+def mounted_pockets(mounts="/proc/self/mounts"):
+    out = []
+    try:
+        with open(mounts) as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return out
+    for line in lines:
+        fields = line.split()
+        if len(fields) < 3 or fields[2] not in ("vfat", "exfat", "fuseblk", "ntfs3", "msdos"):
+            continue
+        where = fields[1].replace("\\040", " ")
+        if is_pocket(where):
+            out.append(where)
+    return out
+
+
+def card_id(root):
+    """The card's filesystem id, so two Pocket cards are not mixed up."""
+    try:
+        out = subprocess.run(["findmnt", "-no", "UUID", "--target", root],
+                             capture_output=True, text=True, timeout=5).stdout.strip()
+    except (OSError, subprocess.TimeoutExpired):
+        out = ""
+    return out or os.path.basename(root.rstrip("/")) or "pocket"
+
+
+def pocket_saves(root):
+    """[(platform, path of the .sav, ROM name)] for the consoles synced."""
+    out = []
+    for platform in sorted(POCKET_SYSTEMS):
+        base = os.path.join(root, "Saves", platform)
+        for top, _dirs, files in os.walk(base):
+            for name in sorted(files):
+                if name.lower().endswith(POCKET_SAVE_EXT) and not name.startswith("."):
+                    out.append((platform, os.path.join(top, name), os.path.splitext(name)[0]))
+    return out
+
+
+def pocket_has_rom(root, platform, stem):
+    """The game is on the card (so a save from the NAS is worth putting there)."""
+    base = os.path.join(root, "Assets", platform)
+    for _top, _dirs, files in os.walk(base):
+        for name in files:
+            if os.path.splitext(name)[0] == stem and not name.lower().endswith(".sav"):
+                return True
+    return False
+
+
+def _sha1(path):
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def match_game(platform, stem, games):
+    """The library game a Pocket save belongs to: the same ROM name, else the
+    same title when only one game has it."""
+    systems = POCKET_SYSTEMS[platform]
+    cands = [g for g in games if g["system"] in systems]
+    for g in cands:
+        if g["stem"] == stem:
+            return g
+    title = nice_title(stem).lower()
+    same = [g for g in cands if g["title"].lower() == title]
+    return same[0] if len(same) == 1 else None
+
+
+def nas_battery(player, game, cfg=None):
+    """(path of the battery save on the NAS, its key, save.json) or (None, None, record)."""
+    rec = read_save(player, game, cfg)
+    if not rec:
+        return None, None, None
+    if rec.get("emulator") != "retroarch":
+        return None, None, rec
+    base = save_files_dir(player, game, "retroarch", cfg)
+    for key in rec.get("files", []):
+        if key.startswith("saves/") and key.lower().endswith(BATTERY_EXT):
+            path = os.path.join(base, key)
+            if os.path.isfile(path):
+                return path, key, rec
+    return None, None, rec
+
+
+def pocket_to_nas(player, game, src, cfg=None, log=say):
+    """The Pocket's save as the player's save on the NAS; what it replaces goes
+    to the NAS history. The other files of the save (save states) stay."""
+    cfg = cfg or config()
+    gdir = player_save_dir(player, game, cfg)
+    path, key, rec = nas_battery(player, game, cfg)
+    if rec and rec.get("emulator") not in (None, "retroarch"):
+        raise ValueError(f"{player}'s save plays with {rec['emulator']} on the PC, "
+                         "not RetroArch")
+    key = key or f"saves/{game['stem']}.srm"
+    dst = os.path.join(save_files_dir(player, game, "retroarch", cfg), key)
+    if os.path.isfile(dst):
+        keep = os.path.join(gdir, "history", _stamp(), "retroarch", key)
+        os.makedirs(os.path.dirname(keep), exist_ok=True)
+        shutil.move(dst, keep)
+    _copy_in(src, dst)
+    files = sorted(set((rec or {}).get("files", [])) | {key})
+    updated = time.time()
+    write_json(os.path.join(gdir, "save.json"), {
+        "game": game.get("id"), "title": game["title"], "system": game["system"],
+        "emulator": "retroarch", "files": files, "updated": updated,
+        "from": "Analogue Pocket"})
+    return updated
+
+
+def nas_to_pocket(player, game, src, dst, cfg=None):
+    """The NAS save onto the card; the card's old one goes to the NAS history
+    and this PC's stash first."""
+    if os.path.isfile(dst):
+        stamp = _stamp()
+        for keep in (os.path.join(player_save_dir(player, game, cfg), "history", stamp,
+                                  "pocket", os.path.basename(dst)),
+                     os.path.join(STASH_DIR, f"{stamp}-pocket", os.path.basename(dst))):
+            try:
+                os.makedirs(os.path.dirname(keep), exist_ok=True)
+                shutil.copy2(dst, keep)
+            except OSError:
+                pass
+    os.makedirs(os.path.dirname(dst), exist_ok=True)
+    tmp = dst + ".cc-tmp"
+    shutil.copyfile(src, tmp)
+    os.replace(tmp, dst)
+
+
+def pocket_player(cfg=None):
+    cfg = cfg or config()
+    name = (cfg.get("POCKET_PLAYER") or "").strip()
+    if name:
+        return name
+    players = load_players(cfg)
+    if len(players) == 1:
+        return players[0]
+    return load_state().get("last_player") or (players[0] if players else "")
+
+
+def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say):
+    """Bring a Pocket card's saves and the player's NAS saves in step.
+    Returns {"to_nas": [...], "to_pocket": [...], "conflicts": [...],
+    "skipped": [...]}."""
+    cfg = cfg or config()
+    player = player or pocket_player(cfg)
+    result = {"to_nas": [], "to_pocket": [], "conflicts": [], "skipped": [],
+              "player": player}
+    if not player:
+        raise ValueError("no player yet: set the Pocket's player in Cachy Console, or play "
+                         "one game first")
+    if not saves_root(cfg) or not reachable(saves_root(cfg)):
+        raise ValueError("the NAS is not reachable")
+    push_pending(cfg, log)
+    games = read_library()
+    card = card_id(root)
+    state = read_json(POCKET_STATE, {})
+    seen = state.setdefault(card, {})
+    on_card = {}
+    for platform, path, stem in pocket_saves(root):
+        game = match_game(platform, stem, games) or {
+            "id": None, "system": POCKET_SYSTEMS[platform][0], "stem": stem,
+            "title": nice_title(stem)}
+        on_card[(game["system"], game["stem"])] = (platform, path, game)
+    # Games with a NAS save the card has the ROM of, but no save for yet.
+    for game in games:
+        for platform, systems in POCKET_SYSTEMS.items():
+            if game["system"] not in systems or (game["system"], game["stem"]) in on_card:
+                continue
+            if systems[0] == game["system"] and pocket_has_rom(root, platform, game["stem"]):
+                dst = os.path.join(root, "Saves", platform, "common", game["stem"] + ".sav")
+                on_card[(game["system"], game["stem"])] = (platform, dst, game)
+    for (_system, stem), (platform, path, game) in sorted(on_card.items()):
+        title = game["title"]
+        record = f"{platform}/{os.path.relpath(path, os.path.join(root, 'Saves', platform))}"
+        last = seen.get(record, {})
+        here = os.path.isfile(path)
+        p_hash = _sha1(path) if here else None
+        nas_path, _key, rec = nas_battery(player, game, cfg)
+        if not here and not nas_path:
+            continue
+        if rec and rec.get("emulator") not in (None, "retroarch"):
+            result["skipped"].append(f"{title}: plays with {rec['emulator']} on the PC")
+            continue
+        n_hash = _sha1(nas_path) if nas_path else None
+        n_when = float(rec.get("updated", 0)) if rec else 0.0
+        if p_hash and p_hash == n_hash:
+            seen[record] = {"pocket": p_hash, "nas": n_when}
+            continue
+        p_changed = bool(p_hash) and p_hash != last.get("pocket")
+        n_changed = bool(n_hash) and n_when != last.get("nas")
+        if p_hash and not n_hash:
+            way = "to_nas"
+        elif n_hash and not p_hash:
+            way = "to_pocket"
+        elif p_changed and not n_changed:
+            way = "to_nas"
+        elif n_changed and not p_changed:
+            way = "to_pocket"
+        else:
+            # Both played since the last sync: the newer wins, the other is
+            # kept (NAS history either way).
+            way = "to_nas" if os.path.getmtime(path) > n_when else "to_pocket"
+            result["conflicts"].append(f"{title}: played on both; kept the "
+                                       f"{'Pocket' if way == 'to_nas' else 'NAS'}'s, "
+                                       "the other is in the NAS history")
+        result[way].append(title)
+        if dry_run:
+            continue
+        try:
+            if way == "to_nas":
+                n_when = pocket_to_nas(player, game, path, cfg, log)
+                n_hash = p_hash
+            else:
+                nas_to_pocket(player, game, nas_path, path, cfg)
+                p_hash = n_hash
+        except (OSError, ValueError) as exc:
+            result[way].remove(title)
+            result["skipped"].append(f"{title}: {exc}")
+            continue
+        seen[record] = {"pocket": p_hash, "nas": n_when}
+    if not dry_run:
+        write_json(POCKET_STATE, state)
+        os.sync()
+    return result
+
+
+def pocket_summary(result):
+    parts = []
+    if result["to_nas"]:
+        parts.append(f"{len(result['to_nas'])} to the NAS")
+    if result["to_pocket"]:
+        parts.append(f"{len(result['to_pocket'])} to the Pocket")
+    text = ("Pocket saves for " + result["player"] + ": " + ", ".join(parts) + "."
+            if parts else f"Pocket saves for {result['player']} are up to date.")
+    if result["conflicts"]:
+        text += f" {len(result['conflicts'])} played on both: the newer was kept."
+    return text
+
+
+def notify(title, text):
+    try:
+        subprocess.run(["notify-send", "-a", "Cachy Console", "-i", "media-flash",
+                        title, text], timeout=5, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def cmd_pocket(args):
+    cfg = config()
+    if args.action == "watch":
+        return pocket_watch(cfg)
+    roots = [args.card] if args.card else mounted_pockets()
+    if not roots:
+        warn("no Analogue Pocket card found: put its microSD card in and open it once "
+             "(or give its folder)")
+        return 1
+    code = 0
+    for root in roots:
+        if not is_pocket(root):
+            warn(f"{root} does not look like an Analogue Pocket card (no Cores, Platforms, "
+                 "Saves)")
+            code = 1
+            continue
+        try:
+            result = sync_pocket(root, args.player, args.dry_run, cfg)
+        except (OSError, ValueError) as exc:
+            warn(f"{root}: {exc}")
+            code = 1
+            continue
+        say(("Would sync: " if args.dry_run else "") + pocket_summary(result))
+        for way, label in (("to_nas", "to the NAS"), ("to_pocket", "to the Pocket")):
+            for title in result[way]:
+                say(f"  {label:<14} {title}")
+        for line in result["conflicts"] + result["skipped"]:
+            say(f"  note: {line}")
+    return code
+
+
+def pocket_watch(cfg):
+    """Sync each Pocket card as it is mounted. The mount table is polled by
+    the kernel: it wakes this only when something is mounted or unmounted."""
+    import select
+    if not is_on(cfg.get("POCKET_SYNC"), default=True):
+        return 78
+    done = set()
+    first = True
+    with open("/proc/self/mounts") as fh:
+        poller = select.poll()
+        poller.register(fh, select.POLLPRI | select.POLLERR)
+        while True:
+            now = set(mounted_pockets())
+            for root in sorted(now - done):
+                cfg = config()
+                try:
+                    result = sync_pocket(root, cfg=cfg)
+                    say(pocket_summary(result))
+                    # A card left in since before login is synced quietly
+                    # unless something moved.
+                    if not first or result["to_nas"] or result["to_pocket"]:
+                        notify("Analogue Pocket", pocket_summary(result) +
+                               " Eject the card before taking it out.")
+                except (OSError, ValueError) as exc:
+                    notify("Analogue Pocket", f"Saves not synced: {exc}")
+                    warn(f"{root}: {exc}")
+            done, first = now, False
+            poller.poll()
+            fh.seek(0)
+            fh.read()
+            time.sleep(1.5)             # the desktop finishes mounting it
+
+
 # ---- NAS shares ----------------------------------------------------------------------
 # A share is mounted by systemd on first use (an automount), so a NAS that is
 # off costs nothing until a game is wanted. Writing the units needs root: one
@@ -2346,13 +2772,18 @@ CRED_DIR = "/etc/cachy-console/nas"
 NAS_ADD_SCRIPT = r"""
 set -e
 what=$1 where=$2 unit=$3 options=$4 cred=$5
+umask 022
 if [ -n "$cred" ]; then
-    umask 077
-    mkdir -p "$(dirname "$cred")"
-    cat > "$cred"
+    # Only the login is private (a subshell, so the rest stays readable: a
+    # mount folder only root can open cannot be reached by the user at all).
+    mkdir -p "$(dirname "$(dirname "$cred")")"
+    chmod 755 "$(dirname "$(dirname "$cred")")"
+    ( umask 077; mkdir -p "$(dirname "$cred")"; cat > "$cred" )
+    chmod 700 "$(dirname "$cred")"
     chmod 600 "$cred"
 fi
 mkdir -p "$where"
+chmod 755 "$(dirname "$where")"
 printf '%s\n' "[Unit]" "Description=NAS share $what (cachy-console games)" \
     "Wants=network-online.target" "After=network-online.target" "" \
     "[Mount]" "What=$what" "Where=$where" "Type=cifs" "Options=$options" "TimeoutSec=30" \
@@ -2361,9 +2792,13 @@ printf '%s\n' "[Unit]" "Description=NAS share $what on first use (cachy-console 
     "[Automount]" "Where=$where" "TimeoutIdleSec=600" "" \
     "[Install]" "WantedBy=remote-fs.target" \
     > "/etc/systemd/system/$unit.automount"
+chmod 644 "/etc/systemd/system/$unit.mount" "/etc/systemd/system/$unit.automount"
 systemctl daemon-reload
 # A share that was already mounted with an old login lets go of it first.
-systemctl stop "$unit.mount" 2>/dev/null || true
+systemctl stop "$unit.automount" "$unit.mount" 2>/dev/null || true
+# The mount folder itself opens for everyone (what is in it is the user's by
+# the mount's uid=); set while nothing is mounted on it.
+chmod 755 "$where"
 systemctl enable "$unit.automount"
 systemctl restart "$unit.automount"
 """
@@ -2574,6 +3009,10 @@ def cmd_nas_add(args):
 
 def cmd_nas_list(args):
     shares = nas_shares()
+    if getattr(args, "json", False):
+        print(json.dumps([{"what": sh["what"], "where": sh["where"], "login": sh["login"],
+                           "reachable": reachable(sh["where"])} for sh in shares]))
+        return 0
     if not shares:
         say("No NAS shares set up. Add one with: cachy-console games nas-add //NAS/Share")
         return 0
@@ -2770,7 +3209,7 @@ def sync_controllers(cfg=None):
     root = saves_root(cfg)
     if not root or not reachable(root):
         return None
-    done, result = with_timeout(ctl.sync, os.path.join(root, "_controllers"), timeout=30)
+    done, result = with_timeout(ctl.sync, os.path.join(root, META, "controllers"), timeout=30)
     return result if done else None
 
 
@@ -3794,6 +4233,12 @@ def main(argv=None):
     p.add_argument("--art", action="store_true", help="fetch box art from libretro first")
     p.set_defaults(func=cmd_esde_sync)
     sub.add_parser("controllers").set_defaults(func=cmd_controllers)
+    p = sub.add_parser("pocket", help="Analogue Pocket saves to and from the NAS")
+    p.add_argument("action", nargs="?", default="sync", choices=("sync", "watch"))
+    p.add_argument("--card", help="the card's folder (default: every Pocket card mounted)")
+    p.add_argument("--player")
+    p.add_argument("--dry-run", action="store_true")
+    p.set_defaults(func=cmd_pocket)
     p = sub.add_parser("play-file")
     p.add_argument("file")
     p.set_defaults(func=cmd_play_file)
@@ -3833,7 +4278,9 @@ def main(argv=None):
         p.add_argument("--print", action="store_true",
                        help="write a script to run with sudo instead of asking polkit")
         p.set_defaults(func=cmd_nas_add)
-    sub.add_parser("nas-list").set_defaults(func=cmd_nas_list)
+    p = sub.add_parser("nas-list")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_nas_list)
     p = sub.add_parser("nas-remove")
     p.add_argument("share", help="its address, or where it is mounted")
     p.set_defaults(func=cmd_nas_remove)

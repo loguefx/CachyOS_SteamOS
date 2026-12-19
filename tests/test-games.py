@@ -251,10 +251,12 @@ def play(game, player, save=None, fake=""):
 
 
 def nas_files(player, game):
-    d = os.path.join(g.player_save_dir(player, game), "files")
+    d = g.player_save_dir(player, game)
     out = []
-    for r, _, files in os.walk(d):
-        out += [os.path.relpath(os.path.join(r, f), d) for f in files]
+    for r, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if not (r == d and x == "history")]
+        out += [os.path.relpath(os.path.join(r, f), d) for f in files
+                if not (r == d and f == "save.json")]
     return sorted(out)
 
 
@@ -281,17 +283,17 @@ def test_keep_mode_and_saves():
           any("alex-1" in read(os.path.join(r, f))
               for r, _, fs in os.walk(g.STASH_DIR) for f in fs), True)
     check("Sam has their own NAS save",
-          read(os.path.join(g.player_save_dir("Sam", game), "files", "retroarch", "saves",
+          read(os.path.join(g.player_save_dir("Sam", game), "retroarch", "saves",
                             "Super Metroid (Japan, USA) (En,Ja).srm")), "sam-1\n")
     check("Alex's NAS save untouched",
-          read(os.path.join(g.player_save_dir("Alex", game), "files", "retroarch", "saves",
+          read(os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
                             "Super Metroid (Japan, USA) (En,Ja).srm")), "alex-1\n")
 
     print("Alex continues")
     code, out = play(game, "Alex", save="continue", fake="alex-2")
     check("Alex's save came back from the NAS and carried on", read(sav), "alex-1\nalex-2\n")
     check("NAS has Alex's newest", read(os.path.join(
-        g.player_save_dir("Alex", game), "files", "retroarch", "saves",
+        g.player_save_dir("Alex", game), "retroarch", "saves",
         "Super Metroid (Japan, USA) (En,Ja).srm")), "alex-1\nalex-2\n")
     hist = os.path.join(g.player_save_dir("Alex", game), "history")
     check("the save it replaced is in the NAS history", os.path.isdir(hist), True)
@@ -303,7 +305,7 @@ def test_keep_mode_and_saves():
 
     print("a newer save from another PC comes down first")
     rec_path = os.path.join(g.player_save_dir("Alex", game), "save.json")
-    remote = os.path.join(g.player_save_dir("Alex", game), "files", "retroarch", "saves",
+    remote = os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
                           "Super Metroid (Japan, USA) (En,Ja).srm")
     write(remote, "from-the-other-pc\n")
     rec = json.load(open(rec_path))
@@ -357,7 +359,7 @@ def test_nas_offline():
     code, out = quiet(g.push_pending)
     check("sent once the NAS is back", code, 0)
     check("NAS has it", "offline" in read(os.path.join(
-        g.player_save_dir("Alex", game), "files", "retroarch", "saves",
+        g.player_save_dir("Alex", game), "retroarch", "saves",
         "Secret of Mana (USA).srm")), True)
     check("no longer pending", g.load_state()["games"][game["id"]]["pending"], False)
     check("remove works now", quiet(g.cmd_remove, argparse.Namespace(id=game["id"]))[0], 0)
@@ -646,7 +648,9 @@ def test_players():
     code, out = quiet(g.cmd_players, argparse.Namespace(action="rename", name="Sam", new="Sammy"))
     check("renamed", "Sammy" in g.load_players(), True)
     check("their saves moved with them",
-          os.path.isdir(os.path.join(g.saves_root(), "Sammy")), True)
+          any(os.path.isdir(os.path.join(g.saves_root(), c, x, "Sammy"))
+              for c in os.listdir(g.saves_root()) if not c.startswith(".")
+              for x in os.listdir(os.path.join(g.saves_root(), c))), True)
     check("shared through the NAS", json.load(open(g.players_file()))["players"],
           g.load_players())
 
@@ -688,9 +692,11 @@ def test_nas_shares():
     where = os.path.join(root, "mnt", "x")
     cred = os.path.join(root, "cred", "x.cred")
     script = g.NAS_ADD_SCRIPT.replace("/etc/systemd/system", units)
-    rc = subprocess.run(["sh", "-c", script, "sh", plan[0], where, "mnt-x", plan[3].replace(
-        plan[4], cred), cred], input=plan[5], text=True,
-        env={**os.environ, "PATH": fakebin + ":" + os.environ["PATH"]}).returncode
+    # Run under a strict umask, as root's shell may have.
+    rc = subprocess.run(["sh", "-c", script, "sh", plan[0], where, "mnt-x",
+                         plan[3].replace(plan[4], cred), cred], input=plan[5], text=True,
+                        preexec_fn=lambda: os.umask(0o077),
+                        env={**os.environ, "PATH": fakebin + ":" + os.environ["PATH"]}).returncode
     check("mount set up", rc, 0)
     mount = read(os.path.join(units, "mnt-x.mount"))
     check("mount unit", ("What=//192.168.1.20/Media" in mount, f"Where={where}" in mount,
@@ -699,6 +705,12 @@ def test_nas_shares():
           "TimeoutIdleSec=600" in read(os.path.join(units, "mnt-x.automount")), True)
     check("login file private", (oct(os.stat(cred).st_mode & 0o777), read(cred)),
           ("0o600", plan[5]))
+    check("everything but the login opens for everyone, the user's umask whatever it was",
+          (oct(os.stat(os.path.dirname(where)).st_mode & 0o777),
+           oct(os.stat(where).st_mode & 0o777),
+           oct(os.stat(os.path.join(units, "mnt-x.mount")).st_mode & 0o777),
+           oct(os.stat(os.path.dirname(cred)).st_mode & 0o777)),
+          ("0o755", "0o755", "0o644", "0o700"))
     check("automount switched on", "enable mnt-x.automount" in
           read(os.path.join(root, "systemctl.log")), True)
     shares = g.nas_shares(units)
@@ -814,11 +826,100 @@ def test_esde():
     shutil.rmtree(esde)
 
 
+def test_pocket():
+    print("Analogue Pocket: its card's saves and the NAS")
+    card = os.path.join(HOME, "pocket-card")
+    for d in ("Cores", "Platforms", "Saves/snes/common", "Assets/snes/common"):
+        os.makedirs(os.path.join(card, d), exist_ok=True)
+    check("a Pocket card is known by its folders", (g.is_pocket(card), g.is_pocket(HOME)),
+          (True, False))
+    mounts = os.path.join(HOME, "mounts")
+    write(mounts, f"/dev/sda1 {card.replace(' ', chr(92) + '040')} exfat rw 0 0\n"
+                  f"/dev/sdb1 {HOME} ext4 rw 0 0\n")
+    check("found among the mounted disks", g.mounted_pockets(mounts), [card])
+    game = snes()
+    sav = os.path.join(card, "Saves", "snes", "common", game["stem"] + ".sav")
+    nas_file = os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
+                            game["stem"] + ".srm")
+    write(sav, "pocket-1\n")
+    later = time.time() + 60
+    os.utime(sav, (later, later))
+    res = g.sync_pocket(card, "Alex", dry_run=True)
+    check("a dry run changes nothing", (res["to_nas"], read(sav)), ([game["title"]], "pocket-1\n"))
+    res = g.sync_pocket(card, "Alex")
+    check("played on both, the Pocket's newer: it goes to the NAS",
+          (res["to_nas"], len(res["conflicts"]), read(nas_file)),
+          ([game["title"]], 1, "pocket-1\n"))
+    check("the NAS's old save is in its history",
+          any(f.endswith(".srm") for _t, _d, fs in os.walk(os.path.join(
+              g.player_save_dir("Alex", game), "history")) for f in fs), True)
+    check("and the NAS says it came from the Pocket",
+          g.read_save("Alex", game)["from"], "Analogue Pocket")
+    res = g.sync_pocket(card, "Alex")
+    check("again: nothing to do", (res["to_nas"], res["to_pocket"]), ([], []))
+    # Played on the PC: the NAS has a newer save.
+    write(nas_file, "pc-2\n")
+    rec = g.read_save("Alex", game)
+    rec["updated"] = time.time()
+    g.write_json(os.path.join(g.player_save_dir("Alex", game), "save.json"), rec)
+    res = g.sync_pocket(card, "Alex")
+    check("played on the PC: the NAS save goes onto the card",
+          (res["to_pocket"], read(sav)), ([game["title"]], "pc-2\n"))
+    check("the card's old save was kept",
+          any(os.path.basename(t) == "pocket" for t, _d, _f in os.walk(
+              g.player_save_dir("Alex", game))), True)
+    write(sav, "pocket-3\n")
+    res = g.sync_pocket(card, "Alex")
+    check("played on the Pocket: to the NAS, no conflict",
+          (res["to_nas"], res["conflicts"], read(nas_file)), ([game["title"]], [], "pocket-3\n"))
+    check("this PC's copy is behind the NAS now, so Play brings it down",
+          g.read_save("Alex", game)["updated"] > g.load_state()["games"].get(
+              game["id"], {}).get("synced", 0), True)
+    # A game on the card with no Pocket save yet, and a save on the NAS.
+    other = next(x for x in g.read_library() if x["system"] == "snes" and x["id"] != game["id"]
+                 and g.nas_battery("Alex", x)[0])
+    write(os.path.join(card, "Assets", "snes", "common", other["stem"] + ".sfc"), "rom")
+    res = g.sync_pocket(card, "Alex")
+    check("a game on the card gets its NAS save", other["title"] in res["to_pocket"], True)
+    check("named as the Pocket names it", os.path.isfile(os.path.join(
+        card, "Saves", "snes", "common", other["stem"] + ".sav")), True)
+    # A save for a game the NAS library does not have.
+    write(os.path.join(card, "Saves", "gba", "common", "Advance Wars (USA).sav"), "aw\n")
+    res = g.sync_pocket(card, "Alex")
+    check("kept on the NAS under its name, for when the game is added",
+          read(os.path.join(g.saves_root(), "gba", "Advance Wars (USA)", "Alex",
+                            "retroarch", "saves", "Advance Wars (USA).srm")), "aw\n")
+    check("the summary", g.pocket_summary(res), "Pocket saves for Alex: 1 to the NAS.")
+
+
+def test_saves_layout():
+    print("the saves folder: by console, then game, then player")
+    shares = [{"what": "//NAS.local/Share", "where": "/mnt/nas/share"}]
+    check("smb:// as the file manager shows it",
+          g.nas_path("smb://nas.local/Share/Game_Roms/saves/", shares),
+          "/mnt/nas/share/Game_Roms/saves")
+    check("//nas/share too, spaces as %20",
+          g.nas_path("//nas.local/share/My%20Games", shares), "/mnt/nas/share/My Games")
+    check("a plain folder as it is", g.nas_path("/srv/games", shares), "/srv/games")
+    root = g.saves_root()
+    os.makedirs(os.path.join(root, "PlayStation 1"), exist_ok=True)
+    g._CONSOLE_DIRS.clear()
+    psx = {"system": "psx", "stem": "Crash Bandicoot (USA)"}
+    check("a console folder already there is used",
+          g.player_save_dir("Alex", psx),
+          os.path.join(root, "PlayStation 1", "Crash Bandicoot (USA)", "Alex"))
+    check("otherwise named by the console",
+          g.player_save_dir("Alex", {"system": "n64", "stem": "Mario"}),
+          os.path.join(root, "n64", "Mario", "Alex"))
+    check("Cachy Console's own files kept out of the way",
+          os.path.dirname(g.players_file()), os.path.join(root, ".cachy-console"))
+
+
 for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
              test_gamepad, test_players, test_nas_shares, test_several_folders,
-             test_esde):
+             test_esde, test_pocket, test_saves_layout):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

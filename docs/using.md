@@ -406,7 +406,7 @@ the Game Library, or `cachy-console games controllers`).
   every time they start; saving a layout turns that off for that emulator, so
   your buttons stay. `cachy-console-controllers automap dolphin on` hands it back.
 - **On the NAS.** Layouts, and which game uses which, are kept beside the
-  players' saves (`<saves>/_controllers`), so every PC has them. The newer copy
+  saves folder (`<saves>/.cachy-console/controllers`), so every PC has them. The newer copy
   wins; a layout deleted on one PC is deleted on the others.
 
 RetroArch keeps its own layouts per game: in a game open the Quick Menu, then
@@ -418,6 +418,48 @@ cachy-console-controllers save dolphin "Mario Kart"
 cachy-console-controllers use dolphin "Xbox style"
 cachy-console-controllers sync               to and from the NAS now
 ```
+
+#### Where saves go
+
+Every emulator's saves go into one folder on the NAS (**Where game saves go
+on the NAS**; empty means `saves` inside your games folder), sorted by console:
+
+```
+saves/
+  snes/Super Metroid (Japan, USA) (En,Ja)/Alex/retroarch/saves/….srm
+  gamecube/Super Smash Bros. Melee (USA)/Alex/dolphin/…
+  psx/Crash Bandicoot (USA)/Sam/duckstation/…
+  .cachy-console/      players and button layouts
+```
+
+A console folder you already have under a usual name (`psx`, `gamecube`,
+`PlayStation 1`) is used as it is. Each player's folder has `save.json`
+(when and where it was last saved) and `history/`, where every replaced save is
+kept, dated. The address can be typed as the file manager shows it, e.g.
+`smb://nas.local/Games/saves`, once that share is connected.
+
+#### Analogue Pocket
+
+Put the Pocket's microSD card in this PC and its saves are synced with the NAS
+by themselves (a notification says what moved; eject the card before taking it
+out). Game Boy, Game Boy Color, GBA, NES, SNES, Master System and Game Gear:
+the Pocket's openFPGA cores and RetroArch keep those saves as the same bytes.
+
+- A save played on the Pocket goes to the NAS as that player's save; the next
+  time the game is played here it comes down, as from any other PC.
+- A save played here goes onto the card, for every game whose ROM is on it.
+- Played on both since the last sync: the newer is kept, the other goes into
+  the NAS history.
+- Saves are matched by ROM name, so give a game the same file name on the
+  Pocket (`Assets/<console>/common/`) as on the NAS. A save for a game the NAS
+  does not have yet is kept under its name, ready for when it is added.
+- Whose saves: **Cachy Console → Emulators → Whose saves the Pocket has**
+  (`POCKET_PLAYER`); empty means the only player, else the last who played.
+- `cachy-console games pocket --dry-run` shows what a sync would do;
+  `cachy-console games pocket` syncs now.
+
+Cartridge saves stay on the cartridge, and Memories (save states) are the
+Pocket's own; neither is synced.
 
 #### Laying out the NAS
 

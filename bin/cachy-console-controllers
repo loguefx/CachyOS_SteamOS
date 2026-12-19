@@ -16,7 +16,7 @@ Ryujinx starts. Saving a layout for one of those switches AutoMap off for it,
 so the buttons saved are the buttons used.
 
 Layouts, and which game uses which, are kept on the NAS beside the players'
-saves (<saves>/_controllers), so every PC has them.
+saves (<saves>/.cachy-console/controllers), so every PC has them.
 
 Who is player 1, 2, 3, 4 is Steam's controller order: every emulator sees
 Steam's controllers in that order (cachy-console-pads swap changes it).
@@ -361,7 +361,7 @@ def set_game_layout(game_id, emu_key, name):
 # newer one wins, both ways.
 
 def nas_folder():
-    """<players' saves>/_controllers, or "" with no NAS game library set."""
+    """<saves>/.cachy-console/controllers, or "" with no NAS game library set."""
     try:
         here = os.path.dirname(os.path.realpath(__file__))
         loader = importlib.machinery.SourceFileLoader(
@@ -372,7 +372,7 @@ def nas_folder():
         root = games.saves_root()
     except Exception:  # noqa: BLE001 -- no library, no NAS copy
         return ""
-    return os.path.join(root, "_controllers") if root else ""
+    return os.path.join(root, games.META, "controllers") if root else ""
 
 
 def _stamp(meta):

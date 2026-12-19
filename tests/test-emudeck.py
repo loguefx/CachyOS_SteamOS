@@ -308,8 +308,14 @@ with open(os.path.join(lists, "emulators", "gamelist.xml"), "w") as fh:
              '<playcount>3</playcount></game>\n'
              '<game><path>./pcsx2-qt.sh</path><name>My PS2</name></game>\n</gameList>\n')
 changed = ed.name_esde_emulators(roms, lists, check_running=False)
-check("each emulator named with its consoles", sorted(changed),
-      ["Dolphin (GameCube & Wii)", "Ryujinx (Nintendo Switch)"])
+check("each emulator named with its consoles, and the Controllers screen there",
+      sorted(changed), ["Dolphin (GameCube & Wii)", "Ryujinx (Nintendo Switch)",
+                        "⚙ Controllers & players"])
+script = os.path.join(roms, "emulators", "cachy-console-controllers.sh")
+check("which ES-DE can run", (os.access(script, os.X_OK),
+                              "cachy-console-games' controllers" in open(script).read()
+                              or "cachy-console-games controllers" in open(script).read()),
+      (True, True))
 with open(os.path.join(lists, "emulators", "gamelist.xml")) as fh:
     text = fh.read()
 check("its play count kept, a name typed in ES-DE kept, unknown ones left alone",

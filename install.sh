@@ -199,7 +199,10 @@ if (( WITH_SERVICES )); then
     say
     say "== services =="
     mkdir -p "$UNIT_DIR"
-    for unit in cachy-console-watch cachy-console-audio; do
+    # A service new in this version is switched on even in an update.
+    new_pocket=0
+    [[ -e "$UNIT_DIR/cachy-console-pocket.service" ]] || new_pocket=1
+    for unit in cachy-console-watch cachy-console-audio cachy-console-pocket; do
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
@@ -207,11 +210,14 @@ if (( WITH_SERVICES )); then
     if (( UPDATING )); then
         # An update keeps whatever was chosen: a service someone switched off
         # stays off. Running ones are restarted onto the new code.
-        systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service
+        systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
+            cachy-console-pocket.service
+        (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
         say "  updated; services left as they were, running ones restarted."
     else
         systemctl --user enable --now cachy-console-watch.service
         systemctl --user enable --now cachy-console-audio.service
+        systemctl --user enable --now cachy-console-pocket.service
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi

@@ -41,6 +41,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -590,7 +591,39 @@ def esde_running(proc="/proc"):
     return False
 
 
+# Cachy Console's own entry in the same list: the Controllers screen, there
+# with or without a NAS library.
+ESDE_CONTROLLERS_STEM = "cachy-console-controllers"
+ESDE_CONTROLLERS_TITLE = "⚙ Controllers & players"
+
+
+def controllers_script():
+    games = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-games")
+    return ("#!/bin/sh\n# Cachy Console: who is which player, and button layouts.\n"
+            f"exec {shlex.quote(games)} controllers\n")
+
+
+def add_controllers_entry(folder):
+    """The Controllers screen as an entry in ES-DE's Emulators list."""
+    if not os.path.isdir(folder):
+        return False
+    path = os.path.join(folder, f"{ESDE_CONTROLLERS_STEM}.sh")
+    body = controllers_script()
+    try:
+        with open(path) as fh:
+            if fh.read() == body:
+                return False
+    except OSError:
+        pass
+    with open(path, "w") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+    return True
+
+
 def emulator_title(stem):
+    if stem == ESDE_CONTROLLERS_STEM:
+        return ESDE_CONTROLLERS_TITLE
     if stem in ESDE_EMULATORS:
         emu, consoles = ESDE_EMULATORS[stem]
         return f"{emu} ({consoles})"
@@ -606,6 +639,9 @@ def name_esde_emulators(roms=None, gamelists=None, check_running=True):
         roms = emudeck_paths().get("romsPath") or os.path.join(HOME, "Emulation", "roms")
     folder = os.path.join(roms, "emulators")
     gamelists = gamelists or os.path.join(esde_home(), "gamelists")
+    if check_running and esde_running():
+        return []
+    add_controllers_entry(folder)
     try:
         stems = sorted(n[:-3] for n in os.listdir(folder) if n.endswith(".sh"))
     except OSError:
@@ -622,7 +658,7 @@ def name_esde_emulators(roms=None, gamelists=None, check_running=True):
     games = {}
     for game in root.findall("game"):
         games[(game.findtext("path") or "").lstrip("./")] = game
-    ours = {emulator_title(s) for s in ESDE_EMULATORS}
+    ours = {emulator_title(s) for s in ESDE_EMULATORS} | {ESDE_CONTROLLERS_TITLE}
     changed = []
     for stem in stems:
         title = emulator_title(stem)
