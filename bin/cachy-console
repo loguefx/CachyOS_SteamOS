@@ -139,6 +139,7 @@ SERVICE_KEYS = frozenset(("STEAM_BUTTON", "GUIDE_PRIMARY_ONLY", "AUDIO_FOCUS",
                           "SCREEN_CEC", "SCREEN_OFF_AFTER", "SCREEN_WAKE_WAIT",
                           "SCREEN_HA_URL", "SCREEN_HA_TOKEN", "SCREEN_HA_ENTITY",
                           "SCREEN_HA_OFF_DELAY", "SCREEN_HA_SETTLE",
+                          "SCREEN_LAMP_CARE",
                           "SCREEN_WAIT_WARM", "SCREEN_WARM_WAIT",
                           # Read by the Cachy Console window.
                           "UPDATE_CHECK"))
@@ -2576,8 +2577,10 @@ DECKY={DECKY}
 # SCREEN_HA_ENTITY is a Home Assistant smart plug (switch.projector) the screen
 # is plugged into: list them with `cachy-console screen devices`. SCREEN_HA_URL
 # is found on the network when empty; SCREEN_HA_TOKEN is a long-lived access
-# token (HA profile, Security tab). The plug is switched off SCREEN_HA_OFF_DELAY
-# seconds after leaving, so a projector can cool down first.
+# token (HA profile, Security tab). With SCREEN_LAMP_CARE=on the plug is switched
+# off only once a projector's lamp is known to be out (the plug's power reading,
+# PJLink or CEC) and SCREEN_HA_OFF_DELAY seconds have passed since; when that
+# can't be known, it stays on. off, for a TV: that long after leaving.
 # See: cachy-console screen status
 SCREEN_WAKE=auto
 SCREEN_PJLINK=
@@ -2593,6 +2596,7 @@ SCREEN_HA_URL=
 SCREEN_HA_TOKEN=
 SCREEN_HA_ENTITY=
 SCREEN_HA_OFF_DELAY=120
+SCREEN_LAMP_CARE=on
 
 # Extra arguments passed straight to gamescope, for anything not covered above.
 # For example: EXTRA_GAMESCOPE_ARGS=--hdr-itm-enabled

@@ -821,9 +821,10 @@ def cec_power(config, on):
 #
 # Cutting a projector's mains while its lamp is lit, or while its fan is still
 # cooling it, shortens the lamp's life. So the plug is switched off last, and
-# SCREEN_HA_OFF_DELAY seconds later (in the background, so leaving console mode
-# does not wait): PJLink or CEC put it in standby first, and the fan gets to
-# finish. Coming back to console mode in that window cancels the switch-off.
+# only once the lamp is known to be out (SCREEN_LAMP_CARE, wait_for_cool) and
+# SCREEN_HA_OFF_DELAY seconds have passed since then, in the background, so
+# leaving console mode does not wait. Not knowing means leaving the power on.
+# Coming back to console mode meanwhile cancels the switch-off.
 
 class HomeAssistantError(Exception):
     pass
@@ -1256,6 +1257,131 @@ def ha_off_delay(config):
         return 120.0
 
 
+# -- a projector cooling down ------------------------------------------------
+#
+# The plug is cut on what the projector is doing, not on a timer alone: a lamp
+# still lit when the time is up would lose its fan at its hottest. The plug's
+# power reading says when the lamp went out, and PJLink or CEC can too.
+
+LAMP_COOL_MIN = 60.0    # seconds from lamp out to power off, whatever is set
+LAMP_STEADY = 20.0      # seconds the draw must have held: the fan has stopped changing
+LAMP_STEADY_W = 3.0     # watts it may move in that time
+LAMP_LOOK = 5.0         # seconds between looks
+LAMP_REMIND = 600.0     # still lit this long after leaving: say so, once
+LAMP_GIVE_UP = 12 * 3600.0
+
+
+def lamp_care(config):
+    return _setting(config, "SCREEN_LAMP_CARE", "on").lower() not in OFF_WORDS
+
+
+def lamp_now(config, sensor):
+    """("lit", "out" or None when nothing can say, watts or None)."""
+    watts = None
+    if sensor:
+        try:
+            watts = ha_watts(config, sensor)
+        except HomeAssistantError:
+            pass
+    if watts is not None and watts >= WARM_FLOOR:
+        return "lit", watts
+    says = pjlink_power_status(config)
+    if says is None and not sensor:
+        says = cec_power_status(config)
+    if says in ("on", "warming", "cooling"):
+        return "lit", watts
+    if says == "standby" or watts is not None:
+        return "out", watts
+    return None, None
+
+
+def wait_for_cool(config, delay, wanted=lambda: True, remind=lambda: None,
+                  clock=time.monotonic, nap=time.sleep, limit=LAMP_GIVE_UP):
+    """Wait until the lamp has been out for `delay` seconds (LAMP_COOL_MIN at
+    least) and the draw has settled. True when the power may be cut; False when
+    it may not: no longer wanted, or never known to be cool."""
+    delay = max(delay, LAMP_COOL_MIN)
+    start = clock()
+    sensor = None
+    out_since = None
+    samples = []
+    reminded = False
+    while wanted():
+        if sensor is None:
+            try:
+                sensor = ha_power_sensor(config)
+            except HomeAssistantError:
+                pass
+        lamp, watts = lamp_now(config, sensor)
+        now = clock()
+        if lamp == "out":
+            if out_since is None:
+                out_since, samples = now, []
+            samples = [(t, w) for t, w in samples if t >= now - LAMP_STEADY]
+            if watts is not None:
+                samples.append((now, watts))
+            draws = [w for _t, w in samples]
+            if now - out_since >= delay and \
+                    (not draws or max(draws) - min(draws) <= LAMP_STEADY_W):
+                return wanted()
+        else:
+            # Lit, or no answer: an unknown is never counted as cooling.
+            out_since = None
+            if not reminded and now - start >= LAMP_REMIND:
+                reminded = True
+                remind()
+        if now - start >= limit:
+            return False
+        nap(LAMP_LOOK)
+    return False
+
+
+def remind_lamp_lit():
+    try:
+        subprocess.run(["notify-send", "-a", "Cachy Console", "-i", "video-display",
+                        "The projector is still on",
+                        "Turn it off with its remote. Its smart plug stays on until the lamp "
+                        "has gone out and cooled."], timeout=5, capture_output=True)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
+def out_for(config, sensor):
+    """Seconds the plug's reading has been what it is now, or 0 when unknown:
+    a projector off since this morning needs no cooling."""
+    from datetime import datetime, timezone
+    try:
+        item = ha_request(ha_url(config), _setting(config, "SCREEN_HA_TOKEN", ""),
+                          f"states/{sensor[0]}")
+        since = datetime.fromisoformat(item["last_changed"].replace("Z", "+00:00"))
+        return max(0.0, (datetime.now(timezone.utc) - since).total_seconds())
+    except (HomeAssistantError, KeyError, TypeError, ValueError, AttributeError):
+        return 0.0
+
+
+def restart_by_plug(config, connector, nap=time.sleep):
+    """A projector in standby on a plug that is on, with nothing else to wake
+    it: power off and on again, once its lamp is cool."""
+    try:
+        sensor = ha_power_sensor(config)
+        if not sensor or lamp_now(config, sensor)[0] != "out":
+            return False
+        print(f"{connector} is in standby; restarting it from its plug once its lamp is cool…",
+              flush=True)
+        if out_for(config, sensor) < LAMP_COOL_MIN and \
+                not wait_for_cool(config, LAMP_COOL_MIN, limit=2 * LAMP_COOL_MIN):
+            return False
+        if lamp_now(config, sensor)[0] != "out":
+            return False
+        ha_power(config, False)
+        nap(5)
+        ha_power(config, True)
+        return True
+    except HomeAssistantError as exc:
+        print(f"cachy-console-display: Home Assistant: {exc}", file=sys.stderr)
+        return False
+
+
 def ha_cancel_pending():
     """Stop a delayed switch-off still waiting. True when there was one."""
     try:
@@ -1287,7 +1413,7 @@ def ha_cancel_pending():
 def ha_schedule_off(config):
     """Switch the plug off after SCREEN_HA_OFF_DELAY, without waiting for it."""
     delay = ha_off_delay(config)
-    if delay <= 0:
+    if delay <= 0 and not lamp_care(config):
         ha_power(config, False)
         return "now"
     ha_cancel_pending()
@@ -1298,13 +1424,39 @@ def ha_schedule_off(config):
     os.makedirs(os.path.dirname(HA_PENDING), exist_ok=True)
     with open(HA_PENDING, "w") as fh:
         fh.write(str(proc.pid))
+    if lamp_care(config):
+        return f"{max(delay, LAMP_COOL_MIN):g}s after its lamp goes out"
     return f"in {delay:g}s"
 
 
 def cmd_ha_power(args):
     config = read_config()
-    if args.after:
+
+    def still_pending():
+        try:
+            with open(HA_PENDING) as fh:
+                return fh.read().strip() == str(os.getpid())
+        except OSError:
+            return False
+
+    if args.pending and lamp_care(config):
+        # The file naming this process is written just after it is started.
+        for _ in range(50):
+            if still_pending():
+                break
+            time.sleep(0.1)
+        if not wait_for_cool(config, args.after, still_pending, remind_lamp_lit):
+            return 0
+    elif args.after:
         time.sleep(args.after)
+    if args.state == "off" and not args.pending and not args.force and lamp_care(config):
+        try:
+            lit = lamp_now(config, ha_power_sensor(config))[0] == "lit"
+        except HomeAssistantError:
+            lit = False
+        if lit:
+            raise DisplayError("the projector's lamp is lit: turn it off with its remote and let "
+                               "it cool first (--force cuts the power anyway)")
     if args.pending:
         # Only the switch-off still on the books: a console mode started since
         # has taken it off them.
@@ -1526,6 +1678,14 @@ def cmd_screen_wake(args):
         if cec_silent and powered:
             # PJLink went through, so this is only worth a mention.
             print(f"cachy-console-display: HDMI-CEC: {cec_silent}", file=sys.stderr)
+        # Its plug was on already and the projector just off: nothing above
+        # reached it, but it starts when it gets power. Console mode turned it
+        # on then, so its plug is console mode's to switch off afterwards.
+        if not powered and not ha_failed and ha_entity(config) \
+                and (ours or lamp_care(config)) and restart_by_plug(config, connector):
+            done["ha"] = True
+            powered.append("Home Assistant")
+            plugged_now = True
         write_screen_state(done)
         # An adapter that is there but cannot be used, or a TV that does not
         # answer it, is the thing to fix, so it is what is said, rather than the
@@ -1581,7 +1741,11 @@ def cmd_screen_sleep(args):
                 write_full_power(sensor, watts)
         except HomeAssistantError:
             pass
-    if done.get("output"):
+    # With no PJLink or CEC to put a projector in standby, losing its signal is
+    # what does (its own Auto Power Off), and the plug waits for that.
+    no_signal = switch_off and done.get("ha") and lamp_care(config) \
+        and not done.get("pjlink") and not done.get("cec")
+    if done.get("output") or no_signal:
         switch_output(connector, False)
         print(f"switched {connector} back off")
     if switch_off and done.get("pjlink"):
@@ -1635,8 +1799,10 @@ def cmd_screen_status(args):
     entity = ha_entity(config)
     if entity:
         try:
-            print(f"  Home Assistant: {entity} is {ha_state(config)} "
-                  f"(switched off {ha_off_delay(config):g}s after leaving)")
+            print(f"  Home Assistant: {entity} is {ha_state(config)} " + (
+                     f"(switched off {max(ha_off_delay(config), LAMP_COOL_MIN):g}s after the "
+                     "lamp goes out)" if lamp_care(config) else
+                     f"(switched off {ha_off_delay(config):g}s after leaving)"))
             sensor = ha_power_sensor(config)
             if sensor:
                 full = read_full_power(sensor)
@@ -1646,6 +1812,9 @@ def cmd_screen_status(args):
                          + (f" (fully on: {full:g} W)" if full else "") if wait
                          else "Big Picture starts as the lamp warms up "
                          "(SCREEN_WAIT_WARM=full waits for it)"))
+            elif lamp_care(config) and not pjlink_target(config) and not cec_method(config):
+                print("  power: nothing here can tell when the lamp is out, so the plug is left "
+                      "on (SCREEN_LAMP_CARE=off for a TV)")
         except HomeAssistantError as exc:
             print(f"  Home Assistant: {entity} — {exc}")
     else:
@@ -3147,6 +3316,8 @@ def main():
     p.add_argument("state", choices=("on", "off"))
     p.add_argument("--after", type=float, default=0, help="wait this many seconds first")
     p.add_argument("--pending", action="store_true", help=argparse.SUPPRESS)
+    p.add_argument("--force", action="store_true",
+                   help="cut the power even while a projector's lamp is lit")
     p.set_defaults(func=cmd_ha_power)
 
     p = sub.add_parser("screen-status", help="how the saved screen can be woken")

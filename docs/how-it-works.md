@@ -104,9 +104,15 @@ it, using whichever of these the screen supports:
    is switched on first. A projector set to power up when it gets power
    (Optoma's *Direct Power On*) then comes on by itself; one that waits in
    standby is turned on with PJLink or CEC as above, a few seconds later. On
-   leaving, PJLink or CEC put it in standby first, and the plug goes off
-   `SCREEN_HA_OFF_DELAY` seconds later (120 by default), so the lamp is never
-   cut while it is lit or cooling. A plug someone else had on is left on.
+   leaving, PJLink or CEC put it in standby first; without them its HDMI signal
+   is switched off, and the projector's own *Auto Power Off* does it. The plug
+   goes off `SCREEN_HA_OFF_DELAY` seconds (120 by default) after the lamp is
+   seen to be out, from the plug's power reading, PJLink or CEC. A lamp that
+   stays lit, or a projector nothing can ask, keeps its power
+   (`SCREEN_LAMP_CARE`). A plug someone else had on is left on, with one
+   exception: a projector that is off on a plug that is on, with no PJLink or
+   CEC to wake it, is restarted from the plug (its reading must show the lamp
+   out and cool), and the plug is then switched off afterwards as usual.
 
 **Waiting for the picture.** A screen's HDMI connects before its picture is
 ready: a TV is still starting, and a projector's lamp takes a minute or more to

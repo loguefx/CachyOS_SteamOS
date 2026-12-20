@@ -566,6 +566,7 @@ class HomeAssistant:
                     return
                 names = {"switch.projector_plug": "Projector plug", "light.lamp": "Lamp"}
                 items = [{"entity_id": e, "state": st,
+                          "last_changed": "2026-01-01T00:00:00.000000+00:00",
                           "attributes": {"friendly_name": names.get(e, e)}}
                          for e, st in ha.states.items()]
                 if self.path == "/api/states":
@@ -649,7 +650,8 @@ class HomeAssistant:
 
 hass = HomeAssistant()
 ha_conf = (f"SCREEN_HA_URL={hass.url}\nSCREEN_HA_TOKEN=abc123\n"
-           "SCREEN_HA_ENTITY=switch.projector_plug\nSCREEN_HA_SETTLE=3\n")
+           "SCREEN_HA_ENTITY=switch.projector_plug\nSCREEN_HA_SETTLE=3\n"
+           "SCREEN_LAMP_CARE=off\n")
 configure("")
 config = ccd.read_config()
 config.update(SCREEN_HA_URL=hass.url, SCREEN_HA_TOKEN="abc123")
@@ -746,6 +748,120 @@ check("and the plug is still console mode's to switch off", record().get("ha"), 
 configure(ha_conf + "SCREEN_HA_OFF_DELAY=0\n")
 sleep()
 check("which it does on the next leaving", hass.calls[-1], ("off", "switch.projector_plug"))
+
+print()
+print("never cutting a projector's power while it is hot")
+
+
+def cool(curve, delay=120, sensor=("sensor.projector_plug_power", "W"), says=None,
+         wanted=lambda t: True, limit=3600):
+    """(may the power be cut, seconds that took, reminders)"""
+    clock = {"t": 0.0}
+    names = ("ha_power_sensor", "ha_watts", "pjlink_power_status", "cec_power_status")
+    real = {n: getattr(ccd, n) for n in names}
+    reminders = []
+
+    def at(points):
+        return [v for t, v in points if t <= clock["t"]][-1]
+    ccd.ha_power_sensor = lambda c: sensor
+    ccd.ha_watts = lambda c, s: at(curve)
+    ccd.pjlink_power_status = lambda c: at(says) if says else None
+    ccd.cec_power_status = lambda c: None
+    try:
+        ok = ccd.wait_for_cool({}, delay, lambda: wanted(clock["t"]),
+                               lambda: reminders.append(clock["t"]), limit=limit,
+                               clock=lambda: clock["t"],
+                               nap=lambda n: clock.__setitem__("t", clock["t"] + n))
+    finally:
+        for n, f in real.items():
+            setattr(ccd, n, f)
+    return ok, round(clock["t"]), len(reminders)
+
+
+# Measured on the real Optoma turned off with its plug on: 276 W, 11 W, 0 W.
+ok, t, said = cool([(0, 276.5), (300, 11.3), (308, 0.0)])
+check("the cool-down counts from the lamp going out, not from leaving", (ok, t, said),
+      (True, 420, 0))
+check("a lamp that stays lit is never cut, and that is said once",
+      cool([(0, 276.5)]), (False, 3600, 1))
+check("a delay of 0 still leaves it a minute", cool([(0, 0.0)], delay=0)[:2], (True, 60))
+ok, t, _ = cool([(0, 276.5), (10, 5.0), (60, 270.0), (200, 0.0)])
+check("lit again meanwhile starts the cool-down over", (ok, t), (True, 320))
+ok, t, _ = cool([(0, 0.0), (100, None), (200, 0.0)])
+check("readings lost meanwhile do not count as cooling", (ok, t), (True, 320))
+ok, t, _ = cool([(0, 30.0), (110, 18.0), (130, 6.0)])
+check("a fan still slowing down is waited for", (ok, t > 145), (True, True))
+check("nothing to tell by: the power stays on", cool([(0, None)], sensor=None)[0], False)
+ok, t, _ = cool([(0, None)], sensor=None,
+                says=[(0, "on"), (10, "cooling"), (90, "standby")])
+check("PJLink's own cooling and standby are enough without a reading", (ok, t), (True, 210))
+ok, t, _ = cool([(0, 11.0)], says=[(0, "cooling"), (90, "standby")])
+check("and its cooling is believed over a low reading", (ok, t), (True, 210))
+check("called off while it waits", cool([(0, 0.0)], wanted=lambda t: t < 50)[:2], (False, 50))
+
+# The real background process, with a plug that reads a lit lamp.
+care = ha_conf.replace("SCREEN_LAMP_CARE=off\n", "")
+hass.states["sensor.projector_plug_power"] = "276.5"
+hass.attributes["sensor.projector_plug_power"] = {"device_class": "power",
+                                                  "unit_of_measurement": "W"}
+hass.calls.clear()
+hass.states["switch.projector_plug"] = "off"
+configure(care + "SCREEN_WAIT_WARM=off\nSCREEN_HA_OFF_DELAY=0\n")
+set_tv("gone")
+wake()
+set_tv("on")
+with open(ccd.SCREEN_STATE, "w") as fh:     # KWin switched it on by itself
+    json.dump({"connector": "HDMI-A-1", "ha": True}, fh)
+sleep()
+time.sleep(3)
+check("leaving with the lamp lit leaves its power on, whatever the delay", hass.calls,
+      [("on", "switch.projector_plug")])
+check("and takes its signal away, so the projector turns itself off", tv(), "off")
+check("coming back calls the switch-off off", (ccd.ha_cancel_pending(),
+                                               os.path.exists(ccd.HA_PENDING)), (True, False))
+
+
+def by_hand(*more):
+    args = type("A", (), {"after": 0, "pending": False, "state": "off", "force": bool(more)})
+    try:
+        return ccd.cmd_ha_power(args)
+    except ccd.DisplayError as exc:
+        return "lamp is lit" in str(exc)
+
+
+check("ha-power off refuses a lit lamp", (by_hand(), hass.calls[-1][0]), (True, "on"))
+check("unless forced", (by_hand("force"), hass.calls[-1][0]), (0, "off"))
+
+# Back while it is in standby on our plug, with nothing else to wake it.
+hass.states["sensor.projector_plug_power"] = "0.0"
+hass.states["switch.projector_plug"] = "on"
+hass.calls.clear()
+try:
+    check("a cooled projector in standby is restarted from its plug",
+          (ccd.restart_by_plug(ccd.read_config(), "HDMI-A-1", nap=lambda n: None),
+           [c[0] for c in hass.calls]), (True, ["off", "on"]))
+    hass.states["sensor.projector_plug_power"] = "276.5"
+    hass.calls.clear()
+    check("a lit one never is", (ccd.restart_by_plug(ccd.read_config(), "HDMI-A-1"), hass.calls),
+          (False, []))
+    configure(care + "SCREEN_WAIT_WARM=off\n")
+    hass.calls.clear()
+    set_tv("gone")
+    rc, _ = wake()
+    check("a lit projector that is not seen is not restarted from a plug left on",
+          (rc, hass.calls), (2, []))
+    hass.states["sensor.projector_plug_power"] = "0.0"
+    rc, _ = wake()
+    check("one that is just off, its plug on, is: and the plug is ours afterwards",
+          (rc, [c[0] for c in hass.calls], tv(), record().get("ha")),
+          (0, ["off", "on"], "on", True))
+finally:
+    if os.path.exists(ccd.SCREEN_STATE):
+        os.remove(ccd.SCREEN_STATE)
+del hass.attributes["sensor.projector_plug_power"]
+hass.states["sensor.projector_plug_power"] = "off"
+hass.states["switch.projector_plug"] = "off"
+set_tv("gone")
 
 print()
 print("waiting for a projector's lamp, from its plug's power reading")

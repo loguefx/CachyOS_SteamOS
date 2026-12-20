@@ -215,9 +215,15 @@ ALL_SETTINGS = (
         Setting("SCREEN_HA_URL", "text", "Home Assistant's address", "",
                 hint="Leave empty to find it on the network, or e.g. "
                      "http://homeassistant.local:8123"),
+        Setting("SCREEN_LAMP_CARE", "bool", "Never cut a projector's power while it is hot",
+                "on",
+                hint="The plug is switched off only once the lamp is out (the plug's power "
+                     "reading, PJLink or HDMI-CEC say so) and has cooled. Set the "
+                     "projector's own Auto Power Off to a few minutes: it then turns "
+                     "itself off when console mode ends. Turn this off for a TV."),
         Setting("SCREEN_HA_OFF_DELAY", "text", "Seconds before the plug is switched off", "120",
-                hint="After leaving console mode. Lets a projector's fan cool the lamp "
-                     "before its power is cut; 0 switches it off straight away."),
+                hint="Counted from when a projector's lamp goes out, 60 at least. With the "
+                     "switch above off: from leaving console mode, and 0 is straight away."),
         Setting("SCREEN_HA_SETTLE", "text", "Seconds to let it start from the plug", "8",
                 hint="Once the plug is on, how long to wait for a projector that powers "
                      "up by itself before turning it on with HDMI-CEC or PJLink."),
