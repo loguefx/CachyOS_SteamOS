@@ -222,6 +222,62 @@ def test_parsers_and_commands():
     write(os.path.join(g.RA_CORES, "snes9x_libretro.so"))
 
 
+def test_eden_first_and_online():
+    print("Eden before Ryujinx for the Switch; Eden's online name")
+    ps = {"switch": [{"title": "Ryujinx", "exe": "/sd/launchers/ryujinx.sh", "args": "${filePath}"},
+                     {"title": "Eden", "exe": "/sd/launchers/eden.sh",
+                      "args": "vblank_mode=0 %command% -f -g \"${filePath}\""}]}
+    write(os.path.join(LAUNCHERS, "ryujinx.sh"), "#!/bin/sh\n", 0o755)
+    try:
+        check("only Ryujinx installed: Ryujinx", g.pick_parser("switch", ps)["title"], "Ryujinx")
+        write(os.path.join(LAUNCHERS, "eden.sh"), "#!/bin/sh\n", 0o755)
+        check("both: Eden, though listed second", g.pick_parser("switch", ps)["title"], "Eden")
+        argv, _env = g.build_command(g.pick_parser("switch", ps), "/g/MK8.nsp")
+        check("  full screen, as EmuDeck starts it", argv[1:], ["-f", "-g", "/g/MK8.nsp"])
+    finally:
+        for n in ("ryujinx.sh", "eden.sh"):
+            if os.path.exists(os.path.join(LAUNCHERS, n)):
+                os.remove(os.path.join(LAUNCHERS, n))
+    check("Play online for both emulators", sorted(g.ONLINE_EMULATORS), ["dolphin", "eden"])
+    check("a room name as Eden takes it", g.eden_nickname("Sam=1 ☺"), "Sam1")
+    check("  too short: made long enough", g.eden_nickname("Al"), "Al Player")
+    check("  nothing usable", g.eden_nickname("☺☺"), "Player")
+    check("  at most 20", len(g.eden_nickname("A" * 40)), 20)
+    cfg = os.path.join(HOME, ".config", "eden", "qt-config.ini")
+    write(cfg,
+                "[UI]\ntheme=dark\nMultiplayer\\nickname\\default=true\nMultiplayer\\nickname=\n"
+                "Multiplayer\\port=24872\n\n[Renderer]\nx=1\n")
+    check("set as Eden's name in rooms", g.eden_online_setup("Sam", cfg), "Sam Player")
+    text = open(cfg).read()
+    check("  to join and to host, as not-default; the rest kept", text,
+          "[UI]\ntheme=dark\nMultiplayer\\nickname\\default=false\nMultiplayer\\nickname=Sam Player\n"
+          "Multiplayer\\room_nickname\\default=false\nMultiplayer\\room_nickname=Sam Player\n"
+          "Multiplayer\\port=24872\n\n[Renderer]\nx=1\n")
+
+
+def test_controller_settings():
+    print("each emulator opened for its controller settings")
+    check("every emulator on the Controllers screen can be opened",
+          sorted(k for k in g.ctl.EMULATORS if k not in g.CONTROLLER_SETTINGS), [])
+    made = [n for n in ("duckstation.sh", "eden.sh", "xemu-emu.sh")
+            if not os.path.exists(os.path.join(LAUNCHERS, n))]
+    if "xemu-emu.sh" in made:
+        check("not installed: not offered", g.controller_settings_command("xemu"), None)
+    for n in made:
+        write(os.path.join(LAUNCHERS, n), "#!/bin/sh\n", 0o755)
+    try:
+        argv, where = g.controller_settings_command("duckstation")
+        check("DuckStation: its Big Picture mode, worked with a controller",
+              (argv, where), (["bash", os.path.join(LAUNCHERS, "duckstation.sh"), "-bigpicture"],
+                              "Big Picture opens: Settings → Controllers"))
+        check("Eden: its window, and where its controls are",
+              g.controller_settings_command("eden"),
+              (["bash", os.path.join(LAUNCHERS, "eden.sh")], "Emulation → Configure → Controls"))
+    finally:
+        for n in made:
+            os.remove(os.path.join(LAUNCHERS, n))
+
+
 def test_scan():
     print("reading the NAS library")
     code, out = quiet(g.cmd_scan)
@@ -999,8 +1055,8 @@ def test_emulator_folders():
     write(files["duckstation"][0], "[Main]\nX = 1\n\n[GameList]\nRecursivePaths = /local/psx\n")
     write(files["cemu"][0], "<content>\n    <GamePaths>\n\t\t<Entry>/local/wiiu</Entry>\n"
                             "\t</GamePaths>\n</content>\n")
-    write(files["ryujinx"][0], json.dumps({"a": 1, "game_dirs": ["/local/switch"], "z": 2},
-                                          indent=2) + "\n")
+    write(files["eden"][0], "[UI]\nPaths\\gamedirs\\1\\path=/local/switch\n"
+                            "Paths\\gamedirs\\size=1\n")
     write(files["azahar"][0], "[UI]\nPaths\\gamedirs\\1\\path=INSTALLED\n"
                               "Paths\\gamedirs\\size=1\n")
     before = {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}
@@ -1023,7 +1079,7 @@ def test_emulator_folders():
     g.ctl.running = lambda emu: False
     added = g.sync_emulator_folders(games=games, log=lambda m: None)
     check("added to every emulator that has a list", sorted(added),
-          ["azahar", "cemu", "dolphin", "duckstation", "ryujinx"])
+          ["azahar", "cemu", "dolphin", "duckstation", "eden"])
     rd = files["dolphin"]
     check("Dolphin: its own folders, then this PC's downloaded games; the NAS's taken out",
           rd[2](read(rd[0])), ["/local/gc", "/local/wii", os.path.join(local, "gc"),
@@ -1036,7 +1092,8 @@ def test_emulator_folders():
     check("the rest of Dolphin's settings untouched",
           "[Core]\nCPUThread = True" in read(rd[0]) and "RecursiveISOPaths = True" in read(rd[0]),
           True)
-    for k in ("duckstation", "cemu", "ryujinx", "azahar"):
+    check("Ryujinx isn't set up any more", "ryujinx" in files, False)
+    for k in ("duckstation", "cemu", "eden", "azahar"):
         path, systems, rf, _w = files[k]
         check(f"{k}: its download folder beside its own",
               rf(read(path))[-1], os.path.join(local, systems[0]))
@@ -1046,7 +1103,7 @@ def test_emulator_folders():
     check("again, NAS off: nothing changes",
           {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}, once)
     os.makedirs(lib, exist_ok=True)
-    write(files["ryujinx"][0], json.dumps({"game_dirs": ["/mine"]}, indent=2) + "\n")
+    write(files["eden"][0], "[UI]\nPaths\\gamedirs\\1\\path=/mine\nPaths\\gamedirs\\size=1\n")
     g.ctl.running = lambda emu: emu.key == "duckstation"
     g.sync_emulator_folders(g.config() | {"GAMES_IN_EMULATORS": "off"}, games=games,
                             log=lambda m: None)
@@ -1054,7 +1111,7 @@ def test_emulator_folders():
           (rd[2](read(rd[0])), read(files["cemu"][0]) == before["cemu"],
            read(files["azahar"][0]) == before["azahar"]),
           (["/local/gc", "/local/wii"], True, True))
-    check("folders the user put there stay", files["ryujinx"][2](read(files["ryujinx"][0])),
+    check("folders the user put there stay", files["eden"][2](read(files["eden"][0])),
           ["/mine"])
     check("an emulator that is open is left for next time",
           files["duckstation"][2](read(files["duckstation"][0]))[-1],
@@ -2107,15 +2164,67 @@ def test_controllers_matched():
            for i in (0, 1)],
           ["0_030079f6de280000ff11000001000000", "0_0300f837de280000ff11000001000000"])
 
+    # Eden: a controller's buttons from its SDL layout (Steam's virtual pad as
+    # SDL3 describes it: xpad buttons, triggers on axes 2 and 5, a hat).
+    xpad = [[1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 1, 1], [1, 2, 0, 0, 1, 2], [1, 3, 0, 0, 1, 3],
+            [1, 6, 0, 0, 1, 4], [1, 8, 0, 0, 1, 5], [1, 7, 0, 0, 1, 6], [1, 9, 0, 0, 1, 7],
+            [1, 10, 0, 0, 1, 8], [1, 4, 0, 0, 1, 9], [1, 5, 0, 0, 1, 10], [3, 0, 1, 0, 1, 11],
+            [3, 0, 4, 0, 1, 12], [3, 0, 8, 0, 1, 13], [3, 0, 2, 0, 1, 14],
+            [2, 0, -32768, 32767, 2, 0], [2, 1, -32768, 32767, 2, 1],
+            [2, 3, -32768, 32767, 2, 2], [2, 4, -32768, 32767, 2, 3],
+            [2, 2, 0, 32767, 2, 4], [2, 5, 0, 32767, 2, 5]]
+    epads = [dict(pads[0], bindings=xpad), dict(pads[1], bindings=xpad),
+             {"name": "Old pad", "guid": pads[2]["guid"]}]
+    check("Eden's id for a controller: SDL's without the name checksum",
+          g.eden_guid("030079f6de280000ff11000001000000"), "03000000de280000ff11000001000000")
+    b0 = g.eden_bindings(epads[0], 0)
+    check("Eden: A is the right face button, as Eden maps it",
+          (b0["button_a"], b0["button_b"]),
+          ("engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:1",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:0"))
+    check("  ZL on its trigger axis, the d-pad on the hat, the left stick",
+          (b0["button_zl"], b0["button_dup"], b0["lstick"]),
+          ("engine:sdl,port:0,guid:03000000de280000ff11000001000000,axis:2,threshold:0.500000,"
+           "invert:+",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,hat:0,direction:up",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,axis_x:0,axis_y:1,"
+           "offset_x:0.000000,offset_y:0.000000,invert_x:+,invert_y:+,deadzone:0.150000"))
+    check("  every Switch button but Capture (an xpad has none) and both sticks", len(b0), 23)
+    check("  no layout from SDL: nothing to write", g.eden_bindings(epads[2], 0), {})
     eden = os.path.join(HOME, "padtest", "qt-config.ini")
-    write(eden, "[Controls]\n"
-          'player_0_button_a="engine:sdl,port:0,guid:0300aaaa28de00000413000002006800,button:1"\n'
-          'player_1_button_a="engine:sdl,port:0,guid:0300f837de280000ff11000001000000,button:1"\n'
-          'player_2_button_a="engine:keyboard,code:65"\n')
-    g.fix_qt_pads(eden, pads, True)
-    check("Eden: per player, by guid and port",
-          re.findall(r"guid:([0-9a-f]+)", read(eden)),
-          ["030079f6de280000ff11000001000000", "0300f837de280000ff11000001000000"])
+    write(eden, "[Controls]\nplayer_0_type=0\n"
+          'player_0_button_a\\default=false\nplayer_0_button_a="engine:keyboard,code:67,toggle:0"\n'
+          "player_1_connected\\default=true\nplayer_1_connected=false\n"
+          'player_1_button_a\\default=false\n'
+          'player_1_button_a="engine:sdl,port:1,guid:03000000de280000ff11000001000000,button:2"\n'
+          "\n[Renderer]\nx=1\n")
+    g.fix_eden_pads(eden, epads)
+    text = read(eden)
+    check("Eden: the keyboard-only player 1 gets the first controller",
+          'player_0_button_a="engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:1"'
+          in text and "player_0_button_a\\default=false" in text, True)
+    check("  player 2, already on the second controller (port 1): their own buttons kept",
+          'player_1_button_a="engine:sdl,port:1,guid:03000000de280000ff11000001000000,button:2"'
+          in text, True)
+    check("  a controller SDL couldn't describe: that player left as it was",
+          "player_2_" in text, False)
+    check("  the rest of Eden's settings kept", text.endswith("\n[Renderer]\nx=1\n"), True)
+    check("again: nothing to change", g.fix_eden_pads(eden, epads), False)
+    sony = {"name": "DualSense", "guid": "030012344c050000e60c000011810000"}
+    xbox = {"name": "Xbox", "guid": "030012345e040000130b000017050000"}
+    valve = {"name": "Steam Controller", "guid": "03002854de2800000413000002006800"}
+    check("the primary controller (PRIMARY_CONTROLLER) first, the rest in SDL's order",
+          [p["name"] for p in g.primary_first([sony, xbox, valve], "steam")],
+          ["Steam Controller", "DualSense", "Xbox"])
+    check("  an Xbox one as primary", [p["name"] for p in g.primary_first([sony, xbox, valve], "xbox")],
+          ["Xbox", "DualSense", "Steam Controller"])
+    check("  not connected, or left to Steam: SDL's order",
+          ([p["name"] for p in g.primary_first([sony, xbox], "switch")],
+           [p["name"] for p in g.primary_first([valve, sony], "off")]),
+          (["DualSense", "Xbox"], ["Steam Controller", "DualSense"]))
+    virtual = [vpad("79f6"), vpad("f837")]
+    check("  under Steam (its virtual pads, already in Cachy Console's order): unchanged",
+          g.primary_first(virtual, "steam"), virtual)
     check("an emulator that goes by place is left alone (nothing to do)",
           g.match_pads("pcsx2", pads=pads, log=lambda m: None), False)
     check("SDL not there: nothing changed", g.match_pads("dolphin", pads=[], log=lambda m: None),
@@ -2457,14 +2566,17 @@ def test_switch_updates_dlc():
           out["autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
     check("set twice, listed once", json.loads(g.ryujinx_set(json.dumps(out), [local]))[
         "autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
-    ini = "[UI]\nfoo=1\n\n[Data%20Storage]\nuse_virtual_sd=true\n" \
-          "external_content_dirs\\1\\path=/mine\nexternal_content_dirs\\size=1\n"
+    ini = "[UI]\nfoo=1\nPaths\\external_content_dirs\\1\\path=/mine\n" \
+          "Paths\\external_content_dirs\\size=1\n\n[Data%20Storage]\nuse_virtual_sd=true\n" \
+          "external_content_dirs\\1\\path=/old/place\nexternal_content_dirs\\size=1\n"
     out = g.eden_set(ini, [local])
-    check("Eden: one of its external content folders, beside the user's own",
-          [ln for ln in out.splitlines() if ln.startswith("external_content_dirs")],
-          ["external_content_dirs\\1\\path=/mine",
-           f"external_content_dirs\\2\\path={os.path.join(local, 'Updates and DLC')}",
-           "external_content_dirs\\size=2"])
+    check("Eden: one of its external content folders ([UI] Paths), beside the user's own",
+          [ln for ln in out.splitlines() if ln.startswith("Paths\\external_content_dirs")],
+          ["Paths\\external_content_dirs\\1\\path=/mine",
+           f"Paths\\external_content_dirs\\2\\path={os.path.join(local, 'Updates and DLC')}",
+           "Paths\\external_content_dirs\\size=2"])
+    check("  the ones an older version put where Eden never looks: gone, the rest kept",
+          out.split("[Data%20Storage]\n", 1)[1], "use_virtual_sd=true\n")
     check("and its game folders as before", "Paths\\gamedirs\\1\\path=" + local in out, True)
 
 
@@ -2776,7 +2888,7 @@ def test_on_this_pc_sections_and_search():
     check("Ⓑ clears it", seen["cleared"], ("", len(systems)))
 
 
-for test in (test_titles, test_parsers_and_commands, test_scan, test_keep_mode_and_saves,
+for test in (test_titles, test_parsers_and_commands, test_eden_first_and_online, test_controller_settings, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
              test_gamepad, test_players, test_nas_shares, test_several_folders,

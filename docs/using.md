@@ -485,9 +485,9 @@ drive is full, the save waits on this PC and is sent once there's room.
 in or under the Switch folder on the NAS (a "DLC" or "Updates" folder, or a
 folder per game). They're matched to the game by the title id in the file
 name, or inside the file when the name has none, and downloaded with it: the
-newest update and every DLC. Ryujinx and Eden are pointed at them (Ryujinx's
-autoload folders, Eden's external content folders) and apply them
-themselves, so nothing is installed by hand. The game's screen says what
+newest update and every DLC. Eden is pointed at them (its external content
+folders, also the NAS's update and DLC folders themselves) and applies them
+itself, so nothing is installed by hand. The game's screen says what
 comes with it.
 
 **Play online.** A GameCube or Wii game's screen in the Game Library has **Play
@@ -495,8 +495,26 @@ online**: it asks who's playing, downloads the game if needed, and opens Dolphin
 with that player's name as the NetPlay nickname and the traversal server set
 (friends join with a code, no router setup) -- for that run only. In Dolphin:
 Tools → Start NetPlay, then Host (pick the game, share the code) or Join (enter
-a friend's code). Everyone needs the same game file and Dolphin version. Online
-play doesn't change saves. The Game Library comes back when Dolphin closes.
+a friend's code); Tools → Browse NetPlay Sessions lists public games anyone
+can join. Everyone needs the same game file and Dolphin version. Online play
+doesn't change saves. The Game Library comes back when Dolphin closes.
+
+A Switch game's screen has **Play online** too, through Eden's online rooms,
+for games with local wireless (LAN) play such as Mario Kart 8 Deluxe. The game
+starts as usual (the player's save fetched first, sent to the NAS after), with
+Eden in a window so its menus can be reached and the player's name as their
+name in rooms. In Eden: Multiplayer → Browse Public Game Lobby (join a room)
+or Direct Connect (a friend's own room), or Emulation → Multiplayer → Create
+Room to host (friends outside your home need port 24872 forwarded on your
+router). Then pick the game's local wireless play. Everyone needs the same
+game version. Games that need Nintendo's own servers can't be played online.
+
+**Eden for the Switch.** Eden is the Switch emulator: with EmuDeck and
+**Keep the emulators up to date** on, Cachy Console installs it when missing
+(EmuDeck no longer does), with its launcher, the Switch keys and firmware from
+the NAS, and its game folders, and keeps it up to date
+(`cachy-console-emulators eden` does it at once). Ryujinx, if installed, stays
+on the PC but is no longer used for Switch games, updated or set up.
 
 **Co-op.** With two or more controllers connected, a game asks **Anyone else
 playing?** before it starts. Whoever picked their name is player 1, on the
@@ -514,9 +532,15 @@ the Game Library, or `cachy-console games controllers`).
 - **Players.** Every game and emulator sees Steam's controllers in one order.
   Pick a player to make it player 1, 2, 3 or 4: another controller joining is
   the next player.
-- **Buttons, per emulator.** Change the buttons in the emulator itself (its own
-  Controllers settings; in console mode the right trackpad is a mouse), then
-  **Save its buttons now** under a name. Save as many layouts as you like.
+- **Buttons, per emulator.** **Open <emulator>'s controller settings** opens
+  the emulator by itself, says where its controls are, and with your
+  controllers already matched (player 1 is the primary controller set in
+  Settings → Controllers). DuckStation and PCSX2 open in their Big Picture
+  mode, worked with a controller; the others open their window (in console
+  mode the Steam Controller's right trackpad is a mouse). When it closes with
+  the buttons changed, the Game Library offers to keep them as a layout. Or
+  change them in the emulator any time, then **Save its buttons now** under a
+  name. Save as many layouts as you like.
   **Use for every game** picks the one games use; buttons not saved are kept
   as "Previous buttons" first, so nothing is lost. For Dolphin, Cemu and
   Azahar and melonDS, **Add ready-made** gives EmuDeck's Xbox or Nintendo button

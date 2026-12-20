@@ -60,6 +60,8 @@ ask_emulator_updates() {
         say "  left to you; switch it on later in Settings → Emulators."
     else
         "$BIN_DIR/cachy-console-display" config-set EMULATOR_UPDATES=on >/dev/null || true
+        # Eden is the Switch emulator; EmuDeck no longer installs it itself.
+        "$BIN_DIR/cachy-console-emulators" eden || true
         "$BIN_DIR/cachy-console-emulators" quiet || true
         "$BIN_DIR/cachy-console-emulators" switch-content || true
         say "  on: the first check runs in the background a few minutes from now."

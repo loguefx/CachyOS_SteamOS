@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """cachy-console-emulators: emulator updates, rollback, their own update
-prompts off, and Ryujinx pointed at the NAS's Switch updates and DLC.
+prompts off, Eden installed and set up, and Eden pointed at the NAS's Switch
+updates and DLC.
 
 Everything runs in a throwaway home: the "releases" are fake API answers whose
 downloads are local files (file:// URLs), so the real download, checksum and
@@ -14,7 +15,6 @@ import json
 import os
 import shutil
 import sys
-import tarfile
 import tempfile
 import time
 import zipfile
@@ -92,18 +92,6 @@ def only(key):
     return em.update(only={key}, log=lambda m: None)
 
 
-def tar_publish(tag):
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w:gz") as t:
-        for name, data in (("publish/Ryujinx", elf(tag)), ("publish/Ryujinx.sh", b"#!/bin/sh\n"),
-                           ("publish/lib.so", tag.encode())):
-            info = tarfile.TarInfo(name)
-            info.size = len(data)
-            info.mode = 0o644
-            t.addfile(info, io.BytesIO(data))
-    return buf.getvalue()
-
-
 def test_appimage_updates():
     print("AppImages: first seen, updated, rolling tags, checksums")
     duck = os.path.join(APPS, "DuckStation.AppImage")
@@ -165,29 +153,35 @@ def test_rollback():
     check("  file", read(pcsx2), elf("pcsx2-fixed"))
 
 
-def test_ryujinx_folder():
-    print("Ryujinx: the publish folder swapped as a whole")
-    pub = os.path.join(APPS, "publish")
-    write(os.path.join(pub, "Ryujinx"), elf("1.4.11"))
-    write(os.path.join(pub, "old-only.so"), b"x")
-    logs = os.path.join(HOME_DIR, ".config", "Ryujinx", "Logs")
-    write(os.path.join(logs, "Ryujinx_Canary_1.4.11_2026-12-19_14-48-09.log"), "")
-    release("Ryubing/Canary", "1.4.14", "ryujinx-canary-1.4.14-linux_x64.tar.gz",
-            tar_publish("1.4.14"), sha=False, asset_id=5)
-    res = only("ryujinx")
-    check("1.4.11 -> 1.4.14", res["ryujinx"], "updated 1.4.11 -> 1.4.14")
-    check("  the new Ryujinx", read(os.path.join(pub, "Ryujinx")), elf("1.4.14"))
-    check("  runnable", os.access(os.path.join(pub, "Ryujinx"), os.X_OK), True)
-    check("  no leftovers of the old folder in the new", os.path.exists(os.path.join(pub, "old-only.so")),
-          False)
-    check("  the old folder kept", read(os.path.join(pub + ".bak", "Ryujinx")), elf("1.4.11"))
-    # A Ryujinx whose log already names the newest is not downloaded again.
-    shutil.rmtree(os.path.join(HOME_DIR, ".local", "state"), ignore_errors=True)
-    write(os.path.join(logs, "Ryujinx_Canary_1.4.14_2026-12-19_15-02-45.log"), "")
-    os.utime(os.path.join(logs, "Ryujinx_Canary_1.4.14_2026-12-19_15-02-45.log"),
-             (time.time() + 5, time.time() + 5))
-    res = only("ryujinx")
-    check("version from its log: up to date", res["ryujinx"], "up to date (1.4.14)")
+def eden_release(tag, data, asset_id):
+    """Eden's releases as its Forgejo answers: every build for every machine,
+    and no sizes (0)."""
+    rel = {"tag_name": tag, "assets": []}
+    for n, name in enumerate((f"Eden-Linux-{tag}-aarch64-clang-pgo.AppImage",
+                              "Eden-Linux-amd64-clang-pgo.AppImage.zsync",
+                              f"Eden-Linux-{tag}-amd64-gcc-standard.AppImage",
+                              f"Eden-Linux-{tag}-steamdeck-clang-pgo.AppImage",
+                              f"Eden-Linux-{tag}-amd64-clang-pgo.AppImage")):
+        ours = name.endswith(f"{tag}-amd64-clang-pgo.AppImage")
+        path = write(os.path.join(DL, f"eden-{asset_id}-{n}"), data if ours else b"wrong")
+        rel["assets"].append({"name": name, "browser_download_url": "file://" + path,
+                              "size": 0, "id": asset_id * 10 + n,
+                              "created_at": f"2026-12-{asset_id:02d}"})
+    RELEASES["eden-emu/eden"] = [rel]
+
+
+def test_eden_updates():
+    print("Eden: the right build of its many, without sizes")
+    eden = os.path.join(APPS, "Eden.AppImage")
+    write(eden, elf("v0.2.0"))
+    eden_release("v0.2.1", elf("v0.2.1"), 5)
+    res = only("eden")
+    check("v0.2.1 installed", res["eden"], "updated ? -> v0.2.1")
+    check("  the amd64 clang-pgo AppImage, nothing else", read(eden), elf("v0.2.1"))
+    check("  runnable", os.access(eden, os.X_OK), True)
+    check("  the old one kept", read(eden + ".bak"), elf("v0.2.0"))
+    res = only("eden")
+    check("again: up to date (known by its build)", res["eden"], "up to date (v0.2.1)")
 
 
 def test_shadps4_zip():
@@ -207,9 +201,9 @@ def test_quiet():
     print("Their own update prompts off")
     c = os.path.join(HOME_DIR, ".config")
     d = os.path.join(HOME_DIR, ".local", "share")
-    ryu = write(os.path.join(c, "Ryujinx", "Config.json"),
-                json.dumps({"version": 73, "update_checker_type": "PromptAtStartup",
-                            "check_updates_on_start": True, "autoload_dirs": []}, indent=2))
+    eden = write(os.path.join(c, "eden", "qt-config.ini"),
+                 "[UI]\ncheck_for_updates\\default=true\ncheck_for_updates=true\ntheme=dark\n"
+                 "[Renderer]\nx=1\n")
     duck = write(os.path.join(d, "duckstation", "settings.ini"), "[Main]\nSettingsVersion = 3\n")
     pcsx2 = write(os.path.join(c, "PCSX2", "inis", "PCSX2.ini"),
                   "[UI]\nTheme = x\n\n[AutoUpdater]\nCheckAtStartup = true\nUpdateChannel = Nightly\n")
@@ -219,16 +213,16 @@ def test_quiet():
                "[Miscellaneous]\ncheck_for_update_on_start=true\ncheck_for_update_on_start\\default=true\n"
                "[UI]\nUpdater\\check_for_update_on_start=true\nUpdater\\check_for_update_on_start\\default=true\n")
     shad = write(os.path.join(d, "shadPS4", "config.toml"), "[General]\nautoUpdate = true\n")
-    RUNNING.add(os.path.realpath(os.path.join(APPS, "publish")))
+    RUNNING.add(os.path.realpath(os.path.join(APPS, "Eden.AppImage")))
     done = em.quiet(log=lambda m: None)
-    check("Ryujinx running: its settings left (it writes them back on closing)",
-          json.load(open(ryu))["update_checker_type"], "PromptAtStartup")
+    check("Eden running: its settings left (it writes them back on closing)",
+          "check_for_updates=true" in read(eden).decode(), True)
     check("the others switched off", sorted(done), ["Azahar", "Cemu", "DuckStation", "PCSX2", "ShadPS4"])
     RUNNING.clear()
     em.quiet(log=lambda m: None)
-    r = json.load(open(ryu))
-    check("Ryujinx: off", (r["update_checker_type"], r["check_updates_on_start"]), ("Off", False))
-    check("  its other settings kept", r["version"], 73)
+    check("Eden: off, as not-default, the rest kept", read(eden).decode(),
+          "[UI]\ncheck_for_updates\\default=false\ncheck_for_updates=false\ntheme=dark\n"
+          "[Renderer]\nx=1\n")
     check("DuckStation: section added",
           read(duck).decode(), "[Main]\nSettingsVersion = 3\n\n[AutoUpdater]\nCheckAtStartup = false\n")
     check("PCSX2: the one key changed",
@@ -244,7 +238,7 @@ def test_quiet():
 
 
 def test_switch_content():
-    print("Ryujinx: the NAS's Switch updates and DLC")
+    print("Eden: the NAS's Switch updates and DLC")
     nas = os.path.join(HOME_DIR, "nas", "Game_Roms", "Nintendo", "Switch")
     for f in ("Game_Updates/Mario Kart 8 Deluxe v3.0.4[UPD].nsp",
               "DLC/Super Smash Bros Ultimate (NSP)(99 DLCs)/a.nsp",
@@ -256,18 +250,68 @@ def test_switch_content():
           [os.path.relpath(p, nas) for p in got],
           ["DLC", "DLC/Super Smash Bros Ultimate (NSP)(99 DLCs)", "Game_Updates",
            "Xenoblade Chronicles 3 (NSP)(Updated 4 DLCs)"])
-    ryu = os.path.join(HOME_DIR, ".config", "Ryujinx", "Config.json")
-    c = json.load(open(ryu))
-    c["autoload_dirs"] = ["/my/own/folder"]
-    em.write_json(ryu, c, indent=2)
+    eden = os.path.join(HOME_DIR, ".config", "eden", "qt-config.ini")
+    write(eden, "[UI]\ntheme=dark\nPaths\\external_content_dirs\\1\\path=/my/own\n"
+          "Paths\\external_content_dirs\\size=1\n\n[Data%20Storage]\nnand_directory=/n\n")
     new = em.switch_content(folders=got, log=lambda m: None)
-    check("added to Ryujinx", len(new), 4)
-    check("  a folder added by hand is kept first", json.load(open(ryu))["autoload_dirs"][0],
-          "/my/own/folder")
+    check("added to Eden", len(new), 4)
+    text = read(eden).decode()
+    check("  a folder added by hand is kept first", em._load_games_tool().eden_content_dirs(text)[:2],
+          ["/my/own", os.path.join(nas, "DLC")])
+    check("  the count and the other settings", ("Paths\\external_content_dirs\\size=5" in text,
+                                                  "nand_directory=/n" in text, "theme=dark" in text),
+          (True, True, True))
     check("again: nothing new", em.switch_content(folders=got, log=lambda m: None), [])
-    RUNNING.add(os.path.realpath(os.path.join(APPS, "publish")))
-    check("not while Ryujinx runs", em.switch_content(folders=[nas + "/Other"], log=lambda m: None), [])
+    RUNNING.add(os.path.realpath(os.path.join(APPS, "Eden.AppImage")))
+    check("not while Eden runs", em.switch_content(folders=[nas + "/Other"], log=lambda m: None), [])
     RUNNING.clear()
+
+
+def test_setup_eden():
+    print("Eden installed and set up")
+    shutil.rmtree(os.path.join(HOME_DIR, ".config", "eden"))
+    for f in ("Eden.AppImage", "Eden.AppImage.bak"):
+        os.unlink(os.path.join(APPS, f))
+    st = em.load_state()
+    st["emulators"].pop("eden", None)
+    em.write_json(em.STATE, st)
+    launchers = os.path.join(HOME_DIR, "Emulation", "tools", "launchers")
+    real_launchers = em.emudeck_launchers
+    em.emudeck_launchers = lambda: launchers
+    g = em._load_games_tool()
+    calls = []
+    saved = {k: getattr(g, k) for k in ("config", "library_roots", "sync_system_files",
+                                        "sync_emulator_folders", "match_pads")}
+    g.match_pads = lambda emu, log=None: calls.append(f"pads {emu}") or len(calls) == 1
+    g.config = lambda: {}
+    g.library_roots = lambda cfg: ["/nas"]
+    g.sync_system_files = lambda cfg: calls.append("keys") or (3 if len(calls) == 2 else 0)
+    g.sync_emulator_folders = lambda: calls.append("folders") or {}
+    em.switch_content = lambda *a, **k: []
+    try:
+        check("no EmuDeck: nothing", em.setup_eden(log=lambda m: None), [])
+        check("  nothing downloaded", os.path.exists(os.path.join(APPS, "Eden.AppImage")), False)
+        write(os.path.join(em.EMUDECK_BACKEND, "tools", "launchers", "eden.sh"), "#!/bin/sh\n")
+        eden_release("v0.2.1", elf("v0.2.1"), 7)
+        done = em.setup_eden(log=lambda m: None)
+        check("installed, launcher, buttons, keys", done,
+              ["Eden v0.2.1 installed", "its launcher added", "controller buttons set",
+               "Switch keys and firmware put in place"])
+        check("  the connected controllers mapped (no fixed one)", calls[:1], ["pads eden"])
+        check("  the AppImage", read(os.path.join(APPS, "Eden.AppImage")), elf("v0.2.1"))
+        check("  EmuDeck's launcher, runnable", os.access(os.path.join(launchers, "eden.sh"), os.X_OK),
+              True)
+        check("  its settings: no update prompt",
+              "check_for_updates=false" in read(em.eden_config()).decode(), True)
+        check("  keys and game folders asked for", calls[1:], ["keys", "folders"])
+        check("  in the menu", os.path.isfile(os.path.join(HOME_DIR, ".local", "share",
+                                                         "applications", "eden.desktop")), True)
+        check("  recorded as current", only("eden")["eden"], "up to date (v0.2.1)")
+        check("second time: nothing new", em.setup_eden(log=lambda m: None), [])
+    finally:
+        em.emudeck_launchers = real_launchers
+        for k, v in saved.items():
+            setattr(g, k, v)
 
 
 def test_daily():
@@ -276,6 +320,7 @@ def test_daily():
     real_update = em.update
     em.update = lambda *a, **k: calls.append(1) or {}
     em.switch_content = lambda *a, **k: []
+    em.setup_eden = lambda *a, **k: []
     cfgdir = os.path.join(HOME_DIR, ".config", "cachy-console")
     write(os.path.join(HOME_DIR, ".config", "EmuDeck", "settings.sh"), "emulationPath=~/Emulation\n")
     write(os.path.join(cfgdir, "config"), "EMUDECK=on\nEMULATOR_UPDATES=off\n")
@@ -312,10 +357,11 @@ def main():
     try:
         test_appimage_updates()
         test_rollback()
-        test_ryujinx_folder()
+        test_eden_updates()
         test_shadps4_zip()
         test_quiet()
         test_switch_content()
+        test_setup_eden()
         test_daily()
         test_real_running_check()
     finally:

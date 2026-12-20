@@ -712,7 +712,7 @@ def cmd_before_session(args):
         code |= cmd_update_games(argparse.Namespace(force=False, timeout=SRM_TIMEOUT))
     if is_on(cfg.get("EMULATOR_UPDATES"), default=True):
         # No download here (that's the timer's job, in the background): only
-        # the emulators' own update popups off, and Ryujinx's NAS update folders.
+        # the emulators' own update popups off, and Eden's NAS update folders.
         try:
             emus = load_tool("emulators")
             emus.quiet()

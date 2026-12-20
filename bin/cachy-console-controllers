@@ -89,10 +89,11 @@ EMULATORS = {e.key: e for e in (
         [("files", os.path.join(CONFIG_HOME, "Cemu", "controllerProfiles"),
           r"controller[0-7]\.xml")],
         automap=("autoMapCemu", "cemu"), styles="Cemu", process="Cemu"),
-    Emu("ryujinx", "Ryujinx", "Nintendo Switch",
-        [("json", os.path.join(CONFIG_HOME, "Ryujinx", "Config.json"),
-          ["input_config", "player_input_assignments"])],
-        automap=("autoMapSwitch", "yuzu"), process="Ryujinx"),
+    # Eden is the Switch emulator (Ryujinx isn't set up any more). Its buttons
+    # are its [Controls] section, as Azahar's (the same Qt front end).
+    Emu("eden", "Eden", "Nintendo Switch",
+        [("ini", os.path.join(CONFIG_HOME, "eden", "qt-config.ini"), r"Controls")],
+        process="eden"),
     Emu("duckstation", "DuckStation", "PlayStation",
         [("ini", os.path.join(HOME, ".local", "share", "duckstation", "settings.ini"),
           r"Pad\d+|ControllerPorts")], process="duckstation"),

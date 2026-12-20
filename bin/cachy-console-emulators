@@ -5,7 +5,7 @@ Once a day (a systemd timer) each emulator EmuDeck installed is compared with
 its newest release, from the same place EmuDeck itself downloads it, and
 updated when there is a newer one:
 
-  Ryujinx       git.ryujinx.app Ryubing/Canary         ~/Applications/publish
+  Eden          git.eden-emu.dev eden-emu/eden         ~/Applications/Eden.AppImage
   DuckStation   github stenzek/duckstation             DuckStation.AppImage
   PCSX2         github PCSX2/pcsx2                     pcsx2-Qt.AppImage
   Cemu          github cemu-project/Cemu               Cemu.AppImage
@@ -15,6 +15,14 @@ updated when there is a newer one:
 
 RPCS3 and Vita3K are left on the builds EmuDeck pins for them.
 
+Eden is the Switch emulator. EmuDeck no longer installs it by itself, so
+`eden` installs it (and the daily run does, when EmuDeck is in use and it is
+missing): the AppImage, EmuDeck's eden.sh launcher (which is what Steam ROM
+Manager's Switch entry and Cachy Console start), then the Switch keys,
+firmware and game folders Cachy Console puts in place for it. Eden's own
+folders are used as they are (~/.config/eden, ~/.local/share/eden). Ryujinx,
+when it is there, is left alone: no longer updated or set up.
+
 An update never happens while that emulator is running. The new version is
 downloaded beside the old one and checked (size, and the release's sha256
 when it gives one) before it is swapped in, and the version it replaces is
@@ -22,19 +30,20 @@ kept (<name>.bak) so `rollback` can put it back. A download that fails
 leaves the emulator exactly as it was.
 
 Because Cachy Console keeps them up to date, each emulator's own "a new
-version is available" prompt is switched off (Ryujinx, DuckStation, PCSX2,
+version is available" prompt is switched off (Eden, DuckStation, PCSX2,
 Cemu, Azahar, ShadPS4): an update offered in the middle of console mode, which
 restarts the emulator, is how a game "crashes" back to the library.
 
-Ryujinx is also pointed at the NAS's Switch update and DLC folders
-(autoload_dirs), so game updates and DLC put on the NAS are used by
-themselves.
+Eden is also pointed at the NAS's Switch update and DLC folders (its
+external content folders), so game updates and DLC put on the NAS are used
+by themselves, without installing them.
 
     cachy-console-emulators status [--json]   installed, newest, and what would change
     cachy-console-emulators update [--only KEY] [--force]
     cachy-console-emulators rollback KEY      the version before the last update, back
     cachy-console-emulators quiet             switch off the emulators' own update prompts
-    cachy-console-emulators switch-content    Ryujinx: NAS Switch updates and DLC
+    cachy-console-emulators eden              install Eden and set it up, if missing
+    cachy-console-emulators switch-content    Eden: NAS Switch updates and DLC
     cachy-console-emulators daily             what the timer runs (EMULATOR_UPDATES)
 """
 
@@ -95,10 +104,12 @@ class Emu:
         return os.path.exists(self.path)
 
 
+EDEN_ASSET = re.compile(r"^Eden-Linux-v[0-9][0-9.]*-amd64-clang-pgo\.AppImage$")
+
 EMULATORS = [
-    Emu("ryujinx", "Ryujinx", "publish", "tar",
-        ("forgejo", "https://git.ryujinx.app/api/v1/repos/Ryubing/Canary"),
-        lambda n: n.endswith("linux_x64.tar.gz")),
+    Emu("eden", "Eden", "Eden.AppImage", "appimage",
+        ("forgejo", "https://git.eden-emu.dev/api/v1/repos/eden-emu/eden"),
+        lambda n: bool(EDEN_ASSET.match(n))),
     Emu("duckstation", "DuckStation", "DuckStation.AppImage", "appimage",
         ("github", "stenzek/duckstation"),
         lambda n: n.endswith("AppImage") and "x64." in n),
@@ -227,7 +238,7 @@ def download(asset, dest):
 
 def running(path):
     """Whether any of this user's processes runs from `path` (an AppImage, or a
-    file inside the Ryujinx folder)."""
+    file inside a folder)."""
     real = os.path.realpath(path)
     uid = os.getuid()
     for pid in os.listdir("/proc"):
@@ -261,36 +272,17 @@ def flatpak_running():
 
 # ---- what is installed now ---------------------------------------------------------
 
-def ryujinx_version():
-    """Ryujinx's version from the name of its newest log ("Ryujinx_Canary_1.4.14_...")."""
-    logs = os.path.join(CONFIG_HOME, "Ryujinx", "Logs")
-    try:
-        names = sorted(os.listdir(logs), key=lambda n: os.path.getmtime(os.path.join(logs, n)))
-    except OSError:
-        return ""
-    for n in reversed(names):
-        m = re.match(r"Ryujinx_(?:Canary_)?(\d+(?:\.\d+)+)_", n)
-        if m:
-            return m.group(1)
-    return ""
-
-
 def current(emu, st, asset):
     """(tag, build id) installed, when it can be told without a download, else
     ("", ""). The first time an emulator is seen: an AppImage whose size is
-    exactly the newest's is that build (EmuDeck just installed it); Ryujinx
-    says its version in its log names."""
+    exactly the newest's is that build (EmuDeck just installed it)."""
     rec = st["emulators"].get(emu.key) or {}
     if rec.get("id"):
         return rec.get("tag", ""), rec["id"]
-    if asset and emu.kind == "appimage" and os.path.isfile(emu.path) and \
+    if asset and emu.kind == "appimage" and os.path.isfile(emu.path) and asset["size"] and \
             os.path.getsize(emu.path) == asset["size"] and \
             (not asset.get("sha256") or _sha256(emu.path) == asset["sha256"]):
         return asset["tag"], asset["id"]
-    if asset and emu.kind == "tar" and ryujinx_version() == asset["tag"]:
-        return asset["tag"], asset["id"]
-    if emu.kind == "tar":
-        return ryujinx_version(), ""
     return "", ""
 
 
@@ -340,21 +332,9 @@ def install(emu, asset):
                     raise OSError(f"no AppImage inside {asset['name']}")
                 z.extract(names[0], work)
             new = os.path.join(work, names[0])
-        else:   # tar: Ryujinx's publish/ folder
-            import tarfile
-            out = os.path.join(work, "x")
-            with tarfile.open(dl) as t:
-                t.extractall(out, filter="data")
-            new = os.path.join(out, "publish")
-            if not _elf(os.path.join(new, "Ryujinx")):
-                raise OSError(f"{asset['name']} has no Ryujinx in it")
-            os.chmod(os.path.join(new, "Ryujinx"), 0o755)
-            if os.path.isfile(os.path.join(new, "Ryujinx.sh")):
-                os.chmod(os.path.join(new, "Ryujinx.sh"), 0o755)
-        if emu.kind != "tar":
-            if not _elf(new):
-                raise OSError(f"{asset['name']} is not a program")
-            os.chmod(new, 0o755)
+        if not _elf(new):
+            raise OSError(f"{asset['name']} is not a program")
+        os.chmod(new, 0o755)
         if running(emu.path):
             raise RuntimeError(f"{emu.name} was started meanwhile; it is updated next time")
         _swap_in(new, emu.path)
@@ -513,25 +493,18 @@ def _sub_file(path, pattern, repl):
     return True
 
 
-def ryujinx_config():
-    return os.path.join(CONFIG_HOME, "Ryujinx", "Config.json")
+def eden_config():
+    return os.path.join(CONFIG_HOME, "eden", "qt-config.ini")
 
 
 def quiet(log=say):
     """Each emulator's own update prompt off, where it is not running (its
     settings are written back as it closes). Returns the emulators changed."""
     done = []
-    ryu = BY_KEY["ryujinx"]
-    cfg = ryujinx_config()
-    if os.path.isfile(cfg) and not running(ryu.path):
-        c = read_json(cfg, None)
-        if isinstance(c, dict) and (c.get("update_checker_type") != "Off" or
-                                    c.get("check_updates_on_start")):
-            c["update_checker_type"] = "Off"
-            c["check_updates_on_start"] = False
-            write_json(cfg, c, indent=2)
-            done.append("Ryujinx")
     pairs = (
+        ("eden", eden_config(),
+         lambda p: set_ini(p, "UI", "check_for_updates\\default", "false", sep="=") and
+         set_ini(p, "UI", "check_for_updates", "false", sep="=")),
         ("duckstation", os.path.join(DATA_HOME, "duckstation", "settings.ini"),
          lambda p: set_ini(p, "AutoUpdater", "CheckAtStartup", "false")),
         ("pcsx2", os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini"),
@@ -565,7 +538,7 @@ def _mtime(path):
         return 0
 
 
-# ---- Switch updates and DLC from the NAS, for Ryujinx --------------------------------
+# ---- Switch updates and DLC from the NAS, for Eden -----------------------------------
 
 def nas_switch_folders():
     """Folders on the NAS with Switch game updates or DLC in them: under each
@@ -621,26 +594,118 @@ def _load_games_tool():
 
 
 def switch_content(folders=None, log=say):
-    """Ryujinx's autoload folders: the NAS's Switch update and DLC folders added
-    (folders someone added by hand are kept). Not while Ryujinx runs."""
-    cfg = ryujinx_config()
-    if not os.path.isfile(cfg):
-        return []
-    if running(BY_KEY["ryujinx"].path):
+    """Eden's external content folders: the NAS's Switch update and DLC folders
+    added (folders someone added by hand are kept). Eden applies what is in
+    them to games without installing anything. Not while Eden runs."""
+    cfg = eden_config()
+    if not os.path.isfile(cfg) or running(BY_KEY["eden"].path):
         return []
     folders = nas_switch_folders() if folders is None else folders
     if not folders:
         return []
-    c = read_json(cfg, None)
-    if not isinstance(c, dict):
+    try:
+        with open(cfg, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+    except OSError:
         return []
-    have = list(c.get("autoload_dirs") or [])
+    g = _load_games_tool()
+    have = g.eden_content_dirs(text)
     new = [f for f in folders if f not in have]
     if new:
-        c["autoload_dirs"] = have + new
-        write_json(cfg, c, indent=2)
-        log("Ryujinx now loads Switch updates and DLC from: " + ", ".join(new))
+        tmp = cfg + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(g.set_eden_content_dirs(text, have + new))
+        os.replace(tmp, cfg)
+        log("Eden now uses Switch updates and DLC from: " + ", ".join(new))
     return new
+
+
+# ---- Eden, installed and set up ------------------------------------------------------
+
+EMUDECK_BACKEND = os.path.join(CONFIG_HOME, "EmuDeck", "backend")
+
+
+def emudeck_launchers():
+    """EmuDeck's launchers folder (<Emulation>/tools/launchers), or ""."""
+    try:
+        return _load_games_tool().emudeck.emudeck_paths().get("launchers") or ""
+    except Exception:  # noqa: BLE001 -- no EmuDeck settings: nothing to put it in
+        return ""
+
+
+def setup_eden(log=say, fetch=True):
+    """Eden as the Switch emulator: the AppImage when missing, EmuDeck's eden.sh
+    launcher, its folders, its update prompt off, then the keys, firmware and
+    game folders Cachy Console gives it. Returns what was done; never touches
+    a running Eden."""
+    emu = BY_KEY["eden"]
+    done = []
+    launchers = emudeck_launchers()
+    template = os.path.join(EMUDECK_BACKEND, "tools", "launchers", "eden.sh")
+    if not launchers or not os.path.isfile(template):
+        log("Eden is set up with EmuDeck: EmuDeck is not installed here.")
+        return done
+    if running(emu.path):
+        log("Eden is open: it is set up next time.")
+        return done
+    if not emu.installed() and fetch:
+        asset = latest(emu)
+        log(f"Installing Eden {asset['tag']}...")
+        install(emu, asset)
+        st = load_state()
+        st["emulators"]["eden"] = {"tag": asset["tag"], "id": asset["id"],
+                                   "updated": time.time(), "checked": time.time()}
+        write_json(STATE, st)
+        done.append(f"Eden {asset['tag']} installed")
+    if not emu.installed():
+        return done
+    launcher = os.path.join(launchers, "eden.sh")
+    if not os.path.isfile(launcher):
+        os.makedirs(launchers, exist_ok=True)
+        shutil.copy2(template, launcher + ".cc-tmp")
+        os.chmod(launcher + ".cc-tmp", 0o755)
+        os.replace(launcher + ".cc-tmp", launcher)
+        done.append("its launcher added")
+    for d in (os.path.join(CONFIG_HOME, "eden"), os.path.join(DATA_HOME, "eden", "keys")):
+        os.makedirs(d, exist_ok=True)
+    cfg = eden_config()
+    if not os.path.isfile(cfg):
+        # Eden fills in the rest the first time it opens; Cachy Console's game
+        # folders need the file there now.
+        with open(cfg, "w") as fh:
+            fh.write("[UI]\ncheck_for_updates\\default=false\ncheck_for_updates=false\n")
+    desktop = os.path.join(DATA_HOME, "applications", "eden.desktop")
+    if not os.path.isfile(desktop):
+        os.makedirs(os.path.dirname(desktop), exist_ok=True)
+        with open(desktop, "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=Eden\n"
+                     "Comment=Nintendo Switch games\nCategories=Game;Emulator;\n"
+                     f"Exec={launcher}\nIcon=applications-games\nTerminal=false\n")
+    quiet(log=lambda _m: None)
+    g = _load_games_tool()
+    try:
+        # Eden starts with only the keyboard: the controllers connected now,
+        # Cachy Console's primary one as player 1. Set again each time a game
+        # starts from the Game Library, with the controllers connected then.
+        if g.match_pads("eden", log=lambda _m: None):
+            done.append("controller buttons set")
+    except Exception:  # noqa: BLE001 -- buttons are set again when a game starts
+        pass
+    try:
+        cfgs = g.config()
+        if g.library_roots(cfgs):
+            if g.sync_system_files(cfgs):
+                done.append("Switch keys and firmware put in place")
+        g.sync_emulator_folders()
+    except Exception as exc:  # noqa: BLE001 -- the NAS away: next run does it
+        log(f"Eden's keys and game folders wait for the NAS: {exc}")
+    try:
+        switch_content(log=lambda _m: None)
+    except Exception:  # noqa: BLE001
+        pass
+    if done:
+        log("Eden: " + ", ".join(done) + ".")
+    return done
 
 
 # ---- commands ------------------------------------------------------------------------
@@ -701,6 +766,17 @@ def cmd_switch_content(_args):
     return 0
 
 
+def cmd_eden(_args):
+    try:
+        done = setup_eden()
+    except (OSError, RuntimeError) as exc:
+        warn(f"Eden was not installed: {exc}")
+        return 1
+    if not done:
+        say("Eden is already installed and set up.")
+    return 0
+
+
 def cmd_daily(args):
     """The timer's run: only with EmuDeck in use and EMULATOR_UPDATES on, and
     only once a day however often it is called."""
@@ -710,9 +786,11 @@ def cmd_daily(args):
     if not os.path.isfile(os.path.join(CONFIG_HOME, "EmuDeck", "settings.sh")):
         return 0
     try:
+        if not BY_KEY["eden"].installed():
+            setup_eden()
         switch_content()
     except Exception as exc:  # noqa: BLE001 -- the NAS away is no reason to skip updates
-        warn(f"Switch updates and DLC not linked: {exc}")
+        warn(f"Eden not set up: {exc}")
     st = load_state()
     if not args.force and time.time() - st.get("last_run", 0) < DAILY:
         quiet()
@@ -739,6 +817,7 @@ def main(argv=None):
     p.set_defaults(func=cmd_rollback)
     sub.add_parser("quiet").set_defaults(func=cmd_quiet)
     sub.add_parser("switch-content").set_defaults(func=cmd_switch_content)
+    sub.add_parser("eden").set_defaults(func=cmd_eden)
     p = sub.add_parser("daily")
     p.add_argument("--force", action="store_true")
     p.set_defaults(func=cmd_daily)

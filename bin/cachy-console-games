@@ -621,9 +621,17 @@ def build_command(parser, rom, paths=None, cores=RA_CORES):
     return argv, env
 
 
+# The emulator a console plays with when more than one is installed: Eden for
+# the Switch (Ryujinx crashes on games Eden runs, and isn't set up any more).
+PREFERRED_EMULATOR = {"switch": "eden"}
+
+
 def pick_parser(system, parsers, paths=None, cores=RA_CORES):
-    """The first parser for a system whose emulator is installed."""
-    for p in parsers.get(system, ()):
+    """The first parser for a system whose emulator is installed, the
+    preferred emulator's first."""
+    want = PREFERRED_EMULATOR.get(system)
+    for p in sorted(parsers.get(system, ()),
+                    key=lambda p: emulator_key(p["exe"] or "retroarch") != want):
         launcher = launcher_path(p["exe"], paths)
         if not launcher:
             continue
@@ -3386,13 +3394,38 @@ class GUID(ctypes.Structure):
     _fields_ = [("data", ctypes.c_uint8 * 16)]
 sdl.SDL_GetJoystickGUIDForID.restype = GUID
 sdl.SDL_IsGamepad.restype = ctypes.c_bool
+class BIND(ctypes.Structure):      # SDL_GamepadBinding: type, 3 ints, type, 3 ints
+    _fields_ = [("in_type", ctypes.c_int), ("i0", ctypes.c_int), ("i1", ctypes.c_int),
+                ("i2", ctypes.c_int), ("out_type", ctypes.c_int), ("o0", ctypes.c_int),
+                ("o1", ctypes.c_int), ("o2", ctypes.c_int)]
+sdl.SDL_OpenGamepad.restype = ctypes.c_void_p
+sdl.SDL_OpenGamepad.argtypes = [ctypes.c_uint32]
+sdl.SDL_GetGamepadBindings.restype = ctypes.POINTER(ctypes.POINTER(BIND))
+sdl.SDL_GetGamepadBindings.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)]
+sdl.SDL_GamepadHasSensor.restype = ctypes.c_bool
+sdl.SDL_GamepadHasSensor.argtypes = [ctypes.c_void_p, ctypes.c_int]
 out = []
 for i in range(n.value):
     j = ids[i]
     gp = sdl.SDL_IsGamepad(j)
     name = (sdl.SDL_GetGamepadNameForID(j) if gp else None) or sdl.SDL_GetJoystickNameForID(j)
-    out.append({"name": (name or b"Unknown").decode(errors="replace"),
-                "guid": bytes(sdl.SDL_GetJoystickGUIDForID(j).data).hex()})
+    pad = {"name": (name or b"Unknown").decode(errors="replace"),
+           "guid": bytes(sdl.SDL_GetJoystickGUIDForID(j).data).hex()}
+    # How its buttons are laid out: what an emulator maps a "controller" with
+    # (Eden's own Configure -> Controls does the same with these).
+    try:
+        h = sdl.SDL_OpenGamepad(j) if gp else None
+        if h:
+            c = ctypes.c_int()
+            bs = sdl.SDL_GetGamepadBindings(h, ctypes.byref(c))
+            if bs:
+                pad["bindings"] = [[b.in_type, b.i0, b.i1, b.i2, b.out_type, b.o0]
+                                   for b in (bs[k].contents for k in range(c.value) if bs[k])]
+                sdl.SDL_free(bs)
+            pad["motion"] = bool(sdl.SDL_GamepadHasSensor(h, 1) and sdl.SDL_GamepadHasSensor(h, 2))
+    except (AttributeError, OSError, ValueError):
+        pass
+    out.append(pad)
 print(json.dumps(out))
 """
 
@@ -3525,6 +3558,130 @@ def fix_qt_pads(path, pads, per_player):
     return _swap_file(path, change)
 
 
+# Eden: each Switch button -> the SDL gamepad button in its place (SDL3's
+# numbers), as Eden's own GetDefaultButtonBinding has them: positions, so the
+# right face button is A. The sticks and ZL/ZR come from SDL's axes.
+EDEN_BUTTONS = (("a", 1), ("b", 0), ("x", 3), ("y", 2), ("lstick", 7), ("rstick", 8),
+                ("l", 9), ("r", 10), ("plus", 6), ("minus", 4), ("dleft", 13), ("dup", 11),
+                ("dright", 14), ("ddown", 12), ("slleft", 9), ("srleft", 10), ("slright", 9),
+                ("srright", 10), ("home", 5), ("screenshot", 15))
+EDEN_TRIGGERS = (("zl", 4), ("zr", 5))
+HAT_DIRECTION = {1: "up", 2: "right", 4: "down", 8: "left"}
+
+
+def eden_guid(sdl_guid):
+    """A controller's id as Eden writes it: SDL's, without the name checksum."""
+    return sdl_guid[:4] + "0000" + sdl_guid[8:]
+
+
+def eden_bindings(pad, port):
+    """{player key (without "player_N_"): Eden binding} for one controller,
+    from its SDL layout: what Eden's Configure -> Controls writes when that
+    controller is picked. {} when SDL gave no layout."""
+    binds = pad.get("bindings") or []
+    if not binds:
+        return {}
+    base = f"engine:sdl,port:{port},guid:{eden_guid(pad['guid'])}"
+
+    def find(out_type, out):
+        return next((b for b in binds if b[4] == out_type and b[5] == out), None)
+
+    def text(b):
+        kind, i0, i1, i2 = b[:4]
+        if kind == 1:
+            return f"{base},button:{i0}"
+        if kind == 3 and i1 in HAT_DIRECTION:
+            return f"{base},hat:{i0},direction:{HAT_DIRECTION[i1]}"
+        if kind == 2:
+            return f"{base},axis:{i0},threshold:0.500000,invert:{'-' if i2 < 0 else '+'}"
+        return None
+
+    out = {}
+    for name, button in EDEN_BUTTONS:
+        b = find(1, button)
+        if b and text(b):
+            out[f"button_{name}"] = text(b)
+    for name, axis in EDEN_TRIGGERS:
+        b = find(2, axis)
+        if b and text(b):
+            out[f"button_{name}"] = text(b)
+    for stick, (ax, ay) in (("lstick", (0, 1)), ("rstick", (2, 3))):
+        x, y = find(2, ax), find(2, ay)
+        if x and y and x[0] == 2 and y[0] == 2:
+            out[stick] = (f"{base},axis_x:{x[1]},axis_y:{y[1]},offset_x:0.000000,"
+                          "offset_y:0.000000,invert_x:+,invert_y:+,deadzone:0.150000")
+    if pad.get("motion"):
+        out["motionleft"] = out["motionright"] = (
+            f"engine:sdl,motion:0,port:{port},guid:{eden_guid(pad['guid'])}")
+    return out
+
+
+def fix_eden_pads(path, pads):
+    """Each player's controller in Eden, one each (player 1 the first pad):
+    a player whose buttons are already on that controller is left as it is
+    (their own changes kept); otherwise its buttons are mapped from the
+    controller's layout, as Eden's own settings do when it's picked. Eden's
+    fresh settings have only the keyboard, so without this no controller
+    works in it."""
+    ids = [eden_guid(p["guid"]) for p in pads]
+    ports = _numbered(ids, lambda g: g)
+
+    def change(text):
+        span = _ini_section(text, "Controls")
+        body = text[span[0]:span[1]] if span else ""
+        for i, pad in enumerate(pads[:8]):
+            m = re.search(rf'^player_{i}_button_a="?([^"\n]*)"?$', body, re.M)
+            have = m.group(1) if m else ""
+            if "engine:sdl" in have and f"guid:{ids[i]}" in have and \
+                    re.search(rf"\bport:{ports[i]}\b", have):
+                continue
+            new = eden_bindings(pad, ports[i])
+            if not new:
+                continue
+            values = {f"player_{i}_{k}": f'"{v}"' for k, v in new.items()}
+            values[f"player_{i}_connected"] = "true"
+            keys = set(values) | {k + "\\default" for k in values}
+            lines = []
+            for k, v in values.items():
+                lines += [f"{k}\\default=false", f"{k}={v}"]
+            text = _replace_lines(text, "Controls",
+                                  lambda ln: ln.split("=", 1)[0] in keys, lines)
+            span = _ini_section(text, "Controls")
+            body = text[span[0]:span[1]] if span else ""
+        return text
+    return _swap_file(path, change)
+
+
+# PRIMARY_CONTROLLER (Settings -> Controllers) -> the USB vendor of that kind.
+PRIMARY_VENDORS = {"steam": "28de", "playstation": "054c", "xbox": "045e", "switch": "057e"}
+STEAM_VIRTUAL = ("28de", "11ff")        # Steam Input's own pad: any controller
+
+
+def pad_vendor(pad):
+    """(vendor, product) from an SDL guid, as lower-case hex, or ("", "")."""
+    g = pad.get("guid") or ""
+    if len(g) != 32:
+        return "", ""
+    return g[10:12] + g[8:10], g[18:20] + g[16:18]
+
+
+def primary_first(pads, kind=None):
+    """The controller Cachy Console has as player one first: the first pad of
+    PRIMARY_CONTROLLER's kind moved to the front, the rest in SDL's order. In a
+    game Steam starts, every pad is Steam's virtual one, already in the order
+    Cachy Console gave Steam (cachy-console-pads): left as it is."""
+    if kind is None:
+        kind = (config().get("PRIMARY_CONTROLLER") or "steam").strip().lower()
+    vendor = PRIMARY_VENDORS.get(kind)
+    if not vendor or not pads:
+        return pads
+    for i, p in enumerate(pads):
+        v = pad_vendor(p)
+        if v[0] == vendor and v != STEAM_VIRTUAL:
+            return [p] + pads[:i] + pads[i + 1:]
+    return pads
+
+
 def match_pads(emu_key, env=None, pads=None, log=say):
     """Before a game starts: each player's controller, in emulators that
     remember one by name or id, set to one the emulator will actually see."""
@@ -3534,14 +3691,14 @@ def match_pads(emu_key, env=None, pads=None, log=say):
         "primehack": lambda p: fix_dolphin_pads(ctl.PRIMEHACK, p),
         "ryujinx": lambda p: fix_ryujinx_pads(os.path.join(conf, "Ryujinx", "Config.json"), p),
         "cemu": lambda p: fix_cemu_pads(os.path.join(conf, "Cemu", "controllerProfiles"), p),
-        "eden": lambda p: fix_qt_pads(os.path.join(conf, "eden", "qt-config.ini"), p, True),
+        "eden": lambda p: fix_eden_pads(os.path.join(conf, "eden", "qt-config.ini"), p),
         "azahar": lambda p: fix_qt_pads(os.path.join(conf, "azahar-emu", "qt-config.ini"), p,
                                         False),
     }
     fix = fixers.get(emu_key)
     if not fix:
         return False
-    pads = sdl_pads(env) if pads is None else pads
+    pads = primary_first(sdl_pads(env)) if pads is None else pads
     if not pads:
         return False
     try:
@@ -3553,9 +3710,46 @@ def match_pads(emu_key, env=None, pads=None, log=say):
     return False
 
 
-# ---- online: Dolphin's NetPlay ----------------------------------------------------------
+# ---- online: Dolphin's NetPlay, Eden's rooms -------------------------------------------
 
-ONLINE_EMULATORS = {"dolphin"}
+# emulator -> (what it's called, the line under "Play online")
+ONLINE = {
+    "dolphin": ("Dolphin's NetPlay", "With friends over the internet, through Dolphin's NetPlay"),
+    "eden": ("Eden's online rooms", "With friends or anyone, in Eden's online rooms "
+             "(games with local wireless play)"),
+}
+ONLINE_EMULATORS = set(ONLINE)
+EDEN_ROOM_PORT = 24872
+
+
+def eden_nickname(player):
+    """A name Eden takes in a room: 4 to 20 of letters, digits, . _ - and space."""
+    name = re.sub(r"[^A-Za-z0-9._\- ]", "", player).strip()[:20]
+    if len(name) < 4:
+        name = (f"{name} Player" if name else "Player").strip()[:20]
+    return name
+
+
+def eden_online_setup(player, path=None):
+    """The player's name as Eden's name in rooms (to join, and to host). Eden
+    keeps it: the next time it's that player's anyway, or the next player's."""
+    path = path or os.path.join(CONFIG_HOME, "eden", "qt-config.ini")
+    nick = eden_nickname(player)
+    keys = ("Multiplayer\\nickname", "Multiplayer\\room_nickname")
+    try:
+        text = ctl._read(path)
+    except OSError:
+        text = ""
+    lines = []
+    for k in keys:
+        lines += [f"{k}\\default=false", f"{k}={nick}"]
+    new = _replace_lines(text, "UI", lambda ln: any(ln.startswith(k + "=") or
+                                                    ln.startswith(k + "\\default=")
+                                                    for k in keys), lines)
+    if new != text:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ctl._write(path, new)
+    return nick
 
 
 def netplay_command(launcher, player):
@@ -3726,6 +3920,10 @@ class Session:
             self.log(f"{self.emu}: its saves are not followed, so they stay on this PC.")
         before = snapshot(self.roots)
         argv, env = build_command(self.parser, local_launch(self.game, self.cfg))
+        if getattr(self, "online", False) and self.emu == "eden":
+            # In a window, so Eden's Multiplayer menu can be reached.
+            argv = [a for a in argv if a not in ("-f", "--fullscreen")]
+            self.log(f"Online as {eden_online_setup(player)}")
         buttons = None
         try:
             buttons = ctl.before_game(self.emu, self.game["id"])
@@ -4589,6 +4787,37 @@ def emulator_argv(path):
     return [path]
 
 
+# Each emulator opened for its controller settings: its EmuDeck launcher, what
+# to start it with, and where its controls are. DuckStation and PCSX2 have a
+# Big Picture mode worked with a controller; the others open their window.
+CONTROLLER_SETTINGS = {
+    "dolphin": ("dolphin-emu.sh", [], "Options → Controller Settings (or the Controllers button)"),
+    "primehack": ("primehack.sh", [], "Options → Controller Settings"),
+    "cemu": ("cemu.sh", [], "Options → Input settings"),
+    "eden": ("eden.sh", [], "Emulation → Configure → Controls"),
+    "duckstation": ("duckstation.sh", ["-bigpicture"],
+                    "Big Picture opens: Settings → Controllers"),
+    "pcsx2": ("pcsx2-qt.sh", ["-bigpicture"], "Big Picture opens: Settings → Controllers"),
+    "azahar": ("azahar.sh", [], "Emulation → Configure → Controls"),
+    "melonds": ("melonds.sh", [], "Config → Input and hotkeys"),
+    "ppsspp": ("ppsspp.sh", [], "Settings → Controls → Control mapping"),
+    "rpcs3": ("rpcs3.sh", [], "the Pads button (Configuration → Pads)"),
+    "xemu": ("xemu-emu.sh", [], "its menu → Settings → Input"),
+}
+
+
+def controller_settings_command(emu_key, paths=None):
+    """(argv, where its controls are) to open an emulator for its controller
+    settings, or None when its launcher isn't installed."""
+    entry = CONTROLLER_SETTINGS.get(emu_key)
+    if not entry:
+        return None
+    launcher = launcher_path(entry[0], paths)
+    if not launcher:
+        return None
+    return emulator_argv(launcher) + entry[1], entry[2]
+
+
 def cmd_open_emulator(args):
     """An emulator opened by itself (ES-DE's Emulators list). With downloaded
     games for it, which one is asked first and it is played as from its tile:
@@ -5103,22 +5332,40 @@ def azahar_set(text, paths):
     return _replace_lines(text, "UI", lambda ln: ln.startswith("Paths\\gamedirs\\"), lines)
 
 
+# Eden's external content folders: [UI] Paths\external_content_dirs\<n>\path,
+# as its Qt front end reads them (ReadPathValues, inside the UI group).
+EDEN_CONTENT = "Paths\\external_content_dirs\\"
+# Where older versions of Cachy Console wrote them, which Eden never read.
+EDEN_CONTENT_OLD = ("Data%20Storage", "external_content_dirs\\")
+
+
+def eden_content_dirs(text):
+    """Eden's external content folders, in order."""
+    span = _ini_section(text, "UI")
+    body = text[span[0]:span[1]] if span else ""
+    found = re.findall(r"^Paths\\external_content_dirs\\(\d+)\\path=(.*)$", body, re.M)
+    return [v.strip().strip('"') for _n, v in sorted(found, key=lambda x: int(x[0]))]
+
+
+def set_eden_content_dirs(text, dirs):
+    """Eden's external content folders set to `dirs`; the ones an older Cachy
+    Console put where Eden doesn't look are taken out."""
+    lines = [f"{EDEN_CONTENT}{n}\\path={d}" for n, d in enumerate(dirs, 1)]
+    lines.append(f"{EDEN_CONTENT}size={len(dirs)}")
+    text = _replace_lines(text, "UI", lambda ln: ln.startswith(EDEN_CONTENT), lines)
+    section, prefix = EDEN_CONTENT_OLD
+    if _ini_section(text, section):
+        text = _replace_lines(text, section, lambda ln: ln.startswith(prefix), [])
+    return text
+
+
 def eden_set(text, paths):
     """Game folders as Azahar's, and the Updates and DLC folder as one of its
     external content folders, which Eden applies to games without installing."""
     text = azahar_set(text, paths)
     extras = switch_extras_root(paths)
-    span = _ini_section(text, "Data%20Storage")
-    body = text[span[0]:span[1]] if span else ""
-    old = [v.strip().strip('"') for _n, v in
-           sorted(re.findall(r"^external_content_dirs\\(\d+)\\path=(.*)$", body, re.M),
-                  key=lambda x: int(x[0]))]
-    keep = [d for d in old if not d.rstrip("/").endswith("/" + SWITCH_EXTRAS)]
-    dirs = keep + ([extras] if extras else [])
-    lines = [f"external_content_dirs\\{n}\\path={d}" for n, d in enumerate(dirs, 1)]
-    lines.append(f"external_content_dirs\\size={len(dirs)}")
-    return _replace_lines(text, "Data%20Storage",
-                          lambda ln: ln.startswith("external_content_dirs\\"), lines)
+    keep = [d for d in eden_content_dirs(text) if not d.rstrip("/").endswith("/" + SWITCH_EXTRAS)]
+    return set_eden_content_dirs(text, keep + ([extras] if extras else []))
 
 
 def shadps4_folders(text):
@@ -5380,8 +5627,7 @@ def emulator_folder_settings():
         "pcsx2": (os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"), ("ps2",),
                   gamelist_folders, gamelist_set),
         "cemu": (os.path.join(conf, "Cemu", "settings.xml"), ("wiiu",), cemu_folders, cemu_set),
-        "ryujinx": (os.path.join(conf, "Ryujinx", "Config.json"), ("switch",),
-                    ryujinx_folders, ryujinx_set),
+        # Ryujinx isn't set up any more: Eden is the Switch emulator.
         "azahar": (os.path.join(conf, "azahar-emu", "qt-config.ini"), ("n3ds",),
                    azahar_folders, azahar_set),
         "ppsspp": (os.path.join(ctl.FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
@@ -5821,10 +6067,12 @@ def sync_emulator_folders(cfg=None, games=None, log=say):
             continue
         keep = [p for p in current if p not in ours or p in want]
         new = keep + [p for p in want if p not in keep]
-        if new != current:
-            result = write(text, new)
-            if result is None:
-                continue
+        # Written whenever the result differs, not only when the folders do:
+        # what goes with them (Eden's Updates and DLC folder) can change alone.
+        result = write(text, new)
+        if result is None:
+            continue
+        if result != text:
             ctl._write(path, result)
         state[key] = [p for p in want if p not in current or p in ours]
         if want:
@@ -7988,6 +8236,61 @@ def ui_classes():
                                     "mode.", 1, lambda: self.controllers_page(back))
             GLib.timeout_add(700, lambda: self.controllers_page(back) and False)
 
+        def open_controller_settings(self, back, emu):
+            """The emulator opened on its own for its buttons (the connected
+            controllers already matched, Cachy Console's primary one as player
+            1); when it closes, the buttons can be kept as a layout."""
+            opened = controller_settings_command(emu.key)
+            if not opened:
+                return self.message(f"{emu.name} isn't installed", "Install it with EmuDeck.", 1,
+                                    lambda: self.emulator_page(back, emu))
+            if ctl.running(emu):
+                return self.message(f"{emu.name} is already open",
+                                    "Close it first, then open its controller settings here.",
+                                    1, lambda: self.emulator_page(back, emu))
+            argv, where = opened
+            self.page(f"{emu.name}'s controller settings", f"In {emu.name}: {where}",
+                      "Ⓐ choose    Ⓑ back")
+            self.label(f"Change the buttons there, then close {emu.name}; the Game Library "
+                       "comes back and can keep them as a layout (for every game, or just "
+                       "some). Player 1 is your primary controller (Settings → Controllers). "
+                       + ("" if "-bigpicture" in argv else
+                          "Its settings are a window: the Steam Controller's right trackpad "
+                          "is a mouse."), "facts")
+            self.choices([(f"Open {emu.name}", where, lambda: launch()),
+                          ("Back", None, lambda: self.emulator_page(back, emu))])
+            self.handlers["b"] = lambda: self.emulator_page(back, emu)
+            self.finish_page()
+
+            def launch():
+                self.page(f"{emu.name} is open", "The Game Library comes back when it closes.")
+                self.finish_page()
+                self.win.hide()
+
+                def work():
+                    match_pads(emu.key, log=lambda m: print(m, flush=True))
+                    before = ctl.capture(emu)
+                    try:
+                        subprocess.call(argv, stdin=subprocess.DEVNULL)
+                    except OSError as exc:
+                        print(f"{emu.name} did not start: {exc}", flush=True)
+                    changed = ctl.capture(emu) != before
+                    GLib.idle_add(lambda: (self.win.show_all(), self.win.fullscreen(),
+                                           closed(changed)) and False)
+                threading.Thread(target=work, daemon=True).start()
+
+            def closed(changed):
+                if not changed:
+                    return self.emulator_page(back, emu)
+                self.page(f"Keep {emu.name}'s new buttons?",
+                          "Saved as a layout, they can be used for every game or just some, "
+                          "and come back if EmuDeck or an update changes them.", "Ⓐ choose")
+                self.choices([("Save them as a layout", None, lambda: self.name_layout(back, emu)),
+                              ("Not now", f"They stay in {emu.name} as they are",
+                               lambda: self.emulator_page(back, emu))])
+                self.handlers["b"] = lambda: self.emulator_page(back, emu)
+                self.finish_page()
+
         def emulator_page(self, back, emu):
             current = ctl.in_use(emu)
             saved = ctl.layouts(emu.key)
@@ -7999,6 +8302,10 @@ def ui_classes():
             self.page(f"{emu.name} buttons", note, "Ⓐ choose    Ⓑ back")
             uses = ctl.load_choices()
             items = []
+            opened = controller_settings_command(emu.key)
+            if opened:
+                items.append((f"Open {emu.name}'s controller settings", opened[1],
+                              lambda: self.open_controller_settings(back, emu)))
             for item in saved:
                 games = sum(1 for g in uses.values() if g.get(emu.key) == item["name"])
                 detail = []
@@ -9328,11 +9635,14 @@ def ui_classes():
         # -- one game
         def play_online(self, game):
             """Who's playing, the game on this PC, then Dolphin's NetPlay with
-            the player's name in it. Online play doesn't touch anyone's saves."""
+            the player's name in it (online play doesn't touch anyone's saves),
+            or Eden with its rooms (a game played as usual, saves and all)."""
             try:
                 session = Session(game, log=lambda m: print(m, flush=True))
             except LookupError as exc:
                 return self.message("This game can't start", str(exc), 1, self.back_to(game))
+            if session.emu == "eden":
+                return self.eden_online(game)
             launcher = launcher_path(session.parser["exe"])
 
             def chose(player):
@@ -9344,8 +9654,11 @@ def ui_classes():
                           "Ⓐ choose    Ⓑ back")
                 self.label("In Dolphin: Tools → Start NetPlay, then\n"
                            f"  •  to host: Host → pick {game['title']} → Host, and send your "
-                           "friends the code it shows\n"
+                           "friends the code it shows (tick “Show in server browser” to "
+                           "let anyone join)\n"
                            "  •  to join: Join → enter a friend's code → Connect\n"
+                           "  •  to find people: Tools → Browse NetPlay Sessions lists the "
+                           "public games; double-click one\n"
                            "Everyone needs the same game file and the same Dolphin version. "
                            "Online play doesn't change your saves.", "facts")
                 self.choices([("Open Dolphin", f"As {player}", lambda: launch(player)),
@@ -9369,6 +9682,28 @@ def ui_classes():
                                            self.open_game(game)) and False)
                 threading.Thread(target=work, daemon=True).start()
             self.ask_player(game, chose, self.back_to(game))
+
+        def eden_online(self, game):
+            """What to do in Eden's menus, then the game as usual: its save
+            fetched first and sent after, Eden in a window with the player's
+            name as their name in rooms."""
+            self.page(f"Play {game['title']} online", "Eden's online rooms",
+                      "Ⓐ choose    Ⓑ back")
+            self.label("Eden opens in a window, with your player name as your name in "
+                       "rooms. Then:\n"
+                       "  •  to join: Multiplayer → Browse Public Game Lobby → double-click a "
+                       f"room playing {game['title']}; a friend's own room: Multiplayer → "
+                       "Direct Connect, with their address\n"
+                       "  •  to host: Emulation → Multiplayer → Create Room (friends outside "
+                       f"your home need port {EDEN_ROOM_PORT} forwarded on your router)\n"
+                       "  •  in the game, pick its local wireless (LAN) play\n"
+                       "Everyone needs the same game version (updates). Games that need "
+                       "Nintendo's own servers can't be played online. Your save is fetched "
+                       "first and sent to the NAS after, as always.", "facts")
+            self.choices([("Open Eden", "With your save", lambda: self.play(game, online=True)),
+                          ("Back", None, self.back_to(game))])
+            self.handlers["b"] = self.back_to(game)
+            self.finish_page()
 
         def pick_other(self, game, others):
             self.page(f"Versions of {nice_title(DISC_RE.sub('', game['stem']))}",
@@ -9443,8 +9778,7 @@ def ui_classes():
                               lambda: self.ask_buttons(game, emu_key, self.back_to(game),
                                                        self.back_to(game), force=True)))
             if emu_key in ONLINE_EMULATORS:
-                items.append(("Play online", "With friends over the internet, through "
-                              "Dolphin's NetPlay", lambda: self.play_online(game)))
+                items.append(("Play online", ONLINE[emu_key][1], lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
             if achievements_on() and game["system"] in ach.RA_SYSTEMS:
@@ -9510,9 +9844,9 @@ def ui_classes():
                 self.enqueue(game, session, player, choice)
             self.ask_player(game, chose_player, self.back_to(game))
 
-        def play(self, game, player=None, choice=None):
+        def play(self, game, player=None, choice=None, online=False):
             appid = load_state()["games"].get(game["id"], {}).get("appid")
-            if appid:
+            if appid and not online:
                 # Through its own tile, so Steam counts the time and shows it
                 # as the game that is running.
                 subprocess.Popen(["steam", f"steam://rungameid/{tile_gameid(appid)}"],
@@ -9523,6 +9857,8 @@ def ui_classes():
                 session = Session(game, log=lambda m: print(m, flush=True))
             except LookupError as exc:
                 return self.message("This game can't start", str(exc), 1, self.back_to(game))
+            session.online = online
+
             def go(p, c):
                 self.ask_buttons(game, session.emu, lambda: self.copy(
                     game, session, lambda: self.play_now(game, session, p, c, self.back_to(game)),

@@ -46,7 +46,14 @@ def read(path):
 DOLPHIN = os.path.join(c.DOLPHIN, "GCPadNew.ini")
 WIIMOTE = os.path.join(c.DOLPHIN, "WiimoteNew.ini")
 DUCK = c.EMULATORS["duckstation"].parts[0][1]
-RYU = c.EMULATORS["ryujinx"].parts[0][1]
+# A settings file whose buttons are some of its JSON keys, with EmuDeck's
+# AutoMap: Ryujinx's, which Cachy Console no longer lists (Eden plays the
+# Switch), kept here as the example of both.
+RYU = os.path.join(c.CONFIG_HOME, "Ryujinx", "Config.json")
+c.EMULATORS["ryujinx"] = c.Emu("ryujinx", "Ryujinx", "Nintendo Switch",
+                               [("json", RYU, ["input_config", "player_input_assignments"])],
+                               automap=("autoMapSwitch", "yuzu"), process="Ryujinx")
+EDEN = c.EMULATORS["eden"].parts[0][1]
 GC_XBOX = "[GCPad1]\nDevice = SDL/0/Steam\nButtons/A = `Button S`\nButtons/B = `Button E`\n"
 GC_NINTENDO = "[GCPad1]\nDevice = SDL/0/Steam\nButtons/A = `Button E`\nButtons/B = `Button S`\n"
 write(DOLPHIN, GC_XBOX)
@@ -194,6 +201,18 @@ check("a layout changed on another PC comes down, the newer copy winning",
 check("and one deleted there goes here too, not back up",
       c.find_layout("dolphin", "Previous buttons"), None)
 check("no NAS, no sync", c.sync(""), None)
+
+print("\nEden: its [Controls] section, the rest of its settings its own")
+eden = c.EMULATORS["eden"]
+write(EDEN, "[Controls]\nplayer_0_button_a\\default=false\n"
+      'player_0_button_a="engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:1"\n'
+      "\n[Renderer]\nresolution_setup=3\n")
+c.save_current(eden, "Nintendo")
+write(EDEN, read(EDEN).replace("button:1", "button:0").replace("resolution_setup=3",
+                                                               "resolution_setup=6"))
+c.use_for_every_game(eden, "Nintendo")
+check("the saved buttons back, a setting changed meanwhile kept",
+      ("button:1" in read(EDEN), "resolution_setup=6" in read(EDEN)), (True, True))
 
 print("\nthe emulator running")
 proc = os.path.join(HOME, "proc")
