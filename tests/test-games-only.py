@@ -14,6 +14,8 @@ import subprocess
 import sys
 import tempfile
 
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 FAILURES = []
@@ -44,7 +46,8 @@ def main():
             fh.write('NAME="SteamOS"\nID=steamos\n')
         os.makedirs(os.path.join(home, ".local", "share", "Steam"))
         env = {"HOME": home, "PATH": fake + os.pathsep + "/usr/bin:/bin",
-               "CACHY_OS_RELEASE": release, "LANG": "C.UTF-8"}
+               "CACHY_OS_RELEASE": release, "LANG": "C.UTF-8",
+               "CACHY_EMULATOR_PATH": "", "CACHY_FLATPAK_APPS": ""}
 
         def run(*args):
             return subprocess.run([os.path.join(ROOT, "install.sh"), *args], env=env,

@@ -71,6 +71,9 @@ on-screen keyboard chord above.
 - **HDR in console mode only** — pick *On in console mode only* and the TV
   switches to HDR when console mode starts and back to SDR when you leave;
   your desktop never stays in HDR
+- **Your NAS games, playable from the couch** — a Game Library that downloads
+  them, starts the right emulator and keeps each player's saves on the NAS. It
+  works with EmuDeck, or with emulators you installed yourself
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
@@ -163,10 +166,10 @@ That will:
 2. Clone this repo to `~/CachyOS_SteamOS` (or update it if it is already there)
 3. Run `./install.sh`, which checks for anything still missing (and offers to
    install it), copies the commands into `~/.local/bin`, enables the user
-   services, walks you through choosing a display, and, if EmuDeck is
-   installed, asks whether to use it with Cachy Console: on yes, its emulators
-   run in console mode and each reads the games you download to this PC
-   (`~/Emulation/nas-games/<console>`)
+   services, and walks you through choosing a display
+4. If you have any emulators, add the Game Library and set them up: each lists
+   the games you download to this PC (`~/Emulation/nas-games/<console>`) and
+   gets its keys, BIOS and firmware from your NAS. With EmuDeck it asks first
 
 Root is used for pacman, and once more if you let it grant gamescope realtime
 scheduling. If you already have `paru` or `yay`, it will offer **libextest**

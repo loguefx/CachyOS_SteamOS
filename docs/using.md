@@ -342,13 +342,38 @@ cachy-console emudeck restore-saves STAMP   # put one back (with no game open)
 cachy-console emudeck push-saves            # send them now
 ```
 
+### Emulators without EmuDeck
+
+Emulators you installed yourself work too, from a package, Flathub or an AppImage
+in `~/Applications`: RetroArch, Dolphin, PPSSPP, DuckStation, PCSX2, Cemu,
+Azahar, RPCS3 and Eden. The installer finds them, adds the **Game Library** to
+the app menu, and sets them up the same way: the folder downloaded games go to is
+added to each one's game list, and keys, BIOS and firmware go where its own
+settings look. Nothing is asked, since only folders are added and yours stay.
+
+An emulator you install or first open later, or a NAS you connect later, is
+picked up within about ten minutes by the save timer
+(`cachy-console-games-sync.timer`), or at once with:
+
+```
+cachy-console-games emulators-setup          # set them up now
+cachy-console-games emulators-setup --list   # only name the ones found
+```
+
+An emulator keeps its settings file only once it has been opened, so open a new
+one once. EmuDeck's ready-made settings can name a Steam Deck's folders
+(`/run/media/mmcblk0p1/Emulation/roms/...`); on any other PC those are changed
+to your own ROM folder, or taken out when you have none for that console. To
+leave the game lists alone, set `GAMES_IN_EMULATORS=off`.
+
 ### Keys, BIOS and firmware
 
 Some emulators need files from the console itself before games start: Switch
 `prod.keys`/`title.keys` and firmware, Wii U `keys.txt`, 3DS `aes_keys.txt`,
 PlayStation BIOS (`scph*.bin`), Sega CD, Dreamcast and other BIOS. Keep them
 anywhere in your NAS games folder (a `BIOS` or `Switch Keys` folder is fine).
-As console mode starts, each one is copied to the emulator EmuDeck installed:
+As console mode starts, and within ten minutes of a NAS or an emulator being
+added, each one is copied to the emulators you have:
 
 | Files | Go to |
 |---|---|
@@ -356,7 +381,7 @@ As console mode starts, each one is copied to the emulator EmuDeck installed:
 | Switch firmware (a folder of `.nca` files) | Eden, as it is, and Ryujinx, laid out as its own installer does (not while Ryujinx is open) |
 | Wii U `keys.txt` | merged into Cemu's `keys.txt` |
 | `aes_keys.txt`, `seeddb.bin` | Azahar |
-| BIOS files (`scph5501.bin`, `gba_bios.bin`, `bios_CD_U.bin`...) | `~/Emulation/bios`, read by RetroArch, DuckStation and PCSX2, named as their cores expect |
+| BIOS files (`scph5501.bin`, `gba_bios.bin`, `bios_CD_U.bin`...) | `~/Emulation/bios`, read by RetroArch, DuckStation and PCSX2, named as their cores expect; and the BIOS folder each one's own settings name, if that is another |
 | `PS3UPDAT.PUP` | RPCS3's own installer, which shows a window: run by **Check NAS folders → Put keys and BIOS in place now**, or `system-files --install-firmware` |
 
 A file already on the PC is never replaced, except key files, where a newer
@@ -575,7 +600,7 @@ copies it and starts it) or from ES-DE's **NAS Game Library**. Downloads go to
 `~/Emulation/nas-games/<console>/` (**Where downloaded games go on this PC**).
 
 Each emulator opened on its own lists that folder for its consoles: Dolphin
-(GameCube, Wii), Cemu (Wii U), Ryujinx (Switch), DuckStation (PlayStation),
+(GameCube, Wii), Cemu (Wii U), Eden (Switch), DuckStation (PlayStation),
 PCSX2 (PlayStation 2), Azahar (3DS), PPSSPP (PSP, pinned in its browser) and
 RPCS3 (PS3). RetroArch gets a "<console> (Downloaded)" playlist for each console
 it plays, each game opening with the core EmuDeck picked; a playlist you made
@@ -768,12 +793,20 @@ played on the TV last night, without the NAS. A save is never lost doing it:
 
 Put the Pocket's microSD card in this PC and its saves are synced with the NAS
 by themselves (a notification says what moved; eject the card before taking it
-out). Game Boy, Game Boy Color, GBA, NES, SNES, Master System and Game Gear:
-the Pocket's openFPGA cores and RetroArch keep those saves as the same bytes.
+out). Game Boy, Game Boy Color, GBA, NES, SNES, Master System, Game Gear and
+N64 (with its Controller Pak). Where the Pocket's cores and RetroArch keep a
+save differently (N64, the size of a GBA save) it is turned into the other's
+form on the way; a file in a form that isn't known is left alone, and said.
 
 - A save played on the Pocket goes to the NAS as that player's save; the next
   time the game is played here it comes down, as from any other PC.
-- A save played here goes onto the card, for every game whose ROM is on it.
+- A save played here, or on any other device, is offered for the card, for
+  every game whose ROM is on it: a popup asks whether to add the new saves, also
+  while the card stays in the PC. "Not now" is remembered until there is a newer
+  one. (With Retro Game Library's card helper installed its window asks, for
+  every handheld's card, with the games to tick.)
+- The card's old save is kept before it is replaced. A save that can't be
+  copied is said in the notification, with the reason.
 - Played on both since the last sync: neither is overwritten. The card keeps
   its save, the NAS keeps both, and the next time the game is played here you
   are asked which to keep; the one picked then goes onto the card too.
@@ -789,7 +822,7 @@ the Pocket's openFPGA cores and RetroArch keep those saves as the same bytes.
   time the card was here; whichever side changed since then goes to the
   other. Only when both changed is it a choice, and then both are kept.
 - `cachy-console games pocket --dry-run` shows what a sync would do;
-  `cachy-console games pocket` syncs now.
+  `cachy-console games pocket` syncs now, both ways, without asking.
 
 Cartridge saves stay on the cartridge, and Memories (save states) are the
 Pocket's own; neither is synced.

@@ -4,8 +4,9 @@ post_install() {
     echo
     echo "    cachy-console first-run"
     echo
-    echo "  That enables the Steam-button and audio services, picks a display"
-    echo "  if you have not already, and queues Discord / Spotify tiles"
+    echo "  That enables the Steam-button, audio and save services, picks a display"
+    echo "  if you have not already, sets your emulators up with the Game Library,"
+    echo "  and queues Discord / Spotify tiles"
     echo "  so they are written the next time Steam is not running."
     echo
     echo "  After a kernel update, controllers you plug in are not detected"
@@ -30,7 +31,12 @@ post_upgrade() {
     echo "  Restart the user services so they pick up the new files:"
     echo
     echo "    systemctl --user daemon-reload"
-    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service cachy-console-pocket.service"
+    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service cachy-console-pocket.service cachy-console-saves.service"
+    echo
+    echo "  The Game Library's save sync and emulator updates are services of their own,"
+    echo "  new in this package. Switch them on once:"
+    echo
+    echo "    systemctl --user enable --now cachy-console-saves.service cachy-console-games-sync.timer cachy-console-emulators.timer"
     echo
     echo "  On Plasma, console mode now runs gamescope's Wayland backend (BACKEND=auto)"
     echo "  and can follow the TV's HDR setting. A config written before has HDR=off;"

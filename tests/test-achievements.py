@@ -15,6 +15,8 @@ import subprocess
 import sys
 import tempfile
 import time
+
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
 import urllib.error
 
 HERE = os.path.dirname(os.path.abspath(__file__))

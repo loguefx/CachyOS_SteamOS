@@ -30,6 +30,7 @@ HOME = tempfile.mkdtemp(prefix="cc-games-")
 os.environ["HOME"] = HOME
 os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
 os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
 os.environ.pop("DISPLAY", None)
 os.environ.pop("WAYLAND_DISPLAY", None)
 
@@ -1010,6 +1011,204 @@ def test_pocket():
           read(os.path.join(g.saves_root(), "gba", "Advance Wars (USA)", "Alex",
                             "retroarch", "saves", "Advance Wars (USA).srm")), "aw\n")
     check("the summary", g.pocket_summary(res), "Pocket saves for Alex: 1 to the NAS.")
+
+
+def test_save_forms():
+    print("one save, every device: the N64 and GBA forms")
+    raw = {n: bytes((i * 7 + n) % 251 for i in range(n)) for n in (512, 2048, 32768, 131072)}
+    for n, data in raw.items():
+        srm = g.to_library("n64", {".sav": data})
+        check(f"N64, {n} bytes: RetroArch's size, and back the same",
+              (len(srm), g.for_device("n64", srm, {".sav": b"\xff" * n})), (296960, {".sav": data}))
+    srm = g.to_library("n64", {".sav": raw[131072]})
+    check("FlashRAM where RetroArch keeps it, each four bytes reversed",
+          srm[0x28800:0x28804], raw[131072][:4][::-1])
+    check("SRAM too", g.to_library("n64", {".sav": raw[32768]})[0x20800:0x20804],
+          raw[32768][:4][::-1])
+    pak = bytearray(g._blank_pak(0))
+    ident = pak[32:64]
+    total = sum(int.from_bytes(ident[i:i + 2], "big") for i in range(0, 28, 2)) & 0xFFFF
+    check("an empty Controller Pak is a formatted one",
+          (len(pak), int.from_bytes(ident[28:30], "big"), int.from_bytes(ident[30:32], "big"),
+           pak[0x101], g._pak_empty(bytes(pak))),
+          (32768, total, (0xFFF2 - total) & 0xFFFF, (3 * 123) & 0xFF, True))
+    pak[0x300:0x306] = b"NGE01\1"
+    both = g.to_library("n64", {".mpk": bytes(pak)}, base=srm)
+    check("a Controller Pak joins the save it belongs to",
+          g.for_device("n64", both, chip=131072), {".sav": raw[131072], ".mpk": bytes(pak)})
+    check("a device without one leaves the NAS's alone",
+          g.to_library("n64", {".sav": raw[131072]}, base=both), both)
+    check("no save yet: nothing to write",
+          g.for_device("n64", g.to_library("n64", {".sav": b"\xff" * 512}), chip=512), {})
+    check("a file copied as it was is put right", g.library_form("n64", raw[131072]), srm)
+    for what, call in (("an unknown N64 form is refused", lambda: g.library_form("n64", b"x" * 99)),
+                       ("and a device file of an odd size",
+                        lambda: g.to_library("n64", {".sav": b"x" * 99})),
+                       ("an EEPROM nobody knows the size of isn't guessed",
+                        lambda: g.for_device("n64", g.to_library("n64", {".sav": raw[512]})))):
+        try:
+            call()
+            got = "no error"
+        except ValueError:
+            got = "refused"
+        check(what, got, "refused")
+    parts = {".eep": raw[2048], ".fla": g._swap4(raw[131072])}
+    srm = g.to_library("n64", parts)
+    check("an emulator's separate files, there and back", g.for_device("n64", srm, parts), parts)
+    # GBA: RetroArch writes 128 KB whatever the game has.
+    for chip, size, name in ((b"EEPROM_V124", 8192, "eep"), (b"SRAM_V113", 32768, "sram"),
+                             (b"FLASH512_V131", 65536, "flash")):
+        rom = os.path.join(HOME, f"chip-{name}.gba")
+        with open(rom, "wb") as fh:
+            fh.write(b"\0" * 64 + chip + b"\0" * 64)
+        save = bytes(i % 200 for i in range(size))
+        check(f"GBA {name}: the Pocket gets the game's own size",
+              len(g.for_device("gba", save + b"\xff" * (131072 - size), rom=rom)[".sav"]), size)
+    clock = b"clock-after-save"
+    rom = os.path.join(HOME, "chip-sram.gba")
+    save = bytes(i % 200 for i in range(32768))
+    check("what the card keeps after the save (its clock) stays there",
+          (g.to_library("gba", {".sav": save + clock}, rom=rom),
+           g.for_device("gba", save[::-1], {".sav": save + clock}, rom)),
+          (save, {".sav": save[::-1] + clock}))
+
+
+def test_pocket_every_way():
+    print("Analogue Pocket: N64, asked before the card is written, while it stays in")
+    card = os.path.join(HOME, "pocket-n64")
+    for d in ("Cores", "Platforms", "Saves/n64/common", "Assets/n64/common"):
+        os.makedirs(os.path.join(card, d), exist_ok=True)
+    game = {"id": "n64flash", "system": "n64", "stem": "Mask (USA)", "title": "Mask",
+            "rel": "n64/Mask (USA).z64", "launch": "Mask (USA).z64", "size": 64}
+    library, g.read_library = g.read_library, lambda *a, **k: [game]
+    window, g.card_window_here = g.card_window_here, lambda: False
+    notes, notify = [], g.notify
+    g.notify = lambda title, text: notes.append(text)
+    roots, asked = g.saves_roots, g.ask_for_card
+    try:
+        rom = os.path.join(card, "Assets", "n64", "common", "Mask (USA).z64")
+        with open(rom, "wb") as fh:
+            fh.write(b"\0" * 0x3B + b"NZSE\0")
+        write(os.path.join(card, "Assets", "n64", "common", "n64savedb.txt"),
+              "# list\nNZS? flash # Mask\n")
+        check("the core's list says which chip", g.n64_chip(card, rom), 131072)
+        sav = os.path.join(card, "Saves", "n64", "common", "Mask (USA).sav")
+        one, two = bytes(range(256)) * 512, bytes(range(255, -1, -1)) * 512
+        def put(path, data):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+        def get(path):
+            with open(path, "rb") as fh:
+                return fh.read()
+        put(sav, one)
+        res = g.sync_pocket(card, "Kim")
+        nas = g.nas_battery("Kim", game)[0]
+        check("N64: to the NAS as RetroArch keeps it",
+              (res["to_nas"], len(get(nas)), get(nas) == g.to_library("n64", {".sav": one})),
+              (["Mask"], 296960, True))
+        check("again: nothing to do", (lambda r: (r["to_nas"], r["to_pocket"], r["waiting"]))(
+            g.sync_pocket(card, "Kim")), ([], [], []))
+        # An older version copied the card's file as it was.
+        put(nas, one)
+        res = g.sync_pocket(card, "Kim")
+        check("a raw copy on the NAS is put right", (res["to_nas"], len(get(nas))),
+              (["Mask"], 296960))
+        def play_on(data):
+            """Played further on another device."""
+            put(nas, g.to_library("n64", {".sav": data}, base=get(nas)))
+            rec = g.read_save("Kim", game)
+            rec.update(updated=rec["updated"] + 5, version=g.save_version(rec) + 1)
+            rec["from"] = "Deck"
+            g.write_json(os.path.join(g.player_save_dir("Kim", game), "save.json"), rec)
+        play_on(two)
+        res = g.sync_pocket(card, "Kim", to_card=False)
+        check("a newer save waits for a yes",
+              ([w["title"] for w in res["waiting"]], get(sav) == one), (["Mask"], True))
+        res = g.sync_pocket(card, "Kim", to_card={"n64flash"})
+        check("yes: on the card, as the Pocket keeps it",
+              (res["to_pocket"], get(sav) == two), (["Mask"], True))
+        # Memory lost, and the card has a save the NAS had before.
+        os.unlink(g.POCKET_STATE)
+        put(sav, one)
+        hist = os.path.join(g.player_save_dir("Kim", game), "history", "2026-01-01_000000",
+                            "retroarch", "saves", "Mask (USA).srm")
+        put(hist, g.to_library("n64", {".sav": one}))
+        res = g.sync_pocket(card, "Kim", to_card=False)
+        check("the card has an older save of the same game: offered, no question of which",
+              ([w["title"] for w in res["waiting"]], res["conflicts"]), (["Mask"], []))
+        # Both changed: never replaced, and one copy kept however often it looks.
+        g.sync_pocket(card, "Kim")
+        put(sav, bytes(131072 - 1) + b"p")
+        play_on(bytes(131072 - 1) + b"q")
+        for _ in range(3):
+            res = g.sync_pocket(card, "Kim", to_card=False)
+        check("played on both: kept once, the card not offered a replacement",
+              (len(res["conflicts"]), res["waiting"], len(g.save_conflicts("Kim", game)),
+               get(sav)[-1:]), (1, [], 1, b"p"))
+        kept = g.save_conflicts("Kim", game)[0]
+        check("the kept one is RetroArch's form too", os.path.getsize(os.path.join(
+            g.player_save_dir("Kim", game), "conflicts", kept["name"], "retroarch",
+            kept["files"][0])), 296960)
+        g.resolve_conflict("Kim", game)
+        check("picked: now it is offered", [w["title"] for w in g.sync_pocket(
+            card, "Kim", to_card=False)["waiting"]], ["Mask"])
+        g.sync_pocket(card, "Kim")
+        # While the card stays in.
+        answers, g.ask_for_card = [], lambda root, waiting, who: answers.append(
+            [w["title"] for w in waiting]) or True
+        player, g.pocket_player = g.pocket_player, lambda cfg=None: "Kim"
+        try:
+            watch = g.PocketCard(card)
+            watch.look(0)
+            check("card in, all in step: no question", (answers, watch.asking), ([], None))
+            play_on(one)
+            check("not due until something changes", watch.due(1), False)
+            check("due again after a while", watch.due(g.CARD_FULL_LOOK), True)
+            watch.look(g.CARD_FULL_LOOK)
+            watch.asking.join(20)
+            check("a new save while it stays in: asked, then on the card",
+                  (answers, get(sav) == one), ([["Mask"]], True))
+            play_on(two)
+            g.ask_for_card = lambda root, waiting, who: answers.append("no") and False
+            watch.look(300)
+            watch.asking.join(20)
+            before = len(answers)
+            watch.look(600)
+            check("not now: the card is left, and not asked again for the same save",
+                  (get(sav) == one, len(answers)), (True, before))
+        finally:
+            g.pocket_player = player
+        # A full first drive.
+        spare = os.path.join(HOME, "spare-saves")
+        os.makedirs(spare, exist_ok=True)
+        first = g.saves_root()
+        g.saves_roots = lambda cfg=None: [first, spare]
+        real = g.write_checked
+        def full(path, data):
+            if path.startswith(first):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data)
+        g.write_checked = full
+        try:
+            play_on(one)
+            g.sync_pocket(card, "Kim")          # in step again
+            put(sav, two)
+            res = g.sync_pocket(card, "Kim")
+            check("the first drive full: the save goes on to the next",
+                  (res["to_nas"], res["failed"], g.save_home("Kim", game)), (["Mask"], [], spare))
+            g.saves_roots = lambda cfg=None: [first]
+            shutil.rmtree(os.path.join(first, "n64", "Mask (USA)"), ignore_errors=True)
+            put(sav, one)
+            res = g.sync_pocket(card, "Kim")
+            check("nowhere to go: said, not called up to date",
+                  (res["to_nas"], "could not be synced" in g.pocket_summary(res),
+                   "up to date" in g.pocket_summary(res)), ([], True, False))
+        finally:
+            g.write_checked = real
+    finally:
+        g.read_library, g.card_window_here, g.notify = library, window, notify
+        g.saves_roots, g.ask_for_card = roots, asked
 
 
 def test_saves_layout():
@@ -2888,11 +3087,78 @@ def test_on_this_pc_sections_and_search():
     check("Ⓑ clears it", seen["cleared"], ("", len(systems)))
 
 
-for test in (test_titles, test_parsers_and_commands, test_eden_first_and_online, test_controller_settings, test_scan, test_keep_mode_and_saves,
+def test_without_emudeck():
+    print("emulators installed without EmuDeck")
+    home = os.path.join(HOME, "plain")
+    bins, flat = os.path.join(home, "bin"), os.path.join(home, "flatpak")
+    apps = os.path.join(home, "Applications")
+    write(os.path.join(bins, "dolphin-emu"), "#!/bin/sh\n", 0o755)
+    write(os.path.join(apps, "pcsx2-v2.2-linux-Qt.AppImage"), "#!/bin/sh\necho \"ran $*\"\n", 0o644)
+    os.makedirs(os.path.join(flat, "org.ppsspp.PPSSPP"))
+    conf, data = os.path.join(home, ".config"), os.path.join(home, ".local", "share")
+    roms = os.path.join(home, "Emulation", "roms")
+    os.makedirs(os.path.join(roms, "gc"))
+    write(os.path.join(conf, "dolphin-emu", "Dolphin.ini"),
+          "[General]\nISOPath0 = /run/media/mmcblk0p1/Emulation/roms/gc\n"
+          "ISOPath1 = /home/deck/Emulation/roms/wii\nISOPath2 = /mine\nISOPaths = 3\n")
+    write(os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"), "[Folders]\nBios = bios\n[GameList]\n")
+    nas = os.path.join(home, "nas")
+    write(os.path.join(nas, "BIOS", "scph39001.bin"), "ps2")
+    write(os.path.join(conf, "cachy-console", "config"), f"EMUDECK=ask\nGAMES_LIBRARY={nas}\n")
+    env = {**os.environ, "HOME": home, "XDG_CONFIG_HOME": conf, "CACHY_EMULATOR_PATH": bins,
+           "CACHY_FLATPAK_APPS": flat, "XDG_STATE_HOME": os.path.join(home, "state")}
+    env.pop("XDG_DATA_HOME", None)
+    code = ("import importlib.machinery, importlib.util, json\n"
+            f"l = importlib.machinery.SourceFileLoader('g', {TARGET!r})\n"
+            "g = importlib.util.module_from_spec(importlib.util.spec_from_loader('g', l))\n"
+            "l.exec_module(g)\n"
+            "g.ctl.running = lambda emu: False\n"
+            "g.keep_emulators_set_up()\n"
+            "ps = g.load_parsers()\n"
+            "cmd = lambda s, rom: g.build_command(g.pick_parser(s, ps), rom)[0]\n"
+            "saves = {k: g.save_roots(k) for k in ('dolphin', 'ppsspp', 'pcsx2')}\n"
+            "print(json.dumps({'here': g.emulators_here(), 'gc': cmd('gc', '/g/a b.rvz'),\n"
+            "  'ps2': cmd('ps2', '/g/a b.iso'), 'psp': cmd('psp', '/g/x.iso'),\n"
+            "  'none': g.pick_parser('wiiu', ps), 'saves': saves,\n"
+            "  'scan': [(x['system'], x['title']) for x in g.scan_library("
+            f"{nas!r}, ps, g.alias_table({{}}, {{}}, ps))]}}))\n")
+    write(os.path.join(nas, "gamecube", "Melee (USA).rvz"), "x")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                         timeout=60)
+    if res.returncode:
+        check("runs", res.stderr, "")
+        return
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    check("a package, an AppImage and a Flatpak are all found", sorted(out["here"]),
+          ["Dolphin", "PCSX2", "PPSSPP"])
+    ran = subprocess.run(out["ps2"], capture_output=True, text=True, env=env).stdout.strip()
+    check("an AppImage starts with the game, spaces and all, made runnable if it wasn't",
+          ran, "ran -batch -fullscreen -nogui /g/a b.iso")
+    check("a Flatpak is started as one", "exec flatpak run org.ppsspp.PPSSPP \"$@\"" in
+          read(out["psp"][0]), True)
+    check("a console with no emulator here has none", out["none"], None)
+    check("games are found without EmuDeck's templates", out["scan"], [["gc", "Melee"]])
+    check("saves are followed in each emulator's own folder",
+          (out["saves"]["dolphin"]["GC"], out["saves"]["pcsx2"]["saves"],
+           out["saves"]["ppsspp"]["saves"]),
+          (os.path.join(data, "dolphin-emu", "GC"), os.path.join(conf, "PCSX2", "memcards"),
+           os.path.join(home, ".var", "app", "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
+                        "SAVEDATA")))
+    local = os.path.join(home, "Emulation", "nas-games")
+    check("a Steam Deck's ROM folders become this PC's, or go; the user's own stays",
+          g.dolphin_folders(read(os.path.join(conf, "dolphin-emu", "Dolphin.ini"))),
+          [os.path.join(roms, "gc"), "/mine", os.path.join(local, "gc"),
+           os.path.join(local, "wii")])
+    check("a BIOS goes where the emulator's own settings look",
+          read(os.path.join(conf, "PCSX2", "bios", "scph39001.bin")), "ps2")
+
+
+for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_eden_first_and_online, test_controller_settings, test_scan, test_keep_mode_and_saves,
              test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
              test_gamepad, test_players, test_nas_shares, test_several_folders,
-             test_esde, test_pocket, test_saves_layout,
+             test_esde, test_pocket, test_save_forms,
+             test_pocket_every_way, test_saves_layout,
              test_emulator_folders, test_more_emulator_lists,
              test_gtk_versions, test_open_emulator, test_found_saves,
              test_system_files, test_nas_setup, test_emudeck_question,

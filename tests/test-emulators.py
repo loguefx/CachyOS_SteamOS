@@ -19,6 +19,8 @@ import tempfile
 import time
 import zipfile
 
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 TARGET = os.path.join(HERE, "..", "bin", "cachy-console-emulators")
 HOME_DIR = tempfile.mkdtemp()

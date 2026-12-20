@@ -16,6 +16,8 @@ import subprocess
 import sys
 import tempfile
 
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 WRAPPER = os.path.join(ROOT, "bin", "cachy-console")

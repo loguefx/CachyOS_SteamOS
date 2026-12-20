@@ -10,6 +10,8 @@ import shutil
 import sys
 import tempfile
 
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 HOME = tempfile.mkdtemp(prefix="cc-controllers-")
 os.environ["HOME"] = HOME

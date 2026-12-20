@@ -16,6 +16,7 @@
 #                                on SteamOS (--full for everything there)
 set -euo pipefail
 
+USER="${USER:-$(id -un 2>/dev/null || true)}"
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 UNIT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
@@ -65,6 +66,57 @@ ask_emulator_updates() {
         "$BIN_DIR/cachy-console-emulators" quiet || true
         "$BIN_DIR/cachy-console-emulators" switch-content || true
         say "  on: the first check runs in the background a few minutes from now."
+    fi
+}
+
+EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
+
+# Is there anything here for the Game Library to play with? EmuDeck, or any
+# emulator it knows installed another way (a package, a Flatpak, an AppImage).
+emulators_found() {
+    [[ -f "$EMUDECK_SETTINGS" ]] || "$BIN_DIR/cachy-console-games" emulators-setup --list \
+        >/dev/null 2>&1
+}
+
+install_games_entry() {
+    mkdir -p "$APP_DIR"
+    install -m644 "$SRC/share/applications/cachy-console-games.desktop" "$APP_DIR/"
+    sed -i -E "s#^(Try)?Exec=cachy-console-games#\1Exec=$BIN_DIR/cachy-console-games#" \
+        "$APP_DIR/cachy-console-games.desktop"
+    printf '  %s -> %s\n' "Game Library menu entry" "$APP_DIR"
+}
+
+# The emulators set up with the Game Library: each lists the folder downloaded
+# games go to, and gets its keys, BIOS and firmware. EmuDeck's are asked about,
+# not assumed; with no terminal to ask in, the Game Library asks later.
+setup_emulators() {
+    local firmware=()
+    # RPCS3's firmware installer opens a window, so only with someone there.
+    [[ -t 0 && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && firmware=(--install-firmware)
+    if [[ ! -f "$EMUDECK_SETTINGS" ]]; then
+        emulators_found || return 0
+        say
+        say "== emulators =="
+        "$BIN_DIR/cachy-console-games" emulators-setup "${firmware[@]}" || true
+        return 0
+    fi
+    say
+    say "== EmuDeck =="
+    say "  EmuDeck is installed. Cachy Console can use it: each emulator then lists the"
+    say "  games you download to this PC (~/Emulation/nas-games/<console>), gets its"
+    say "  keys, BIOS and firmware from your NAS, and asks who's playing."
+    if [[ ! -t 0 ]]; then
+        say "  (no terminal to ask in; you're asked when the Game Library opens)"
+        "$BIN_DIR/cachy-console-games" emulators-setup || true
+        return 0
+    fi
+    ask "  Use EmuDeck with Cachy Console? [Y/n] "
+    if [[ "${reply,,}" == n* ]]; then
+        "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
+        say "  left alone; switch it on later in Cachy Console → Emulators."
+    else
+        "$BIN_DIR/cachy-console-games" emudeck-integrate "${firmware[@]}" || true
+        ask_emulator_updates
     fi
 }
 
@@ -145,13 +197,9 @@ if (( GAMES_ONLY )); then
     ver="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
     printf '%s\n' "$ver" > "$LIB_DIR/version"
     printf '%s\n' "$SRC" > "$LIB_DIR/source"
-    mkdir -p "$APP_DIR"
-    install -m644 "$SRC/share/applications/cachy-console-games.desktop" "$APP_DIR/"
-    sed -i -E "s#^(Try)?Exec=cachy-console-games#\1Exec=$BIN_DIR/cachy-console-games#" \
-        "$APP_DIR/cachy-console-games.desktop"
+    install_games_entry
     ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
     install -Dm644 "$SRC/share/icons/cachy-console.svg" "$ICON_DIR/cachy-console.svg"
-    printf '  %s -> %s\n' "Game Library menu entry" "$APP_DIR"
     # The Game Library tile goes into the running Steam through its DevTools
     # port (local only), as console mode does; it opens at Steam's next start.
     STEAM_DIR="$HOME/.local/share/Steam"
@@ -189,21 +237,7 @@ if (( GAMES_ONLY )); then
         fi
     fi
 
-    EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
-    if (( ! UPDATING )) && [[ -f "$EMUDECK_SETTINGS" ]]; then
-        say
-        say "== EmuDeck =="
-        say "  Use EmuDeck's emulators with Cachy Console? Each then lists the games you"
-        say "  download, gets keys and BIOS from your NAS, and asks who's playing."
-        ask "  Use EmuDeck with Cachy Console? [Y/n] "
-        if [[ "${reply,,}" == n* ]]; then
-            "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
-        else
-            "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
-            "$BIN_DIR/cachy-console-games" emudeck-integrate || true
-            ask_emulator_updates
-        fi
-    fi
+    (( UPDATING )) || setup_emulators
     (( UPDATING )) || "$BIN_DIR/cachy-console-games" background >/dev/null 2>&1 || true
 
     say
@@ -350,6 +384,10 @@ install -m644 "$SRC/share/applications/cachy-console-settings.desktop" "$APP_DIR
 # the right-click actions' included.
 sed -i -E "s#^(Try)?Exec=cachy-console#\1Exec=$BIN_DIR/cachy-console#" \
     "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop"
+# The Game Library, wherever there is an emulator to play its games with.
+if emulators_found; then
+    install_games_entry
+fi
 # The old Exit Console Mode entry, from before Power → Switch to Desktop worked.
 rm -f "$APP_DIR/cachy-console-exit.desktop"
 printf '  %s -> %s\n' "desktop entries" "$APP_DIR"
@@ -568,25 +606,8 @@ if (( WITH_SETUP )); then
     "$BIN_DIR/cachy-console" setup
 fi
 
-# EmuDeck found: asked, not assumed. On yes its emulators run in console mode
-# and each reads the games downloaded to this PC; on no they are left alone.
-EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
-if (( ! UPDATING )) && [[ -f "$EMUDECK_SETTINGS" ]]; then
-    say
-    say "== EmuDeck =="
-    say "  EmuDeck is installed. Cachy Console can use it: its emulators and ES-DE in"
-    say "  console mode, each emulator reading the games you download to this PC"
-    say "  (~/Emulation/nas-games/<console>), with your saves kept on a NAS if you add one."
-    ask "  Use EmuDeck with Cachy Console? [Y/n] "
-    if [[ "${reply,,}" == n* ]]; then
-        "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
-        say "  left alone; switch it on later in Cachy Console → Emulators."
-    else
-        "$BIN_DIR/cachy-console-display" config-set EMUDECK=on >/dev/null || true
-        "$BIN_DIR/cachy-console-games" emulator-folders || true
-        ask_emulator_updates
-    fi
-fi
+# On an update the save timer does this, a few minutes from now.
+(( UPDATING )) || setup_emulators
 
 # Not on an update: tiles someone removed, or declined in the setup guide,
 # must not come back every time a new version is installed.

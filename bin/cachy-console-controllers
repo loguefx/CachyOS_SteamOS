@@ -50,7 +50,97 @@ STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, 
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
 EMUDECK_DIR = os.path.join(CONFIG_HOME, "EmuDeck")
 FLATPAK = os.path.join(HOME, ".var", "app")
-DOLPHIN = os.path.join(FLATPAK, "org.DolphinEmu.dolphin-emu", "config", "dolphin-emu")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+
+
+# ---- emulators, installed by EmuDeck or any other way --------------------------------
+# The same emulator can be a Flatpak, a package or an AppImage, and keeps its
+# settings in a different place for each. EmuDeck's choice comes first where
+# there is more than one, so a PC set up by EmuDeck is read as it always was.
+
+class Program:
+    def __init__(self, name, launcher, flatpak, bins, appimage="", folder="",
+                 flatpak_first=False):
+        self.name, self.launcher = name, launcher       # launcher: EmuDeck's name for it
+        self.flatpak, self.bins, self.appimage = flatpak, bins, appimage
+        self.folder = folder                            # its folder in ~/.config and ~/.local/share
+        self.flatpak_first = flatpak_first
+
+
+PROGRAMS = {
+    "retroarch": Program("RetroArch", "retroarch", "org.libretro.RetroArch", ("retroarch",),
+                         r"retroarch.*", "retroarch", True),
+    "dolphin": Program("Dolphin", "dolphin-emu", "org.DolphinEmu.dolphin-emu",
+                       ("dolphin-emu",), r"dolphin[-_ ]?emu.*", "dolphin-emu", True),
+    "ppsspp": Program("PPSSPP", "ppsspp", "org.ppsspp.PPSSPP",
+                      ("PPSSPPSDL", "PPSSPPQt", "ppsspp"), r"ppsspp.*", "ppsspp", True),
+    "duckstation": Program("DuckStation", "duckstation", "org.duckstation.DuckStation",
+                           ("duckstation-qt", "duckstation"), r"duckstation.*", "duckstation"),
+    "pcsx2": Program("PCSX2", "pcsx2-qt", "net.pcsx2.PCSX2", ("pcsx2-qt",), r"pcsx2.*", "PCSX2"),
+    "cemu": Program("Cemu", "cemu", "info.cemu.Cemu", ("cemu", "Cemu"), r"cemu.*", "Cemu"),
+    "azahar": Program("Azahar", "azahar", "org.azahar_emu.Azahar", ("azahar",), r"azahar.*",
+                      "azahar-emu"),
+    "rpcs3": Program("RPCS3", "rpcs3", "net.rpcs3.RPCS3", ("rpcs3",), r"rpcs3.*", "rpcs3"),
+    "eden": Program("Eden", "eden", "dev.eden_emu.eden", ("eden",), r"eden.*", "eden"),
+}
+
+
+def flatpak_installed(app):
+    where = os.environ.get("CACHY_FLATPAK_APPS")
+    if where is None:
+        where = f"/var/lib/flatpak/app:{os.path.join(DATA_HOME, 'flatpak', 'app')}"
+    return any(os.path.isdir(os.path.join(d, app)) for d in where.split(":") if d)
+
+
+def program(key):
+    """How an emulator is installed here: ("flatpak", its id), ("file", its
+    path), or None."""
+    p = PROGRAMS.get(key)
+    if not p:
+        return None
+    path = os.environ.get("CACHY_EMULATOR_PATH", os.environ.get("PATH", os.defpath))
+    found = next((w for w in (shutil.which(b, path=path) for b in p.bins) if w), None) \
+        if path else None
+    if not found:
+        for folder in (os.environ.get("CACHY_EMULATORS_DIR") or
+                       os.path.join(HOME, "Applications"), os.path.join(HOME, "AppImages")):
+            try:
+                names = sorted(os.listdir(folder))
+            except OSError:
+                continue
+            hits = [n for n in names if re.fullmatch(rf"(?:{p.appimage})\.appimage", n, re.I)]
+            if hits:
+                found = os.path.join(folder, hits[-1])
+                break
+    flat = flatpak_installed(p.flatpak)
+    if flat and (p.flatpak_first or not found):
+        return "flatpak", p.flatpak
+    return ("file", found) if found else None
+
+
+def _home(key, kind):
+    """An emulator's folder of settings (kind "config") or data ("data"), for
+    the way it is installed; not installed, whichever there is one of."""
+    p = PROGRAMS[key]
+    flat = os.path.join(FLATPAK, p.flatpak, kind, p.folder)
+    native = os.path.join(CONFIG_HOME if kind == "config" else DATA_HOME, p.folder)
+    how = program(key)
+    if how:
+        return flat if how[0] == "flatpak" else native
+    if os.path.isdir(flat) != os.path.isdir(native):
+        return flat if os.path.isdir(flat) else native
+    return flat if p.flatpak_first else native
+
+
+def conf_dir(key):
+    return _home(key, "config")
+
+
+def data_dir(key):
+    return _home(key, "data")
+
+
+DOLPHIN = conf_dir("dolphin")
 PRIMEHACK = os.path.join(FLATPAK, "io.github.shiiion.primehack", "config", "dolphin-emu")
 
 
@@ -86,32 +176,31 @@ EMULATORS = {e.key: e for e in (
         [("file", os.path.join(PRIMEHACK, "GCPadNew.ini")),
          ("file", os.path.join(PRIMEHACK, "WiimoteNew.ini"))], process="primehack"),
     Emu("cemu", "Cemu", "Wii U",
-        [("files", os.path.join(CONFIG_HOME, "Cemu", "controllerProfiles"),
+        [("files", os.path.join(conf_dir("cemu"), "controllerProfiles"),
           r"controller[0-7]\.xml")],
         automap=("autoMapCemu", "cemu"), styles="Cemu", process="Cemu"),
     # Eden is the Switch emulator (Ryujinx isn't set up any more). Its buttons
     # are its [Controls] section, as Azahar's (the same Qt front end).
     Emu("eden", "Eden", "Nintendo Switch",
-        [("ini", os.path.join(CONFIG_HOME, "eden", "qt-config.ini"), r"Controls")],
+        [("ini", os.path.join(conf_dir("eden"), "qt-config.ini"), r"Controls")],
         process="eden"),
     Emu("duckstation", "DuckStation", "PlayStation",
-        [("ini", os.path.join(HOME, ".local", "share", "duckstation", "settings.ini"),
+        [("ini", os.path.join(data_dir("duckstation"), "settings.ini"),
           r"Pad\d+|ControllerPorts")], process="duckstation"),
     Emu("pcsx2", "PCSX2", "PlayStation 2",
-        [("ini", os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini"), r"Pad\d*")],
+        [("ini", os.path.join(conf_dir("pcsx2"), "inis", "PCSX2.ini"), r"Pad\d*")],
         process="pcsx2-qt"),
     Emu("azahar", "Azahar", "Nintendo 3DS",
-        [("ini", os.path.join(CONFIG_HOME, "azahar-emu", "qt-config.ini"), r"Controls")],
+        [("ini", os.path.join(conf_dir("azahar"), "qt-config.ini"), r"Controls")],
         styles="Azahar", process="azahar"),
     Emu("melonds", "melonDS", "Nintendo DS",
         [("ini", os.path.join(FLATPAK, "net.kuribo64.melonDS", "config", "melonDS",
                               "melonDS.toml"), r"Instance\d+\.(Joystick|Keyboard)")],
         styles="melonDS", process="melonDS"),
     Emu("ppsspp", "PPSSPP", "PSP",
-        [("file", os.path.join(FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
-                               "SYSTEM", "controls.ini"))], process="PPSSPPSDL"),
+        [("file", os.path.join(conf_dir("ppsspp"), "PSP", "SYSTEM", "controls.ini"))], process="PPSSPPSDL"),
     Emu("rpcs3", "RPCS3", "PlayStation 3",
-        [("file", os.path.join(CONFIG_HOME, "rpcs3", "input_configs", "global",
+        [("file", os.path.join(conf_dir("rpcs3"), "input_configs", "global",
                                "Default.yml"))], process="rpcs3"),
     Emu("xemu", "xemu", "Xbox",
         [("ini", os.path.join(FLATPAK, "app.xemu.xemu", "data", "xemu", "xemu", "xemu.toml"),

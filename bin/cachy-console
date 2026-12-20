@@ -2668,6 +2668,12 @@ def setup():
 # A leftover ./install.sh copies into ~/.local/bin and user systemd units.
 # Those win over the package: PATH prefers ~/.local/bin, and a user unit
 # shadows /usr/lib/systemd/user. Only retire them when the package is present.
+# What first-run switches on: the services, and the timers that start the rest.
+USER_UNITS = ("cachy-console-watch.service", "cachy-console-audio.service",
+              "cachy-console-pocket.service", "cachy-console-saves.service",
+              "cachy-console-games-sync.timer", "cachy-console-emulators.timer")
+
+
 def retire_home_install():
     if not os.access("/usr/bin/cachy-console", os.X_OK):
         return
@@ -2681,7 +2687,8 @@ def retire_home_install():
                  "cachy-console-session", "cachy-console-pads", "projector-exit",
                  "cachy-console-prompt", "cachy-console-compat", "cachy-console-splash",
                  "cachy-console-tray", "cachy-console-guide", "cachy-console-emudeck",
-                 "cachy-console-games", "cachy-console-controllers"):
+                 "cachy-console-games", "cachy-console-controllers",
+                 "cachy-console-achievements", "cachy-console-emulators"):
         path = os.path.join(bin_dir, tool)
         if os.path.lexists(path):
             os.remove(path)
@@ -2694,8 +2701,8 @@ def retire_home_install():
         if os.path.lexists(path):
             os.remove(path)
             removed = True
-    for unit in ("cachy-console-watch.service", "cachy-console-audio.service",
-                 "cachy-console-pocket.service"):
+    for unit in USER_UNITS + ("cachy-console-games-sync.service",
+                              "cachy-console-emulators.service"):
         path = os.path.join(unit_dir, unit)
         if os.path.lexists(path):
             os.remove(path)
@@ -2788,9 +2795,8 @@ def first_run(args=()):
         ok(["systemctl", "--user", "import-environment", *names])
     if ok(["systemctl", "--user", "list-unit-files", "cachy-console-watch.service"]):
         run(["systemctl", "--user", "daemon-reload"])
-        run(["systemctl", "--user", "enable", "--now", "cachy-console-watch.service"])
-        run(["systemctl", "--user", "enable", "--now", "cachy-console-audio.service"])
-        run(["systemctl", "--user", "enable", "--now", "cachy-console-pocket.service"])
+        for unit in USER_UNITS:
+            run(["systemctl", "--user", "enable", "--now", unit])
         say("  services enabled")
     else:
         warn("user services are not installed; run ./install.sh or install the package")
@@ -2800,6 +2806,10 @@ def first_run(args=()):
         say(f"  display already saved: {CFG['DISPLAY']}")
     if "--no-tiles" not in args:
         run([find_helper(f"{NAME}-shortcut"), "--queue-defaults"])
+    # The guide does this itself, so its window needn't wait for a NAS.
+    games = sibling(f"{NAME}-games")
+    if games and "--no-emulators" not in args:
+        run([games, "emulators-setup"])
     return 0
 
 

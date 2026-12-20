@@ -394,7 +394,8 @@ def build():
             updates["HDR"] = "on" if hdr.get_active() else "off"
         ccd.update_config(updates)
         a.applied = True
-        argv = [os.path.join(HERE, "cachy-console"), "first-run", "--terminal"]
+        argv = [os.path.join(HERE, "cachy-console"), "first-run", "--terminal",
+                "--no-emulators"]
         if not tiles.get_active():
             argv.append("--no-tiles")
         done_title.set_markup("<b>Finishing setup…</b>")
@@ -408,11 +409,13 @@ def build():
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=120)
                 result = (res.returncode, (res.stdout + res.stderr).strip())
-                if emudeck_installed() and emudeck.get_active():
-                    # EmuDeck's emulators pointed at this PC's games folders now.
-                    subprocess.run([os.path.join(HERE, "cachy-console-games"),
-                                    "emulator-folders"], stdin=subprocess.DEVNULL,
-                                   capture_output=True, timeout=120)
+                # The emulators here (EmuDeck's if that was ticked) pointed at this
+                # PC's games folders, with their keys, BIOS and firmware. Left to
+                # finish by itself: Switch firmware from a NAS takes a while.
+                subprocess.Popen([os.path.join(HERE, "cachy-console-games"),
+                                  "emulators-setup"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
             except (OSError, subprocess.TimeoutExpired) as e:
                 result = (1, f"cachy-console first-run did not finish: {e}")
             GLib.idle_add(finished, *result)

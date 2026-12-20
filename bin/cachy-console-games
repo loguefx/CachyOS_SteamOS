@@ -54,8 +54,10 @@ game ever played through here.
 """
 
 import argparse
+import contextlib
 import errno
 import fnmatch
+import functools
 import hashlib
 import html
 import importlib.machinery
@@ -68,6 +70,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
@@ -100,8 +103,36 @@ SRM_TEMPLATES = os.path.join(HOME, ".config", "EmuDeck", "backend", "configs",
                              "steam-rom-manager", "userData", "userConfigurations.json")
 SRM_USER = os.path.join(HOME, ".config", "steam-rom-manager", "userData",
                         "userConfigurations.json")
-RA_CORES = os.path.join(HOME, ".var", "app", "org.libretro.RetroArch", "config",
-                        "retroarch", "cores")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+RA_DIR = ctl.conf_dir("retroarch")
+
+
+def _ra_cores():
+    """RetroArch's cores. A packaged one may name another folder, or use the
+    system's (Arch's libretro-* packages)."""
+    own = os.path.join(RA_DIR, "cores")
+    if RA_DIR.startswith(ctl.FLATPAK):
+        return own
+    named = ra_setting("libretro_directory")
+    for folder in (named, own, "/usr/lib/libretro"):
+        try:
+            if folder and any(n.endswith("_libretro.so") for n in os.listdir(folder)):
+                return folder
+        except OSError:
+            continue
+    return own
+
+
+def ra_setting(key, default=""):
+    try:
+        text = ctl._read(os.path.join(RA_DIR, "retroarch.cfg"))
+    except OSError:
+        return default
+    m = re.search(rf'^{re.escape(key)}\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
+    return os.path.expanduser(m.group(1)) if m and m.group(1) else default
+
+
+RA_CORES = _ra_cores()
 COLLECTION = "Emulation"
 # A NAS that has not answered a directory listing in this long is asleep or
 # gone; the session goes on with what it last knew.
@@ -545,7 +576,104 @@ def load_parsers(paths=None):
             out.setdefault(system, []).append({
                 "title": p.get("configTitle", ""), "exe": exe, "args": args,
                 "launch": launch})
+    return out or (own_parsers() if paths is None else out)
+
+
+# How to start each console's games with no EmuDeck here to say: the same
+# emulators and cores it picks. melonDS and xemu are left out: on their own
+# they keep saves beside the game, or every game's in one disk image at a place
+# only they know, so a save could not be followed (the DS plays in RetroArch).
+_ZIP = ".7z .zip"
+RA_SYSTEMS = {
+    "nes": (("mesen", "nestopia", "fceumm"), ".nes .fds .unf .unif"),
+    "snes": (("snes9x", "bsnes"), ".sfc .smc .bs .fig .swc"),
+    "gb": (("gambatte", "mgba", "sameboy"), ".gb .dmg"),
+    "gbc": (("gambatte", "mgba", "sameboy"), ".gbc .gb"),
+    "gba": (("mgba", "vba_next"), ".gba"),
+    "n64": (("mupen64plus_next", "parallel_n64"), ".z64 .n64 .v64 .bin .ndd .u1"),
+    "nds": (("melondsds", "melonds", "desmume"), ".nds .dsi .ids"),
+    "virtualboy": (("mednafen_vb",), ".vb .vboy .bin"),
+    "genesis": (("genesis_plus_gx", "picodrive"), ".md .gen .smd .bin"),
+    "mastersystem": (("genesis_plus_gx", "picodrive"), ".sms"),
+    "gamegear": (("genesis_plus_gx",), ".gg"),
+    "segacd": (("genesis_plus_gx", "picodrive"), ".m3u .cue .chd .iso"),
+    "sega32x": (("picodrive",), ".32x .bin"),
+    "saturn": (("mednafen_saturn", "kronos", "yabause"), ".m3u .cue .chd .iso"),
+    "dreamcast": (("flycast",), ".m3u .gdi .cdi .chd .cue"),
+    "pcengine": (("mednafen_pce", "mednafen_pce_fast"), ".pce .bin"),
+    "atari2600": (("stella",), ".a26 .bin"),
+    "atarilynx": (("mednafen_lynx", "handy"), ".lnx"),
+    "pcenginecd": (("mednafen_pce", "mednafen_pce_fast"), ".m3u .cue .ccd .chd .iso"),
+    "ngpc": (("mednafen_ngp",), ".ngc .ngp .npc"),
+}
+DISC = ".iso .rvz .gcz .ciso .gcm .wia .nkit.iso .nkit.gcz .dol .elf .m3u"
+OWN_SYSTEMS = (
+    ("gc", "dolphin-emu", '-b -e "${filePath}"', DISC),
+    ("wii", "dolphin-emu", '-b -e "${filePath}"', DISC + " .wbfs .wad"),
+    ("wiiu", "cemu", '-f -g "${filePath}"', "inside:.*\\.rpx"),
+    ("wiiu", "cemu", '-f -g "${filePath}"', ".wua .wud .wux .wuhb .elf .tmd"),
+    ("switch", "eden", '-f -g "${filePath}"', ".nsp .xci .nca .nro .nso .kip"),
+    ("n3ds", "azahar", '"${filePath}"',
+     ".3ds .3dsx .app .axf .cii .cxi .elf .cci .zcci .z3dsx .zcxi"),
+    ("psx", "duckstation", '-batch -fullscreen -nogui "${filePath}"',
+     ".m3u .cue .chd .iso .img .pbp .ecm .mds"),
+    ("ps2", "pcsx2-qt", '-batch -fullscreen -nogui "${filePath}"',
+     ".iso .chd .cso .zso .bin .gz .img .mdf .nrg .dump"),
+    ("psp", "ppsspp", '-f -g "${filePath}"', ".iso .cso .chd .pbp .elf .prx"),
+    ("ps3", "rpcs3", '--no-gui "${filePath}"', "inside:PS3_GAME/USRDIR/(?:eboot|EBOOT)\\.(?:bin|BIN)"),
+    ("ps3", "rpcs3", '--no-gui "${filePath}"', ".iso"),
+)
+
+
+def own_parsers():
+    out = {}
+    for system, exe, args, files in OWN_SYSTEMS:
+        launch = ("inside", files[7:]) if files.startswith("inside:") else ("ext", files.split())
+        out.setdefault(system, []).append({
+            "title": f"{DISPLAY.get(system, system)} - {exe}", "exe": f"{exe}.sh",
+            "args": args, "launch": launch})
+    for system, (cores, exts) in RA_SYSTEMS.items():
+        for core in cores:
+            out.setdefault(system, []).append({
+                "title": f"{DISPLAY.get(system, system)} - RetroArch {core}",
+                "exe": "${retroarchpath}",
+                "args": f'-L ${{racores}}/{core}_libretro.so "${{filePath}}"',
+                "launch": ("ext", (exts + " " + _ZIP).split())})
     return out
+
+
+# An emulator EmuDeck did not install gets a launcher like EmuDeck's, by the
+# same name, so everything else here starts it the same way.
+OWN_LAUNCHERS = os.path.join(DATA_HOME, NAME, "launchers")
+
+
+def own_launcher(name):
+    """The launcher for an emulator installed some other way, written as
+    needed; "" when it isn't installed."""
+    stem = name[:-3] if name.endswith(".sh") else name
+    key = next((k for k, p in ctl.PROGRAMS.items() if p.launcher == stem), None)
+    how = ctl.program(key) if key else None
+    if not how:
+        return ""
+    body = f"#!/bin/sh\n# {ctl.PROGRAMS[key].name}, for Cachy Console's Game Library.\n"
+    if how[0] == "flatpak":
+        body += f'exec flatpak run {shlex.quote(how[1])} "$@"\n'
+    else:
+        app = shlex.quote(how[1])
+        body += f'[ -x {app} ] || chmod +x {app}\nexec {app} "$@"\n'
+    path = os.path.join(OWN_LAUNCHERS, stem + ".sh")
+    try:
+        if ctl._read(path) == body and os.access(path, os.X_OK):
+            return path
+    except OSError:
+        pass
+    try:
+        ctl._write(path, body)
+        os.chmod(path, 0o755)
+    except OSError as exc:
+        warn(f"no launcher for {ctl.PROGRAMS[key].name}: {exc}")
+        return ""
+    return path
 
 
 def _resolve_os(text, os_name="linux"):
@@ -584,7 +712,9 @@ def launcher_path(exe, paths=None):
     local = os.path.join(paths["launchers"], name)
     if os.path.isfile(local):
         return local
-    return exe if os.path.isabs(exe) and os.path.isfile(exe) else ""
+    if os.path.isabs(exe) and os.path.isfile(exe):
+        return exe
+    return own_launcher(name)
 
 
 def emulator_key(launcher):
@@ -1869,8 +1999,12 @@ def save_roots(emu_key, paths=None):
             path = os.path.join(base, name)
             if os.path.isdir(path):
                 roots[name] = os.path.realpath(path)
+        if not roots:
+            roots = own_save_roots(emu_key)     # no EmuDeck links: its own folders
     for label, path in emu.extra.items():
         roots[label] = os.path.expanduser(path)
+    if emu_key == "eden":
+        roots["saves"] = os.path.join(ctl.data_dir("eden"), "nand", "user", "save")
     # Where the emulator's own settings say it keeps saves wins over EmuDeck's
     # link: the two drift apart (an emulator reset or updated forgets EmuDeck's
     # setting), and a save in a folder nobody watches never reaches the NAS.
@@ -1878,6 +2012,30 @@ def save_roots(emu_key, paths=None):
     if real and roots.get("saves") != real:
         roots["saves"] = real
     return roots
+
+
+def own_save_roots(emu_key):
+    """Where an emulator not set up by EmuDeck keeps its saves, under the names
+    EmuDeck's links have, so a save goes between the two kinds of device. A
+    folder it has not made yet counts: the first save appears in it."""
+    if emu_key not in ctl.PROGRAMS:
+        return {}
+    conf, data = ctl.conf_dir(emu_key), ctl.data_dir(emu_key)
+    user = os.path.join(conf, "dev_hdd0", "home", "00000001")
+    found = {
+        "dolphin": {n: os.path.join(data, n) for n in ("GC", "Wii", "StateSaves")},
+        "retroarch": {n: os.path.join(conf, n) for n in ("saves", "states")},
+        "duckstation": {"saves": os.path.join(data, "memcards"),
+                        "states": os.path.join(data, "savestates")},
+        "pcsx2": {"saves": os.path.join(conf, "memcards"),
+                  "states": os.path.join(conf, "sstates")},
+        "ppsspp": {"saves": os.path.join(conf, "PSP", "SAVEDATA"),
+                   "states": os.path.join(conf, "PSP", "PPSSPP_STATE")},
+        "azahar": {"saves": os.path.join(data, "sdmc"), "states": os.path.join(data, "states")},
+        "rpcs3": {"saves": os.path.join(user, "savedata"),
+                  "trophy": os.path.join(user, "trophy")},
+    }.get(emu_key, {})
+    return {label: os.path.realpath(path) for label, path in found.items()}
 
 
 def _setting_in(path, pattern, flags=re.M):
@@ -1892,38 +2050,36 @@ def _setting_in(path, pattern, flags=re.M):
 def real_save_folder(emu_key):
     """The save folder an emulator's own settings name, or None to go by
     EmuDeck's links."""
-    conf, data = ctl.CONFIG_HOME, os.path.join(HOME, ".local", "share")
     if emu_key == "cemu":
-        path = os.path.join(conf, "Cemu", "settings.xml")
+        path = os.path.join(ctl.conf_dir("cemu"), "settings.xml")
         if not os.path.isfile(path):
             return None
         mlc = _setting_in(path, r"<mlc_path>([^<]*)</mlc_path>")
-        return os.path.realpath(os.path.join(mlc or os.path.join(data, "Cemu", "mlc01"),
+        return os.path.realpath(os.path.join(mlc or os.path.join(ctl.data_dir("cemu"), "mlc01"),
                                              "usr", "save"))
     if emu_key == "retroarch":
-        value = _setting_in(os.path.join(HOME, ".var", "app", "org.libretro.RetroArch", "config",
-                                         "retroarch", "retroarch.cfg"),
+        value = _setting_in(os.path.join(RA_DIR, "retroarch.cfg"),
                             r"^savefile_directory\s*=\s*(.*)$")
         return os.path.realpath(os.path.expanduser(value)) \
             if value and value not in ("default", ":/saves") else None
     if emu_key == "pcsx2":
-        value = _setting_in(os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"),
+        value = _setting_in(os.path.join(ctl.conf_dir("pcsx2"), "inis", "PCSX2.ini"),
                             r"^\[Folders\][^\[]*?^MemoryCards[ \t]*=[ \t]*([^\n]*)$", re.M | re.S)
         return os.path.realpath(os.path.expanduser(value)) if value and \
             os.path.isabs(os.path.expanduser(value)) else None
     if emu_key == "duckstation":
-        value = _setting_in(os.path.join(data, "duckstation", "settings.ini"),
+        value = _setting_in(os.path.join(ctl.data_dir("duckstation"), "settings.ini"),
                             r"^\[MemoryCards\][^\[]*?^Directory[ \t]*=[ \t]*([^\n]*)$", re.M | re.S)
         return os.path.realpath(os.path.expanduser(value)) if value and \
             os.path.isabs(os.path.expanduser(value)) else None
     if emu_key == "azahar":
-        path = os.path.join(conf, "azahar-emu", "qt-config.ini")
+        path = os.path.join(ctl.conf_dir("azahar"), "qt-config.ini")
         if _setting_in(path, r"^sdmc_directory\\default=(.*)$") != "false":
             return None
         value = _setting_in(path, r"^sdmc_directory=(.*)$")
         return os.path.realpath(value) if value else None
     if emu_key == "rpcs3":
-        value = _setting_in(os.path.join(conf, "rpcs3", "vfs.yml"), r"^/dev_hdd0/:\s*(.*)$")
+        value = _setting_in(os.path.join(ctl.conf_dir("rpcs3"), "vfs.yml"), r"^/dev_hdd0/:\s*(.*)$")
         if not value or "$(" in value:
             return None
         return os.path.realpath(os.path.join(value, "home", "00000001", "savedata"))
@@ -2171,6 +2327,8 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
             log(f"Saves that were here are kept in {where}")
         if choice == "continue" and nas_ok:
             restore_files(nas_dir, roots, nas.get("files", []))
+            for key in nas.get("files", []):
+                put_right(game["system"], emu_key, key_path(key, roots) or "")
             log("Your save is ready.")
         else:
             log("Starting a new save.")
@@ -2188,17 +2346,23 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
 PUSH_LOCK = os.path.join(STATE_DIR, "push.lock")
 
 
+@contextlib.contextmanager
+def one_at_a_time(path):
+    import fcntl
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def push_saves(game, player, emu_key, roots, files, cfg=None, log=say, partners=None):
     """One save sent at a time, by whatever sends it (the end of a game, the
     save watcher, the timer): two never write the same save at once."""
-    import fcntl
-    os.makedirs(STATE_DIR, exist_ok=True)
-    with open(PUSH_LOCK, "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        try:
-            return _push_saves_any(game, player, emu_key, roots, files, cfg, log, partners)
-        finally:
-            fcntl.flock(lock, fcntl.LOCK_UN)
+    with one_at_a_time(PUSH_LOCK):
+        return _push_saves_any(game, player, emu_key, roots, files, cfg, log, partners)
 
 
 def _push_saves_any(game, player, emu_key, roots, files, cfg=None, log=say, partners=None):
@@ -2210,6 +2374,14 @@ def _push_saves_any(game, player, emu_key, roots, files, cfg=None, log=say, part
     room -- copied and checked first, the old one kept out of sight -- and the
     save is sent there."""
     cfg = cfg or config()
+    return on_a_drive_with_room(player, game, cfg, log, lambda home: _push_saves(
+        game, player, emu_key, roots, files, cfg, log, partners, home))
+
+
+def on_a_drive_with_room(player, game, cfg, log, write):
+    """write(saves drive) on the drive this save is on; when that one is full,
+    the player's save folder moves on to the next with room and it is written
+    there. Every write of a save goes through this."""
     home = save_home(player, game, cfg)
     drives = [r for r in saves_roots(cfg) if os.path.isdir(r)]
     if home in drives:
@@ -2226,7 +2398,7 @@ def _push_saves_any(game, player, emu_key, roots, files, cfg=None, log=say, part
                 log(f"{home} is full: {player}'s saves for {game['title']} now go to {root}.")
                 home = root
                 _NAS_SAVES.clear()
-            return _push_saves(game, player, emu_key, roots, files, cfg, log, partners, home)
+            return write(home)
         except OSError as exc:
             if not is_full(exc):
                 raise
@@ -2239,6 +2411,8 @@ def _push_saves(game, player, emu_key, roots, files, cfg, log, partners, home):
     fdir = save_files_dir(player, game, emu_key, cfg, home)
     history = history_dir(gdir)
     want = {k for k in files if key_path(k, roots) and os.path.isfile(key_path(k, roots))}
+    for k in want:
+        put_right(game["system"], emu_key, key_path(k, roots))
     cur = read_save(player, game, cfg, home)
     cur_v = save_version(cur)
     lrec = load_state()["games"].get(game["id"], {})
@@ -3034,7 +3208,10 @@ def found_targets(e, game, emu_key):
     if e["kind"] == "battery":
         src = e["files"][0]
         if emu_key == "retroarch":
-            return {f"saves/{game['stem']}{os.path.splitext(src)[1].lower()}": src}
+            ext = os.path.splitext(src)[1].lower()
+            if game["system"] == "n64" or (ext == ".sav" and game["system"] != "nds"):
+                ext = ".srm"            # what RetroArch's cores look for
+            return {f"saves/{game['stem']}{ext}": src}
         if emu_key == "duckstation" and e["size"] == PSX_CARD:
             # DuckStation names each game's card after the game; the database
             # title has no region, the file name has, so both are given.
@@ -3070,6 +3247,11 @@ def import_found(e, player, game, emu_key, cfg=None, log=say):
     if not targets:
         raise ValueError(f"{EMU_NAMES.get(emu_key, emu_key)} can't use this save")
     root = e.get("root") or saves_root(cfg)
+    made = {}
+    if game["system"] == "n64" and emu_key == "retroarch" and e["kind"] == "battery":
+        for key, src in targets.items():        # refused before anything is moved
+            with open(os.path.join(root, src), "rb") as fh:
+                made[key] = to_library("n64", {os.path.splitext(src)[1].lower(): fh.read()})
     gdir = player_save_dir(player, game, cfg)
     fdir = save_files_dir(player, game, emu_key, cfg)
     if os.path.isdir(fdir) and os.listdir(fdir):
@@ -3079,6 +3261,8 @@ def import_found(e, player, game, emu_key, cfg=None, log=say):
         note_history(keep, read_save(player, game, cfg))
     for key, src in targets.items():
         _copy_in(os.path.join(root, src), os.path.join(fdir, key))
+        if key in made:
+            write_checked(os.path.join(fdir, key), made[key])
     cur = read_save(player, game, cfg)
     updated = time.time()
     write_json(os.path.join(gdir, "save.json"), {
@@ -3733,7 +3917,7 @@ def eden_nickname(player):
 def eden_online_setup(player, path=None):
     """The player's name as Eden's name in rooms (to join, and to host). Eden
     keeps it: the next time it's that player's anyway, or the next player's."""
-    path = path or os.path.join(CONFIG_HOME, "eden", "qt-config.ini")
+    path = path or os.path.join(ctl.conf_dir("eden"), "qt-config.ini")
     nick = eden_nickname(player)
     keys = ("Multiplayer\\nickname", "Multiplayer\\room_nickname")
     try:
@@ -3860,7 +4044,7 @@ class Session:
         self.parser = pick_parser(game["system"], self.parsers)
         if not self.parser:
             raise LookupError(f"no installed emulator for {DISPLAY.get(game['system'], game['system'])}"
-                              " -- add it in EmuDeck")
+                              " -- install one (EmuDeck has them all)")
         self.emu = emulator_key(launcher_path(self.parser["exe"]))
         self.roots = save_roots(self.emu)
 
@@ -4464,7 +4648,7 @@ def cmd_before_session(args):
         sync_emulator_folders(cfg)
     except Exception as exc:  # noqa: BLE001 -- a game list is not worth a session
         warn(f"emulators' game lists not updated: {exc}")
-    if is_on(cfg.get("EMUDECK"), default=False) and emudeck_installed():
+    if emulators_in_use(cfg):
         try:
             sync_system_files(cfg)
         except Exception as exc:  # noqa: BLE001
@@ -4852,24 +5036,270 @@ def cmd_play_file(args):
     return cmd_play(argparse.Namespace(id=gid, player=None, save=None, no_ui=False))
 
 
-# ---- Analogue Pocket ---------------------------------------------------------------------
-# The Pocket's openFPGA cores keep each game's battery save, raw, in
-# /Saves/<platform>/common/<ROM name>.sav on its microSD card. RetroArch's cores
-# for the same consoles keep the same bytes in <ROM name>.srm, so a save moves
-# between them as it is. With the card in this PC, each Pocket save and the
-# player's save on the NAS are brought in step: whichever changed since the
-# last time goes to the other, and when both did, the newer wins and the other
-# is kept in the NAS history. The PC's own copy follows from the NAS the next
-# time the game is played here, as any save from another PC does.
+# ---- one save, every device ----------------------------------------------------------------
+# The NAS keeps a cartridge game's save the way RetroArch writes it, whatever
+# device it came from; each device's own form is made from that, and turned
+# back into it. Every way in and out goes through here, so a new device only
+# needs its form described once:
+#
+#   to_library(system, files, ...)   a device's files -> the NAS's save
+#   for_device(system, save, ...)    the NAS's save -> a device's files
+#   library_form(system, data)       what is on the NAS, put right if an older
+#                                    version copied a device's file as it was
+#
+# A save whose form isn't known is refused (ValueError, with the reason), never
+# stored or written on a guess.
+#
+# N64: RetroArch (Mupen64Plus-Next, ParaLLEl) keeps everything in one .srm:
+# EEPROM, four Controller Paks, SRAM, FlashRAM. SRAM and FlashRAM are in the
+# emulator's memory order, each four bytes reversed; hardware (the Pocket, flash
+# carts) keeps them in the console's order, in a file as long as the chip.
 
-# Pocket platform -> library system. Only consoles whose Pocket and RetroArch
-# saves are the same bytes (Genesis and PC Engine cores store theirs otherwise).
+N64_EEPROM, N64_PAK, N64_SRAM, N64_FLASH = 0x800, 0x8000, 0x8000, 0x20000
+N64_PAKS_AT = N64_EEPROM
+N64_SRAM_AT = N64_PAKS_AT + 4 * N64_PAK
+N64_FLASH_AT = N64_SRAM_AT + N64_SRAM
+N64_SRM = N64_FLASH_AT + N64_FLASH
+# A chip's file size -> (where it is in the .srm, its bytes are reversed there)
+N64_CHIPS = {512: (0, False), N64_EEPROM: (0, False),
+             N64_SRAM: (N64_SRAM_AT, True), N64_FLASH: (N64_FLASH_AT, True)}
+GBA_SIZES = (512, 8192, 32768, 65536, 131072)
+
+
+def _swap4(data):
+    out = bytearray(len(data))
+    for i in range(4):
+        out[i::4] = data[3 - i::4]
+    return bytes(out)
+
+
+def _blank(data):
+    """Nothing was ever saved there: all FF or all 00."""
+    return not data.strip(b"\xff") or not data.strip(b"\0")
+
+
+def _blank_pak(n):
+    """An empty, formatted Controller Pak, as the emulator makes it."""
+    ident = bytearray(hashlib.sha1(b"cachy pak %d" % n).digest() + b"\0\0\0\0")
+    ident += bytes((0, 1, 1, 0))
+    total = sum(int.from_bytes(ident[i:i + 2], "big") for i in range(0, 28, 2)) & 0xFFFF
+    ident += total.to_bytes(2, "big") + ((0xFFF2 - total) & 0xFFFF).to_bytes(2, "big")
+    empty = bytes(32)
+    page0 = empty + ident + empty + ident + ident + empty + ident + empty
+    nodes = b"\0\x03" * 123
+    index = bytes((0, sum(nodes) & 0xFF)) + bytes(8) + nodes
+    return (page0 + index + index).ljust(N64_PAK, b"\0")
+
+
+def _pak_empty(pak):
+    """No game has a note on this Controller Pak (or it was never formatted)."""
+    return _blank(pak) or not any(any(pak[at:at + 6]) for at in range(0x300, 0x500, 32))
+
+
+def _blank_n64():
+    return (b"\xff" * N64_EEPROM + b"".join(_blank_pak(n) for n in range(4)) +
+            b"\xff" * (N64_SRAM + N64_FLASH))
+
+
+def _put(data, at, part):
+    return data[:at] + part + data[at + len(part):]
+
+
+def same_save(system, a, b):
+    """The same save, whatever padding a device or an emulator puts after it."""
+    if a == b:
+        return True
+    if system not in ("gb", "gbc", "gba") or not a or not b or len(a) == len(b):
+        return False
+    short, long = sorted((a, b), key=len)
+    return long.startswith(short) and _blank(long[len(short):])
+
+
+def library_form(system, data):
+    """A save from the NAS (or an emulator's folder) as RetroArch wants it."""
+    if system != "n64" or len(data) == N64_SRM:
+        return data
+    if len(data) in N64_CHIPS:          # a device's file, copied as it was
+        return to_library("n64", {".sav": data})
+    raise ValueError("this N64 save is in a form Cachy Console doesn't know")
+
+
+def rom_save_size(system, rom):
+    """How big the game's own save chip is: a number, (512, 8192) for a GBA
+    EEPROM (the ROM doesn't say which), or None when it can't be told."""
+    try:
+        st = os.stat(rom)
+        return _rom_save_size(system, rom, st.st_size, st.st_mtime)
+    except (OSError, TypeError):
+        return None
+
+
+@functools.lru_cache(maxsize=512)
+def _rom_save_size(system, rom, _size, _mtime):
+    if system in ("gb", "gbc"):
+        with open(rom, "rb") as fh:
+            head = fh.read(0x150)
+        if len(head) < 0x150 or head[0x147] in (5, 6):      # MBC2: RAM of its own
+            return None
+        return {1: 2048, 2: 8192, 3: 32768, 4: 131072, 5: 65536}.get(head[0x149])
+    if system != "gba" or _size > ROM_ID_MAX:
+        return None
+    with open(rom, "rb") as fh:
+        data = fh.read()
+    kinds = {m.group(1) for m in re.finditer(
+        rb"(EEPROM|SRAM|SRAM_F|FLASH|FLASH512|FLASH1M)_V\d\d\d", data)}
+    sizes = {{b"EEPROM": (512, 8192), b"SRAM": 32768, b"SRAM_F": 32768, b"FLASH": 65536,
+              b"FLASH512": 65536, b"FLASH1M": 131072}[k] for k in kinds}
+    return sizes.pop() if len(sizes) == 1 else None
+
+
+def to_library(system, files, base=None, rom=None):
+    """A device's save as the NAS keeps it.
+
+    files: {extension: bytes}: ".sav" (a cartridge save, in the console's
+    order) and, for the N64, ".mpk" (Controller Paks) or an emulator's own
+    ".eep", ".sra", ".fla". base: the save already on the NAS, whose other
+    parts stay (a Controller Pak the device doesn't have)."""
+    if system != "n64":
+        data = files[next(iter(files))]
+        size = rom_save_size(system, rom) if rom else None
+        if isinstance(size, int) and len(data) > size:
+            data = data[:size]          # after the save: the device's clock, padding
+        elif system == "gba" and len(data) > GBA_SIZES[-1]:
+            data = data[:GBA_SIZES[-1]]
+        return data
+    try:
+        out = library_form("n64", base) if base else _blank_n64()
+    except ValueError:
+        out = _blank_n64()
+    for ext, data in files.items():
+        if ext == ".srm":
+            out = library_form("n64", data)
+        elif ext == ".sav":
+            if len(data) not in N64_CHIPS:
+                raise ValueError(f"an N64 save of {len(data)} bytes, which no emulator here "
+                                 "can use")
+            at, swapped = N64_CHIPS[len(data)]
+            out = _put(out, at, _swap4(data) if swapped else data)
+        elif ext == ".mpk" and len(data) in (N64_PAK, 4 * N64_PAK):
+            out = _put(out, N64_PAKS_AT, data)
+        elif ext == ".eep" and len(data) in (512, N64_EEPROM):
+            out = _put(out, 0, data)
+        elif ext == ".sra" and len(data) == N64_SRAM:
+            out = _put(out, N64_SRAM_AT, data)
+        elif ext == ".fla" and len(data) == N64_FLASH:
+            out = _put(out, N64_FLASH_AT, data)
+        else:
+            raise ValueError(f"an N64 {ext} file of {len(data)} bytes, which isn't a whole save")
+    return out
+
+
+def for_device(system, save, have=None, rom=None, chip=None):
+    """The NAS's save as a device keeps it: {extension: bytes}, only the files
+    that game has. have: the device's files now, whose size and extras (the
+    clock after a Game Boy save) are kept. chip: the size of the game's save
+    chip, when the device says (the N64 core's list)."""
+    have = have or {}
+    if system == "n64":
+        save = library_form("n64", save)
+        if ".srm" in have:
+            return {".srm": save}
+        out = {}
+        for ext, at, whole in ((".eep", 0, N64_EEPROM), (".sra", N64_SRAM_AT, N64_SRAM),
+                               (".fla", N64_FLASH_AT, N64_FLASH)):
+            if ext in have:
+                out[ext] = save[at:at + min(whole, len(have[ext]) or whole)]
+        if len(have.get(".mpk", b"")) == 4 * N64_PAK:
+            out[".mpk"] = save[N64_PAKS_AT:N64_SRAM_AT]
+        if out:
+            return out
+        old = have.get(".sav")
+        size = len(old) if old and len(old) in N64_CHIPS else chip
+        if size is None:
+            parts = [n for n in (N64_EEPROM, N64_SRAM, N64_FLASH)
+                     if not _blank(save[N64_CHIPS[n][0]:N64_CHIPS[n][0] + n])]
+            if len(parts) > 1 or parts == [N64_EEPROM]:
+                raise ValueError("which kind of save this N64 game has isn't known yet: save "
+                                 "once on that device, and it is kept in step from then on")
+            size = parts[0] if parts else 0
+        if size:
+            at, swapped = N64_CHIPS[size]
+            part = save[at:at + size]
+            if old or not _blank(part):
+                out[".sav"] = _swap4(part) if swapped else part
+        pak, old_pak = save[N64_PAKS_AT:N64_PAKS_AT + N64_PAK], have.get(".mpk")
+        if old_pak and len(old_pak) == N64_PAK and _pak_empty(old_pak) and _pak_empty(pak):
+            pak = old_pak               # both empty: only their serial numbers differ
+        if old_pak or not _pak_empty(pak):
+            out[".mpk"] = pak
+        return out
+    old = have.get(".sav")
+    if old == save:
+        return {".sav": save}
+    size = rom_save_size(system, rom) if rom else None
+    if system == "gba":
+        if isinstance(size, tuple):
+            if old and (len(old) in size or len(old) >= GBA_SIZES[-1]):
+                size = len(old)         # (a device may keep RetroArch's full size)
+            elif len(save) in size:
+                size = len(save)
+            elif not _blank(save[512:8192]):
+                size = 8192
+            else:
+                raise ValueError("how big this game's save is isn't known yet: save once on "
+                                 "that device, and it is kept in step from then on")
+        elif size is None:
+            if old and len(old) <= len(save):
+                size = len(old)
+            elif len(save) in GBA_SIZES[:-1]:
+                size = len(save)
+            else:
+                raise ValueError("how this game saves can't be told from its ROM")
+    if not isinstance(size, int) or len(save) < size:
+        return {".sav": save}
+    if not _blank(save[size:] or b"\0"):
+        raise ValueError(f"this save is bigger than the game's own ({size} bytes)")
+    # What the device keeps after the save itself (a clock) stays as it is.
+    return {".sav": save[:size] + (old[size:] if old else b"")}
+
+
+def put_right(system, emu_key, path):
+    """A RetroArch N64 save file in another device's form, rewritten as
+    RetroArch's. Nothing else is touched."""
+    if system != "n64" or emu_key != "retroarch" or not path.lower().endswith(".srm"):
+        return False
+    try:
+        if os.path.getsize(path) not in N64_CHIPS:
+            return False
+        st = os.stat(path)
+        with open(path, "rb") as fh:
+            data = library_form("n64", fh.read())
+        tmp = path + ".cc-form"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.utime(tmp, (st.st_atime, st.st_mtime))
+        os.replace(tmp, path)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+# ---- Analogue Pocket ---------------------------------------------------------------------
+# The Pocket's openFPGA cores keep each game's battery save in
+# /Saves/<platform>/common/<ROM name>.sav on its microSD card, as the cartridge
+# would; to_library and for_device (above) turn it into the NAS's form and back.
+# With the card in this PC, a save played on the Pocket goes to the NAS by
+# itself, and a newer one on the NAS is offered for the card, also while the
+# card stays in. When both changed neither is replaced: the player picks.
+
+# Pocket platform -> library system. Only consoles whose Pocket saves are known
+# here (Genesis and PC Engine cores store theirs otherwise).
 POCKET_SYSTEMS = {
     "gb": ("gb", "gbc"), "gbc": ("gbc", "gb"), "gba": ("gba",), "nes": ("nes", "famicom"),
-    "snes": ("snes", "sfc"), "sms": ("mastersystem",), "gg": ("gamegear",),
+    "snes": ("snes", "sfc"), "sms": ("mastersystem",), "gg": ("gamegear",), "n64": ("n64",),
 }
 POCKET_STATE = os.path.join(STATE_DIR, "pocket.json")
-POCKET_SAVE_EXT = (".sav",)
+POCKET_LOCK = os.path.join(STATE_DIR, "pocket.lock")
 BATTERY_EXT = (".srm", ".sav")
 
 
@@ -4906,25 +5336,78 @@ def card_id(root):
 
 
 def pocket_saves(root):
-    """[(platform, path of the .sav, ROM name)] for the consoles synced."""
-    out = []
-    for platform in sorted(POCKET_SYSTEMS):
-        base = os.path.join(root, "Saves", platform)
-        for top, _dirs, files in os.walk(base):
-            for name in sorted(files):
-                if name.lower().endswith(POCKET_SAVE_EXT) and not name.startswith("."):
-                    out.append((platform, os.path.join(top, name), os.path.splitext(name)[0]))
+    """[(platform, path of the .sav, ROM name)] for the consoles synced. An N64
+    game may have only a Controller Pak (.mpk): it is listed by its .sav name."""
+    out = set()
+    for platform in POCKET_SYSTEMS:
+        for top, _dirs, files in os.walk(os.path.join(root, "Saves", platform)):
+            for name in files:
+                stem, ext = os.path.splitext(name)
+                if not name.startswith(".") and (ext.lower() == ".sav" or (
+                        platform == "n64" and ext.lower() == ".mpk")):
+                    if ext.lower() == ".mpk":
+                        ext = ".sav"
+                    out.add((platform, os.path.join(top, stem + ext), stem))
+    return sorted(out)
+
+
+def pocket_files(platform, path):
+    """{extension: bytes} of one game's save on the card."""
+    out = {}
+    for ext in (".sav", ".mpk") if platform == "n64" else (".sav",):
+        src = path if ext == ".sav" else os.path.splitext(path)[0] + ext
+        if os.path.isfile(src):
+            with open(src, "rb") as fh:
+                out[ext] = fh.read()
     return out
 
 
-def pocket_has_rom(root, platform, stem):
-    """The game is on the card (so a save from the NAS is worth putting there)."""
-    base = os.path.join(root, "Assets", platform)
-    for _top, _dirs, files in os.walk(base):
-        for name in files:
-            if os.path.splitext(name)[0] == stem and not name.lower().endswith(".sav"):
-                return True
-    return False
+def files_hash(files):
+    if not files:
+        return None
+    if list(files) == [".sav"]:
+        return hashlib.sha1(files[".sav"]).hexdigest()
+    return hashlib.sha1(b"".join(e.encode() + hashlib.sha1(files[e]).digest()
+                                 for e in sorted(files))).hexdigest()
+
+
+def pocket_roms(root):
+    """{(platform, ROM name): path} of the games on the card."""
+    out = {}
+    for platform in POCKET_SYSTEMS:
+        for top, _dirs, files in os.walk(os.path.join(root, "Assets", platform)):
+            for name in files:
+                if not name.lower().endswith(".sav"):
+                    out.setdefault((platform, os.path.splitext(name)[0]),
+                                   os.path.join(top, name))
+    return out
+
+
+N64_CHIP_NAMES = {"eeprom4k": 512, "eeprom16k": N64_EEPROM, "sram": N64_SRAM,
+                  "flash": N64_FLASH, "none": 0}
+
+
+def n64_chip(root, rom):
+    """The size of an N64 game's save chip, from the list the Pocket's core
+    has of them; None when it isn't there."""
+    try:
+        with open(rom, "rb") as fh:
+            head = fh.read(0x40)
+        ident, rev = head[0x3B:0x3F].decode("ascii"), head[0x3F]
+        with open(os.path.join(root, "Assets", "n64", "common", "n64savedb.txt"),
+                  encoding="utf-8", errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except (OSError, TypeError, ValueError, IndexError):
+        return None
+    for line in lines:
+        words = line.split("#", 1)[0].split()
+        if len(words) < 2 or len(words[0]) != 4 or \
+                any(a not in ("?", b) for a, b in zip(words[0], ident)):
+            continue
+        revs = next((w[4:].split(",") for w in words[2:] if w.startswith("rev=")), None)
+        if revs is None or str(rev) in revs:
+            return N64_CHIP_NAMES.get(words[1])
+    return None
 
 
 def _sha1(path):
@@ -4981,52 +5464,130 @@ def nas_battery(player, game, cfg=None):
     return None, None, rec
 
 
-def pocket_to_nas(player, game, src, cfg=None, log=say):
-    """The Pocket's save as the player's save on the NAS; what it replaces goes
-    to the NAS history. The other files of the save (save states) stay."""
+def pocket_to_nas(player, game, data, cfg=None, log=say, version=None):
+    """A Pocket's save (already in the NAS's form) as the player's save on the
+    NAS; what it replaces goes to the NAS history. The other files of the save
+    (save states) stay. All or nothing, and on to the next drive when one is
+    full. version: the NAS's when the two were compared."""
     cfg = cfg or config()
-    gdir = player_save_dir(player, game, cfg)
-    path, key, rec = nas_battery(player, game, cfg)
-    if rec and rec.get("emulator") not in (None, "retroarch"):
-        raise ValueError(f"{player}'s save plays with {rec['emulator']} on the PC, "
-                         "not RetroArch")
-    key = key or f"saves/{game['stem']}.srm"
-    dst = os.path.join(save_files_dir(player, game, "retroarch", cfg), key)
-    if os.path.isfile(dst):
-        keep = os.path.join(gdir, "history", _stamp(), "retroarch", key)
-        os.makedirs(os.path.dirname(keep), exist_ok=True)
-        shutil.move(dst, keep)
-    _copy_in(src, dst)
-    files = sorted(set((rec or {}).get("files", [])) | {key})
-    updated = time.time()
-    fdir = save_files_dir(player, game, "retroarch", cfg)
-    write_json(os.path.join(gdir, "save.json"), {
-        "game": game.get("id"), "title": game["title"], "system": game["system"],
-        "emulator": "retroarch", "files": files, "updated": updated,
-        "from": "Analogue Pocket", "version": save_version(rec) + 1,
-        "base": save_version(rec), "conflicts": (rec or {}).get("conflicts", []),
-        "hash": save_hash({k: os.path.join(fdir, k) for k in files})})
-    prune_history(gdir)
-    return updated
 
-
-def nas_to_pocket(player, game, src, dst, cfg=None):
-    """The NAS save onto the card; the card's old one goes to the NAS history
-    and this PC's stash first."""
-    if os.path.isfile(dst):
-        stamp = _stamp()
-        for keep in (os.path.join(player_save_dir(player, game, cfg), "history", stamp,
-                                  "pocket", os.path.basename(dst)),
-                     os.path.join(STASH_DIR, f"{stamp}-pocket", os.path.basename(dst))):
-            try:
+    def write(home):
+        gdir = player_save_dir(player, game, cfg, home)
+        _path, key, rec = nas_battery(player, game, cfg)
+        if rec and rec.get("emulator") not in (None, "retroarch"):
+            raise ValueError(f"{player}'s save plays with {rec['emulator']} on the PC, "
+                             "not RetroArch")
+        if version is not None and save_version(rec) != version:
+            raise OSError("the NAS's save changed just now; it is looked at again shortly")
+        key = key or f"saves/{game['stem']}.srm"
+        fdir = save_files_dir(player, game, "retroarch", cfg, home)
+        dst = os.path.join(fdir, key)
+        tmp = dst + ".cc-new"
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        try:
+            write_checked(tmp, data)
+            if os.path.isfile(dst):
+                hist = history_dir(gdir)
+                keep = os.path.join(hist, "retroarch", key)
                 os.makedirs(os.path.dirname(keep), exist_ok=True)
                 shutil.copy2(dst, keep)
+                note_history(hist, rec)
+            os.replace(tmp, dst)
+        except OSError:
+            _unlink(tmp)
+            raise
+        files = sorted(set((rec or {}).get("files", [])) | {key})
+        updated = time.time()
+        write_json(os.path.join(gdir, "save.json"), {
+            **{k: rec[k] for k in ("rom_crc", "disc_id") if k in (rec or {})},
+            "game": game.get("id"), "title": game["title"], "system": game["system"],
+            "emulator": "retroarch", "files": files, "updated": updated,
+            "from": "Analogue Pocket", "version": save_version(rec) + 1,
+            "base": save_version(rec), "conflicts": (rec or {}).get("conflicts", []),
+            "hash": save_hash({k: os.path.join(fdir, k) for k in files})})
+        prune_history(gdir)
+        _NAS_SAVES.clear()
+        return updated
+
+    with one_at_a_time(PUSH_LOCK):
+        return on_a_drive_with_room(player, game, cfg, log, write)
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def write_checked(path, data):
+    """data in a new file, on the disk and read back."""
+    with open(path, "wb") as fh:
+        fh.write(data)
+        fh.flush()
+        os.fsync(fh.fileno())
+    with open(path, "rb") as fh:
+        if fh.read() != data:
+            raise OSError(f"{os.path.basename(path)} did not arrive intact")
+
+
+def put_on_card(files, keep_in):
+    """{path on a card: bytes} written there, all or nothing: each beside the
+    old file and read back, the old ones copied to a folder of keep_in (the
+    first that takes them), and only then swapped in."""
+    staged = []
+    try:
+        for dst, data in sorted(files.items()):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            staged.append((dst + ".cc-new", dst))
+            write_checked(dst + ".cc-new", data)
+        old = [dst for dst in files if os.path.isfile(dst)]
+        kept = not old
+        for folder in keep_in:
+            try:
+                os.makedirs(folder, exist_ok=True)
+                for dst in old:
+                    shutil.copy2(dst, os.path.join(folder, os.path.basename(dst)))
+                kept = True
             except OSError:
-                pass
-    os.makedirs(os.path.dirname(dst), exist_ok=True)
-    tmp = dst + ".cc-tmp"
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, dst)
+                continue
+        if not kept:
+            raise OSError("the card's old save could not be kept, so it was not replaced")
+        for tmp, dst in staged:
+            os.replace(tmp, dst)
+    except OSError:
+        for tmp, _dst in staged:
+            _unlink(tmp)
+        raise
+    os.sync()
+
+
+def nas_to_pocket(player, game, want, path, cfg=None):
+    """{extension: bytes} onto the card; the card's old save goes to the NAS
+    history and this PC's stash first."""
+    stamp = _stamp()
+    base = os.path.splitext(path)[0]
+    put_on_card({path if ext == ".sav" else base + ext: data for ext, data in want.items()},
+                [os.path.join(STASH_DIR, f"{stamp}-pocket"),
+                 os.path.join(player_save_dir(player, game, cfg), "history", stamp, "pocket")])
+
+
+def was_on_nas(player, game, matches, cfg=None):
+    """A device's save is one the NAS had before (matches(bytes) says so): the
+    NAS's is the same game played further, whatever any clock says."""
+    for root in saves_roots(cfg):
+        base = os.path.join(player_save_dir(player, game, cfg, root), "history")
+        for top, _dirs, files in os.walk(base):
+            for name in files:
+                if not name.lower().endswith(BATTERY_EXT):
+                    continue
+                try:
+                    with open(os.path.join(top, name), "rb") as fh:
+                        if matches(fh.read()):
+                            return True
+                except (OSError, ValueError):
+                    continue
+    return False
 
 
 def device_player(cfg=None):
@@ -5048,29 +5609,37 @@ def pocket_player(cfg=None):
     return load_state().get("last_player") or (players[0] if players else "")
 
 
-def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say):
+def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say, to_card=True):
     """Bring a Pocket card's saves and the player's NAS saves in step.
-    Returns {"to_nas": [...], "to_pocket": [...], "conflicts": [...],
-    "skipped": [...]}."""
-    cfg = cfg or config()
+
+    to_card: which newer NAS saves go onto the card: True for all, False for
+    none, or the ids of the games the player said yes to. The others are in
+    "waiting". Returns {"to_nas": [...], "to_pocket": [...], "conflicts": [...],
+    "skipped": [...], "failed": [...], "waiting": [{id, title, ...}]}."""
+    with one_at_a_time(POCKET_LOCK):
+        return _sync_pocket(root, player, dry_run, cfg or config(), log, to_card)
+
+
+def _sync_pocket(root, player, dry_run, cfg, log, to_card):
     player = player or pocket_player(cfg)
-    result = {"to_nas": [], "to_pocket": [], "conflicts": [], "skipped": [],
-              "player": player}
+    result = {"to_nas": [], "to_pocket": [], "conflicts": [], "skipped": [], "failed": [],
+              "waiting": [], "player": player}
     if not player:
         raise ValueError("no player yet: set the Pocket's player in Cachy Console, or play "
                          "one game first")
-    if not saves_root(cfg) or not reachable(saves_root(cfg)):
+    if not any(reachable(r) for r in saves_roots(cfg)):
         raise ValueError("the NAS is not reachable")
-    push_pending(cfg, log)
+    if not dry_run:
+        push_pending(cfg, log)
     games = read_library()
-    card = card_id(root)
     state = read_json(POCKET_STATE, {})
-    seen = state.setdefault(card, {})
+    seen = state.setdefault(card_id(root), {})
+    roms = pocket_roms(root)
     on_card = {}
     for platform, path, stem in pocket_saves(root):
+        rom = roms.get((platform, stem))
         game = match_game(platform, stem, games)
         if not game:
-            rom = pocket_rom(root, platform, stem)
             try:
                 crc = file_crc(rom) if rom and os.path.getsize(rom) <= ROM_ID_MAX else None
             except OSError:
@@ -5079,77 +5648,120 @@ def sync_pocket(root, player=None, dry_run=False, cfg=None, log=say):
         game = game or {
             "id": None, "system": POCKET_SYSTEMS[platform][0], "stem": stem,
             "title": nice_title(stem)}
-        on_card[(game["system"], game["stem"])] = (platform, path, game)
+        on_card[(game["system"], game["stem"])] = (platform, path, game, rom)
     # Games with a NAS save the card has the ROM of, but no save for yet.
     for game in games:
         for platform, systems in POCKET_SYSTEMS.items():
-            if game["system"] not in systems or (game["system"], game["stem"]) in on_card:
-                continue
-            if systems[0] == game["system"] and pocket_has_rom(root, platform, game["stem"]):
+            rom = roms.get((platform, game["stem"]))
+            if rom and systems[0] == game["system"] and \
+                    (game["system"], game["stem"]) not in on_card:
                 dst = os.path.join(root, "Saves", platform, "common", game["stem"] + ".sav")
-                on_card[(game["system"], game["stem"])] = (platform, dst, game)
-    for (_system, stem), (platform, path, game) in sorted(on_card.items()):
+                on_card[(game["system"], game["stem"])] = (platform, dst, game, rom)
+    for _key, (platform, path, game, rom) in sorted(on_card.items(), key=lambda i: i[0]):
         title = game["title"]
         record = f"{platform}/{os.path.relpath(path, os.path.join(root, 'Saves', platform))}"
-        last = seen.get(record, {})
-        here = os.path.isfile(path)
-        p_hash = _sha1(path) if here else None
-        nas_path, _key, rec = nas_battery(player, game, cfg)
-        if not here and not nas_path:
-            continue
-        if rec and rec.get("emulator") not in (None, "retroarch"):
-            result["skipped"].append(f"{title}: plays with {rec['emulator']} on the PC")
-            continue
-        n_hash = _sha1(nas_path) if nas_path else None
-        n_when = float(rec.get("updated", 0)) if rec else 0.0
-        if p_hash and p_hash == n_hash:
-            seen[record] = {"pocket": p_hash, "nas": n_when}
-            continue
-        p_changed = bool(p_hash) and p_hash != last.get("pocket")
-        n_changed = bool(n_hash) and n_when != last.get("nas")
-        if p_hash and not n_hash:
-            way = "to_nas"
-        elif n_hash and not p_hash:
-            way = "to_pocket"
-        elif p_changed and not n_changed:
-            way = "to_nas"
-        elif n_changed and not p_changed:
-            way = "to_pocket"
-        else:
-            # Played on both since the last sync. The Pocket's clock can't be
-            # trusted to say which is newer: both are kept, the card is left as
-            # it is, and the player picks one the next time they play it here.
-            result["conflicts"].append(f"{title}: played on the Pocket and elsewhere; both "
-                                       "saves are kept -- you'll be asked which to keep the "
-                                       "next time you play it on the PC")
-            if not dry_run and game.get("id"):
-                try:
-                    key = _key or f"saves/{game['stem']}.srm"
-                    keep_conflict(player, game, "retroarch", {key: path}, "Analogue Pocket",
-                                  save_version(rec), cfg)
-                    seen[record] = {"pocket": p_hash, "nas": n_when}
-                except OSError as exc:
-                    result["skipped"].append(f"{title}: {exc}")
-            continue
-        result[way].append(title)
-        if dry_run:
-            continue
         try:
-            if way == "to_nas":
-                n_when = pocket_to_nas(player, game, path, cfg, log)
-                n_hash = p_hash
-            else:
-                nas_to_pocket(player, game, nas_path, path, cfg)
-                p_hash = n_hash
+            _sync_pocket_game(root, player, game, platform, path, rom, record, seen, result,
+                              dry_run, cfg, log, to_card)
         except (OSError, ValueError) as exc:
-            result[way].remove(title)
-            result["skipped"].append(f"{title}: {exc}")
-            continue
-        seen[record] = {"pocket": p_hash, "nas": n_when}
+            result["failed"].append(f"{title}: {exc}")
     if not dry_run:
         write_json(POCKET_STATE, state)
         os.sync()
     return result
+
+
+def _sync_pocket_game(root, player, game, platform, path, rom, record, seen, result,
+                      dry_run, cfg, log, to_card):
+    title, system = game["title"], game["system"]
+    last = seen.get(record, {})
+    files = pocket_files(platform, path)
+    p_hash = files_hash(files)
+    nas_path, key, rec = nas_battery(player, game, cfg)
+    if not files and not nas_path:
+        return
+    if rec and rec.get("emulator") not in (None, "retroarch"):
+        result["skipped"].append(f"{title}: plays with {rec['emulator']} on the PC")
+        return
+    n_when = float(rec.get("updated", 0)) if rec else 0.0
+    nas = want = why = None
+    chip = n64_chip(root, rom) if system == "n64" and nas_path else None
+
+    def as_card(data):
+        return for_device(system, data, files, rom, chip)
+
+    if nas_path:
+        with open(nas_path, "rb") as fh:
+            nas = fh.read()
+        try:
+            want = as_card(nas)
+        except ValueError as exc:
+            why = str(exc)
+    if files and want == files:
+        if library_form(system, nas) != nas and not dry_run:
+            # The same save, but put there in the card's form by an older
+            # version: RetroArch gets one it can read.
+            n_when = pocket_to_nas(player, game, library_form(system, nas), cfg, log,
+                                   save_version(rec))
+            result["to_nas"].append(title)
+        seen[record] = {"pocket": p_hash, "nas": n_when}
+        return
+    if not files and want == {}:
+        return                          # nothing was ever saved in it
+    p_changed = bool(files) and p_hash != last.get("pocket")
+    n_changed = nas is not None and n_when != last.get("nas")
+    both = (f"{title}: played on the Pocket and elsewhere; both saves are kept -- you'll be "
+            "asked which to keep the next time you play it on the PC")
+    if nas is None:
+        way = "to_nas"
+    elif not files:
+        way = "to_pocket"
+    elif not p_changed and not n_changed:
+        result["conflicts"].append(both)        # kept already, not picked yet
+        return
+    elif p_changed and not n_changed:
+        way = "to_nas"
+    elif not p_changed:
+        way = "to_pocket"
+    elif system != "n64" and _blank(nas):
+        way = "to_nas"                  # one side has nothing in it: nothing to pick
+    elif (system != "n64" and _blank(files[".sav"])) or \
+            was_on_nas(player, game, lambda data: as_card(data) == files, cfg):
+        way = "to_pocket"
+    else:
+        # Played on both since the last sync. The Pocket's clock can't be
+        # trusted to say which is newer: both are kept, the card is left as
+        # it is, and the player picks one the next time they play it here.
+        result["conflicts"].append(both)
+        if not dry_run and game.get("id"):
+            data = to_library(system, files, nas, rom)
+            with tempfile.TemporaryDirectory(prefix="cachy-pocket-") as tmp:
+                src = os.path.join(tmp, "save")
+                write_checked(src, data)
+                on_a_drive_with_room(player, game, cfg, log, lambda _home: keep_conflict(
+                    player, game, "retroarch", {key or f"saves/{game['stem']}.srm": src},
+                    "Analogue Pocket", save_version(rec), cfg))
+            seen[record] = {"pocket": p_hash, "nas": n_when}
+        return
+    if way == "to_nas":
+        data = to_library(system, files, nas, rom)
+        if not dry_run:
+            n_when = pocket_to_nas(player, game, data, cfg, log, save_version(rec))
+            seen[record] = {"pocket": p_hash, "nas": n_when}
+        result["to_nas"].append(title)
+        return
+    if want is None:
+        result["skipped"].append(f"{title}: {why}")
+        return
+    if to_card is not True and game.get("id") not in (to_card or ()):
+        result["waiting"].append({
+            "id": game.get("id"), "title": title, "system": system, "updated": n_when,
+            "from": rec.get("from", ""), "version": save_version(rec), "new": not files})
+        return
+    if not dry_run:
+        nas_to_pocket(player, game, want, path, cfg)
+        seen[record] = {"pocket": files_hash(pocket_files(platform, path)), "nas": n_when}
+    result["to_pocket"].append(title)
 
 
 def pocket_summary(result):
@@ -5158,10 +5770,21 @@ def pocket_summary(result):
         parts.append(f"{len(result['to_nas'])} to the NAS")
     if result["to_pocket"]:
         parts.append(f"{len(result['to_pocket'])} to the Pocket")
-    text = ("Pocket saves for " + result["player"] + ": " + ", ".join(parts) + "."
-            if parts else f"Pocket saves for {result['player']} are up to date.")
+    who = result["player"]
+    failed, waiting = result.get("failed", []), result.get("waiting", [])
+    if parts:
+        text = f"Pocket saves for {who}: " + ", ".join(parts) + "."
+    elif failed:
+        text = f"Pocket saves for {who}:"
+    elif waiting:
+        text = (f"{len(waiting)} newer save{'s' if len(waiting) != 1 else ''} for {who} on the "
+                "NAS for this card.")
+    else:
+        text = f"Pocket saves for {who} are up to date."
     if result["conflicts"]:
-        text += f" {len(result['conflicts'])} played on both: the newer was kept."
+        text += f" {len(result['conflicts'])} played on both: both are kept."
+    if failed:
+        text += f" {len(failed)} could not be synced ({failed[0]})."
     return text
 
 
@@ -5171,6 +5794,30 @@ def notify(title, text):
                         title, text], timeout=5, capture_output=True)
     except (OSError, subprocess.TimeoutExpired):
         pass
+
+
+def card_window_here():
+    """Retro Game Library's card helper is installed: it asks about newer saves
+    for every kind of card, the Pocket's too, so it isn't asked twice."""
+    return os.path.isfile(os.path.join(HOME, ".local", "bin", "rgl-card")) and os.path.isfile(
+        os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                     "autostart", "rgl-card-watch.desktop"))
+
+
+def ask_for_card(root, waiting, player):
+    """Newer saves on the NAS for the card that is in: a question with buttons.
+    Blocks until it is answered; True for yes."""
+    names = [w["title"] for w in waiting]
+    text = "\n".join(names[:8]) + (f"\nand {len(names) - 8} more" if len(names) > 8 else "")
+    try:
+        out = subprocess.run(
+            ["notify-send", "-a", "Cachy Console", "-i", "media-flash", "-u", "critical",
+             "-A", "add=Add to the card", "-A", "later=Not now",
+             f"New saves for {player}: add them to the Pocket's card?", text],
+            capture_output=True, text=True).stdout
+    except OSError:
+        return False
+    return "add" in out.split()
 
 
 def cmd_pocket(args):
@@ -5199,42 +5846,110 @@ def cmd_pocket(args):
         for way, label in (("to_nas", "to the NAS"), ("to_pocket", "to the Pocket")):
             for title in result[way]:
                 say(f"  {label:<14} {title}")
-        for line in result["conflicts"] + result["skipped"]:
+        for line in result["conflicts"] + result["skipped"] + result["failed"]:
             say(f"  note: {line}")
+        if result["failed"]:
+            code = 1
     return code
 
 
+CARD_LOOK = 10              # seconds between looks while a card stays in
+CARD_FULL_LOOK = 120        # and between full ones (saves sent by other devices)
+
+
+def local_saves_mark():
+    """Changes whenever this PC sends or fetches a save."""
+    try:
+        return os.stat(LOCAL_STATE).st_mtime_ns
+    except OSError:
+        return 0
+
+
+class PocketCard:
+    """One Pocket card for as long as it stays in."""
+
+    def __init__(self, root, quiet=False):
+        self.root, self.quiet = root, quiet
+        self.mark = self.looked = None
+        self.told = self.asking = None
+        self.answered = set()
+
+    def due(self, now):
+        return self.looked is None or local_saves_mark() != self.mark or \
+            now - self.looked >= CARD_FULL_LOOK
+
+    def look(self, now):
+        first, self.looked, self.mark = self.looked is None, now, local_saves_mark()
+        try:
+            result = sync_pocket(self.root, cfg=config(), to_card=False)
+        except (OSError, ValueError) as exc:
+            self.tell(f"Saves not synced: {exc}")
+            return None
+        text = pocket_summary(result)
+        if first or result["to_nas"]:
+            say(text)
+        if result["failed"]:
+            self.tell(text)
+        elif result["to_nas"] or (first and not self.quiet and not result["waiting"]):
+            self.told = None
+            notify("Analogue Pocket", text + " Eject the card before taking it out.")
+        self.ask(result)
+        return result
+
+    def tell(self, text):
+        """A problem, once: not again every look."""
+        if text != self.told:
+            self.told = text
+            notify("Analogue Pocket", text)
+            warn(f"{self.root}: {text}")
+
+    def ask(self, result):
+        new = [w for w in result["waiting"] if (w["id"], w["version"]) not in self.answered]
+        if not new or card_window_here() or (self.asking and self.asking.is_alive()):
+            return
+
+        def run():
+            yes = ask_for_card(self.root, new, result["player"])
+            self.answered |= {(w["id"], w["version"]) for w in new}
+            if not yes or not is_pocket(self.root):
+                return
+            try:
+                done = sync_pocket(self.root, result["player"], cfg=config(),
+                                   to_card={w["id"] for w in new})
+                notify("Analogue Pocket", pocket_summary(done) +
+                       " Eject the card before taking it out.")
+            except (OSError, ValueError) as exc:
+                self.tell(f"Saves not added: {exc}")
+        self.asking = threading.Thread(target=run, daemon=True)
+        self.asking.start()
+
+
 def pocket_watch(cfg):
-    """Sync each Pocket card as it is mounted. The mount table is polled by
-    the kernel: it wakes this only when something is mounted or unmounted."""
+    """Sync each Pocket card as it is mounted, and keep it in step while it
+    stays in. With no card in, this sleeps until the kernel says that
+    something was mounted."""
     import select
     if not is_on(cfg.get("POCKET_SYNC"), default=True):
         return 78
-    done = set()
+    cards = {}
     first = True
     with open("/proc/self/mounts") as fh:
         poller = select.poll()
         poller.register(fh, select.POLLPRI | select.POLLERR)
         while True:
             now = set(mounted_pockets())
-            for root in sorted(now - done):
-                cfg = config()
-                try:
-                    result = sync_pocket(root, cfg=cfg)
-                    say(pocket_summary(result))
-                    # A card left in since before login is synced quietly
-                    # unless something moved.
-                    if not first or result["to_nas"] or result["to_pocket"]:
-                        notify("Analogue Pocket", pocket_summary(result) +
-                               " Eject the card before taking it out.")
-                except (OSError, ValueError) as exc:
-                    notify("Analogue Pocket", f"Saves not synced: {exc}")
-                    warn(f"{root}: {exc}")
-            done, first = now, False
-            poller.poll()
-            fh.seek(0)
-            fh.read()
-            time.sleep(1.5)             # the desktop finishes mounting it
+            for root in set(cards) - now:
+                del cards[root]
+            for root in sorted(now):
+                # A card left in since before login is synced quietly.
+                card = cards.setdefault(root, PocketCard(root, quiet=first))
+                if card.due(time.monotonic()):
+                    card.look(time.monotonic())
+            first = False
+            if poller.poll(CARD_LOOK * 1000 if cards else None):
+                fh.seek(0)
+                fh.read()
+                time.sleep(1.5)         # the desktop finishes mounting it
 
 
 # ---- the emulators' own game lists ---------------------------------------------------------
@@ -5458,17 +6173,7 @@ def ppsspp_set(text, paths):
 
 
 # ---- RetroArch: a playlist for each console it plays --------------------------------------
-RA_DIR = os.path.join(HOME, ".var", "app", "org.libretro.RetroArch", "config", "retroarch")
 RA_MARK = "(Downloaded)"
-
-
-def ra_setting(key, default=""):
-    try:
-        text = ctl._read(os.path.join(RA_DIR, "retroarch.cfg"))
-    except OSError:
-        return default
-    m = re.search(rf'^{re.escape(key)}\s*=\s*"(.*)"\s*$', text, re.MULTILINE)
-    return os.path.expanduser(m.group(1)) if m and m.group(1) else default
 
 
 def retroarch_playlists(games, parsers=None, cfg=None):
@@ -5578,7 +6283,7 @@ def rpcs3_games(games):
 
 
 def sync_rpcs3(games, want, state, log=say):
-    path = os.path.join(ctl.CONFIG_HOME, "rpcs3", "games.yml")
+    path = os.path.join(ctl.conf_dir("rpcs3"), "games.yml")
     if not os.path.isdir(os.path.dirname(path)):
         return []
     emu = ctl.EMULATORS.get("rpcs3")
@@ -5618,22 +6323,21 @@ def _is_open(key, process):
 
 # emulator -> (its settings file, the consoles it plays, read, write)
 def emulator_folder_settings():
-    home, conf = ctl.HOME, ctl.CONFIG_HOME
+    home, conf, data = ctl.HOME, ctl.conf_dir, ctl.data_dir
     return {
         "dolphin": (os.path.join(ctl.DOLPHIN, "Dolphin.ini"), ("gc", "wii"),
                     dolphin_folders, dolphin_set),
-        "duckstation": (os.path.join(home, ".local", "share", "duckstation", "settings.ini"),
+        "duckstation": (os.path.join(data("duckstation"), "settings.ini"),
                         ("psx",), gamelist_folders, gamelist_set),
-        "pcsx2": (os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"), ("ps2",),
+        "pcsx2": (os.path.join(conf("pcsx2"), "inis", "PCSX2.ini"), ("ps2",),
                   gamelist_folders, gamelist_set),
-        "cemu": (os.path.join(conf, "Cemu", "settings.xml"), ("wiiu",), cemu_folders, cemu_set),
+        "cemu": (os.path.join(conf("cemu"), "settings.xml"), ("wiiu",), cemu_folders, cemu_set),
         # Ryujinx isn't set up any more: Eden is the Switch emulator.
-        "azahar": (os.path.join(conf, "azahar-emu", "qt-config.ini"), ("n3ds",),
+        "azahar": (os.path.join(conf("azahar"), "qt-config.ini"), ("n3ds",),
                    azahar_folders, azahar_set),
-        "ppsspp": (os.path.join(ctl.FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
-                                "SYSTEM", "ppsspp.ini"), ("psp",), ppsspp_folders, ppsspp_set),
+        "ppsspp": (os.path.join(conf("ppsspp"), "PSP", "SYSTEM", "ppsspp.ini"), ("psp",), ppsspp_folders, ppsspp_set),
         # Eden keeps its list as Azahar does (both from the same Qt front end).
-        "eden": (os.path.join(conf, "eden", "qt-config.ini"), ("switch",),
+        "eden": (os.path.join(conf("eden"), "qt-config.ini"), ("switch",),
                  azahar_folders, eden_set),
         "shadps4": (os.path.join(home, ".local", "share", "shadPS4", "config.toml"), ("ps4",),
                     shadps4_folders, shadps4_set),
@@ -5655,8 +6359,7 @@ def console_folders(games=None):
             for system, paths in out.items()}
 
 
-CEMU_KEYS = os.path.join(os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share"),
-                         "Cemu", "keys.txt")
+CEMU_KEYS = os.path.join(ctl.data_dir("cemu"), "keys.txt")
 
 
 def sync_cemu_keys(folders, keys_file=None):
@@ -5707,10 +6410,9 @@ def sync_cemu_keys(folders, keys_file=None):
 # firmware, Wii U disc keys, 3DS keys, PlayStation BIOS. They are usually kept
 # on the NAS beside the games ("Switch Keys", "playstation bios"...). Anything
 # in the library -- outside the games' own folders -- whose name says what it
-# is, is put where the emulator EmuDeck installed reads it. Files are only
+# is, is put where the emulators here read it. Files are only
 # added; a newer copy of a key file replaces the old one, which is kept dated.
 
-DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
 CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
 SYSTEM_FILES_STATE = os.path.join(STATE_DIR, "system-files.json")
 # BIOS files RetroArch's cores, DuckStation and PCSX2 look for in EmuDeck's
@@ -5739,24 +6441,60 @@ def bios_dir():
                         or os.path.join(HOME, "Emulation"), "bios")
 
 
+def own_bios_dirs():
+    """{emulator: the BIOS folder its own settings name}, for the installed
+    ones that have been opened once. EmuDeck points them all at its bios
+    folder; on their own, or once reset, each has its own."""
+    out = {}
+    for key, base, path, pattern, default in (
+            ("duckstation", ctl.data_dir("duckstation"), "settings.ini",
+             r"^\[BIOS\][^\[]*?^SearchDirectory[ \t]*=[ \t]*([^\n]*)$", "bios"),
+            ("pcsx2", ctl.conf_dir("pcsx2"), os.path.join("inis", "PCSX2.ini"),
+             r"^\[Folders\][^\[]*?^Bios[ \t]*=[ \t]*([^\n]*)$", "bios"),
+            ("retroarch", RA_DIR, "retroarch.cfg", r"^system_directory\s*=\s*(.*)$", "system")):
+        if not os.path.isfile(os.path.join(base, path)) or \
+                not emudeck_has(ctl.PROGRAMS[key].launcher):
+            continue
+        value = _setting_in(os.path.join(base, path), pattern, re.M | re.S
+                            if key != "retroarch" else re.M)
+        if not value or value == "default" or value.startswith(":"):
+            value = default
+        out[key] = os.path.realpath(os.path.join(base, os.path.expanduser(value)))
+    return out
+
+
+def all_bios_dirs():
+    """Every BIOS folder something here reads, EmuDeck's first."""
+    bios = bios_dir()
+    dirs = ([bios] if os.path.isdir(bios) else []) + list(own_bios_dirs().values())
+    return list({os.path.realpath(d): d for d in reversed(dirs)}.values())[::-1]
+
+
 def system_file_rules():
     """[(what, which files, folders it goes to -- only those that exist)]."""
     azahar = [os.path.join(DATA_HOME, "azahar-emu", "sysdata"),
-              os.path.join(HOME, ".var", "app", "org.azahar_emu.Azahar", "data", "azahar-emu",
+              os.path.join(ctl.FLATPAK, ctl.PROGRAMS["azahar"].flatpak, "data", "azahar-emu",
                            "sysdata")]
     switch = []
     if os.path.isdir(os.path.join(CONFIG_HOME, "Ryujinx")):
         switch.append(os.path.join(CONFIG_HOME, "Ryujinx", "system"))
-    if os.path.isdir(os.path.join(DATA_HOME, "eden")):
-        switch.append(os.path.join(DATA_HOME, "eden", "keys"))
+    if os.path.isdir(ctl.data_dir("eden")):
+        switch.append(os.path.join(ctl.data_dir("eden"), "keys"))
     bios = bios_dir()
     bios_ok = [bios] if os.path.isdir(bios) else []
+    own = own_bios_dirs()
+    have = {os.path.realpath(b) for b in bios_ok}
+    if own.get("retroarch") and own["retroarch"] not in have:
+        bios_ok.append(own["retroarch"])
+        have.add(own["retroarch"])
+    playstation = sorted({own[k] for k in ("duckstation", "pcsx2") if k in own} - have)
     return [
         ("Switch keys", lambda n: n in ("prod.keys", "title.keys"), switch),
         ("3DS keys", lambda n: n in ("aes_keys.txt", "seeddb.bin"),
          [d for d in azahar if os.path.isdir(os.path.dirname(d))]),
         ("Dreamcast BIOS", lambda n: n in DREAMCAST, [os.path.join(b, "dc") for b in bios_ok]),
         ("BIOS", lambda n: n in BIOS_NAMES or bool(PS_BIOS_RE.match(n)), bios_ok),
+        ("PlayStation BIOS", lambda n: bool(PS_BIOS_RE.match(n)), playstation),
     ]
 
 
@@ -5805,8 +6543,8 @@ def _firmware_version(folder):
 
 
 def emudeck_has(launcher):
-    tools = emudeck.emudeck_paths().get("toolsPath") or os.path.join(HOME, "Emulation", "tools")
-    return os.path.isfile(os.path.join(tools, "launchers", f"{launcher}.sh"))
+    """An emulator is here: EmuDeck's, or installed any other way."""
+    return bool(launcher_path(f"{launcher}.sh"))
 
 
 def install_ryujinx_firmware(folder, registered):
@@ -5884,8 +6622,11 @@ def sync_system_files(cfg=None, games=None, dry_run=False, log=say, install_firm
         best = max(firmware, key=lambda f: [int(x) for x in re.findall(r"\d+",
                                                                       _firmware_version(f))] or [0])
         version = _firmware_version(best)
-        eden = os.path.join(DATA_HOME, "eden", "nand", "system", "Contents", "registered")
-        if os.path.isdir(os.path.join(DATA_HOME, "eden")) and state.get("eden_firmware") != version:
+        eden = os.path.join(ctl.data_dir("eden"), "nand", "system", "Contents", "registered")
+        # Copied again too when Eden was reset and lost it.
+        if os.path.isdir(ctl.data_dir("eden")) and (
+                state.get("eden_firmware") != version or
+                not (os.path.isdir(eden) and os.listdir(eden))):
             if dry_run:
                 log(f"Switch firmware {version}: would copy to Eden")
             else:
@@ -5916,16 +6657,14 @@ def sync_system_files(cfg=None, games=None, dry_run=False, log=say, install_firm
                     log(f"Switch firmware not installed for Ryujinx ({exc}); install it from "
                         f"Ryujinx: Tools -> Install Firmware -> from a directory: {best}")
     pup = [p for p in files if os.path.basename(p).lower() == "ps3updat.pup"]
-    rpcs3_fw = os.path.join(CONFIG_HOME, "rpcs3", "dev_flash", "sys", "external")
+    rpcs3_fw = os.path.join(ctl.conf_dir("rpcs3"), "dev_flash", "sys", "external")
     if pup and emudeck_has("rpcs3") and not os.path.isdir(rpcs3_fw):
         if install_firmware and not dry_run:
             # RPCS3's own installer, from its command line: a window of its
             # own shows the progress, so only when asked for on the desktop.
-            tools = emudeck.emudeck_paths().get("toolsPath") or os.path.join(HOME, "Emulation",
-                                                                             "tools")
             try:
-                code = subprocess.call([os.path.join(tools, "launchers", "rpcs3.sh"),
-                                        "--installfw", pup[0]], timeout=900)
+                code = subprocess.call([launcher_path("rpcs3.sh"), "--installfw", pup[0]],
+                                       timeout=900)
             except (OSError, subprocess.TimeoutExpired) as exc:
                 code = str(exc)
             log("PS3 firmware -> RPCS3" if code == 0 and os.path.isdir(rpcs3_fw) else
@@ -5945,20 +6684,20 @@ def sync_system_files(cfg=None, games=None, dry_run=False, log=say, install_firm
 def missing_system_files(found=None):
     """What an installed emulator still needs that is neither here nor on the NAS."""
     found = found or {}
-    bios = bios_dir()
-    here = {n.lower() for n in (os.listdir(bios) if os.path.isdir(bios) else [])}
+    dirs = [d for d in all_bios_dirs() if os.path.isdir(d)]
+    here = {n.lower() for d in dirs for n in os.listdir(d)}
     out = []
     keys_here = any(os.path.isfile(os.path.join(d, "prod.keys"))
                     for d in (os.path.join(CONFIG_HOME, "Ryujinx", "system"),
-                              os.path.join(DATA_HOME, "eden", "keys")))
+                              os.path.join(ctl.data_dir("eden"), "keys")))
     if (emudeck_has("ryujinx") or emudeck_has("eden")) and not keys_here and \
             "prod.keys" not in found:
         out.append("Switch games need prod.keys: put it in any folder of your NAS library "
                    "(e.g. \"Switch Keys\").")
     ps = [n for n in here | set(found) if PS_BIOS_RE.match(n)]
     if emudeck_has("pcsx2-qt") and not any(
-            os.path.getsize(os.path.join(bios, n)) > 2 * 1024 * 1024
-            for n in ps if os.path.isfile(os.path.join(bios, n))) and \
+            os.path.getsize(os.path.join(d, n)) > 2 * 1024 * 1024
+            for d in dirs for n in ps if os.path.isfile(os.path.join(d, n))) and \
             not any(n.startswith("ps2") for n in here):
         out.append("PCSX2 needs a PlayStation 2 BIOS (a 4 MB scph*.bin): put it in any "
                    "folder of your NAS library.")
@@ -6027,14 +6766,42 @@ def refresh_emulator_lists(cfg=None):
         warn(f"emulators' game lists not updated: {exc}")
 
 
+def emulators_here():
+    """The emulators on this PC the Game Library can play with, by name."""
+    return [p.name for p in ctl.PROGRAMS.values() if emudeck_has(p.launcher)]
+
+
+def emulators_in_use(cfg=None):
+    """Cachy Console may set this PC's emulators up: EmuDeck's only once the
+    user said yes; ones installed any other way unless it was switched off."""
+    value = ((cfg or config()).get("EMUDECK") or "").strip().lower()
+    if value == "ask":
+        return not emudeck_installed()
+    return is_on(value, default=True)
+
+
+# Where EmuDeck's ready-made settings, written for a Steam Deck, say the games
+# are. On any other PC those folders don't exist and the emulator lists nothing.
+DECK_ROMS = re.compile(r"^(/run/media/mmcblk0p1|/home/deck)/Emulation/roms(/.*)?$")
+
+
+def folder_on_this_pc(path):
+    """A Steam Deck's ROM folder as this PC's, None when there is none here;
+    any other folder as it is."""
+    m = DECK_ROMS.match(path)
+    roms = emudeck.emudeck_paths()["romsPath"].rstrip("/")
+    if not m or os.path.exists(path) or (roms + "/").startswith(m.group(1) + "/"):
+        return path
+    here = roms + (m.group(2) or "")
+    return here if os.path.isdir(here) else None
+
+
 def sync_emulator_folders(cfg=None, games=None, log=say):
-    """Each emulator's game list: its own folders, and its consoles' on the NAS
-    while the NAS is there. Returns {emulator: folders added}."""
+    """Each emulator's game list: its own folders, and this PC's folder of
+    downloaded games for its consoles. Returns {emulator: folders added}."""
     cfg = cfg or config()
     games = games if games is not None else read_library()
-    # EmuDeck's emulators are changed only when the user said to use EmuDeck.
-    on = is_on(cfg.get("GAMES_IN_EMULATORS"), default=True) and \
-        is_on(cfg.get("EMUDECK"), default=True)
+    on = is_on(cfg.get("GAMES_IN_EMULATORS"), default=True) and emulators_in_use(cfg)
     want_any = on
     if on:
         try:
@@ -6066,6 +6833,8 @@ def sync_emulator_folders(cfg=None, games=None, log=say):
         except (OSError, ValueError):
             continue
         keep = [p for p in current if p not in ours or p in want]
+        if on:
+            keep = list(dict.fromkeys(p for p in map(folder_on_this_pc, keep) if p))
         new = keep + [p for p in want if p not in keep]
         # Written whenever the result differs, not only when the folders do:
         # what goes with them (Eden's Updates and DLC folder) can change alone.
@@ -6584,7 +7353,8 @@ def health(cfg=None):
                      if not pick_parser(g["system"], parsers)})
     if no_emu:
         out.append(_check("warn", "No emulator for: " + ", ".join(no_emu),
-                          "Those games can't start yet: add the emulator in EmuDeck."))
+                          "Those games can't start yet: install an emulator for them (EmuDeck has "
+                          "them all)."))
     try:
         rep_ = nas_report(cfg)
     except Exception:  # noqa: BLE001 -- the other checks still count
@@ -6628,6 +7398,27 @@ def cmd_health(args):
     return 1 if any(c["level"] == "bad" for c in checks) else 0
 
 
+def keep_emulators_set_up(cfg=None):
+    """An emulator installed or first opened after the installer ran, or a NAS
+    connected since, is set up by itself. The NAS is looked through for keys
+    and BIOS only when something here changed, and otherwise once a day."""
+    cfg = cfg or config()
+    if not emulators_in_use(cfg):
+        return
+    sync_emulator_folders(cfg, log=lambda m: None)
+    roots = [r for r in library_roots(cfg) if reachable(r)]
+    if not roots:
+        return
+    now = [roots, emulators_here(), [dests for _what, _test, dests in system_file_rules()]]
+    state = read_json(SYSTEM_FILES_STATE, {})
+    if state.get("looked_for") == now and 0 <= time.time() - state.get("looked", 0) < 86400:
+        return
+    sync_system_files(cfg, log=lambda m: None)
+    state = read_json(SYSTEM_FILES_STATE, {})
+    state.update(looked_for=now, looked=time.time())
+    write_json(SYSTEM_FILES_STATE, state)
+
+
 def cmd_background(_args):
     """Every few minutes (a user timer): saves that could not reach the NAS
     are sent; on a games-only device the Game Library tile is put in Steam,
@@ -6640,6 +7431,10 @@ def cmd_background(_args):
                 fetch_ahead(config(), log=lambda m: None)
             except OSError:
                 pass                # tried again on the next tick
+    try:
+        keep_emulators_set_up()
+    except Exception as exc:  # noqa: BLE001 -- tried again on the next tick
+        warn(f"emulators not set up: {exc}")
     if games_only() and library_root() and is_on(config().get("GAMES_IN_STEAM"), default=True):
         state = load_state()
         if not state.get("store_appid_checked") or time.time() - state.get(
@@ -6838,7 +7633,50 @@ def emudeck_pending(cfg=None):
     return value == "ask" and emudeck_installed()
 
 
-def emudeck_integrate(on=True, log=say):
+def setup_emulators(cfg=None, log=say, install_firmware=False):
+    """Every emulator here set up right away: each lists the games downloaded
+    to this PC, and keys, BIOS and firmware found in the NAS library are put
+    where it looks for them. Returns what was done, in words."""
+    cfg = cfg or config()
+    done = []
+    try:
+        sync_emulator_folders(cfg, log=log)
+        done.append("each emulator lists the games you download")
+    except Exception as exc:  # noqa: BLE001 -- the rest still goes ahead
+        log(f"emulators' game lists not updated: {exc}")
+    try:
+        found = sync_system_files(cfg, log=log, install_firmware=install_firmware)
+        if found:
+            done.append(f"{found} key, BIOS or firmware file(s) put in place")
+    except Exception as exc:  # noqa: BLE001
+        log(f"keys and BIOS not copied: {exc}")
+    return done
+
+
+def cmd_emulators_setup(args):
+    """The installer's step: emulators found, and set up with the Game Library."""
+    names = emulators_here()
+    if args.list:
+        for n in names:
+            say(n)
+        return 0 if names else 1
+    if not names:
+        say("No emulators here yet; one installed later is set up by itself.")
+        return 0
+    cfg = config()
+    if not emulators_in_use(cfg):
+        say("EmuDeck is not used with Cachy Console (cachy-console-games emudeck-integrate)."
+            if not emudeck_pending(cfg) else
+            "EmuDeck is here: you're asked about it when the Game Library opens.")
+        return 0
+    done = setup_emulators(cfg, install_firmware=args.install_firmware)
+    say(f"{', '.join(names)}: " + ("; ".join(done) or "nothing to change") + ".")
+    if not library_roots(cfg):
+        say("Keys, BIOS and firmware are picked up from your NAS once it is connected.")
+    return 0
+
+
+def emudeck_integrate(on=True, log=say, install_firmware=False):
     """The answer, kept; on yes, every EmuDeck emulator set up right away:
     each lists the games downloaded to this PC, and keys, BIOS and firmware
     found in the NAS library are put where each emulator looks for them.
@@ -6848,19 +7686,7 @@ def emudeck_integrate(on=True, log=say):
     if not on:
         log("EmuDeck stays as it is. Turn it on any time in Cachy Console -> Emulators.")
         return []
-    cfg = config()
-    done = []
-    try:
-        sync_emulator_folders(cfg, log=log)
-        done.append("each emulator lists the games you download")
-    except Exception as exc:  # noqa: BLE001 -- the rest still goes ahead
-        log(f"emulators' game lists not updated: {exc}")
-    try:
-        found = sync_system_files(cfg, log=log)
-        if found:
-            done.append(f"{found} key, BIOS or firmware file(s) put in place")
-    except Exception as exc:  # noqa: BLE001
-        log(f"keys and BIOS not copied: {exc}")
+    done = setup_emulators(config(), log, install_firmware)
     if os.path.isdir(esde_home()) and not esde_running():
         try:
             esde_add_system(os.path.abspath(launcher_exe()))
@@ -6876,7 +7702,8 @@ def cmd_emudeck_integrate(args):
         warn("EmuDeck is not installed. Install it first: cachy-console emudeck install")
         return 1
     try:
-        emudeck_integrate(not args.off)
+        emudeck_integrate(not args.off,
+                          install_firmware=getattr(args, "install_firmware", False))
     except OSError as exc:
         warn(str(exc))
         return 1
@@ -10143,7 +10970,16 @@ def main(argv=None):
     p = sub.add_parser("emudeck-integrate",
                        help="use EmuDeck with Cachy Console now (--off: leave it alone)")
     p.add_argument("--off", action="store_true")
+    p.add_argument("--install-firmware", action="store_true",
+                   help="also run RPCS3's own PS3 firmware installer (shows a window)")
     p.set_defaults(func=cmd_emudeck_integrate)
+    p = sub.add_parser("emulators-setup",
+                       help="set this PC's emulators up with the Game Library, with or "
+                            "without EmuDeck")
+    p.add_argument("--list", action="store_true", help="only name the emulators found")
+    p.add_argument("--install-firmware", action="store_true",
+                   help="also run RPCS3's own PS3 firmware installer (shows a window)")
+    p.set_defaults(func=cmd_emulators_setup)
     p = sub.add_parser("saves-history", help="a player's older saves of one game")
     p.add_argument("player")
     p.add_argument("id")

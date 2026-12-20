@@ -10,7 +10,8 @@ StartLimitBurst=10
 [Service]
 Type=simple
 # Asleep until the kernel says the mount table changed; then only a card with
-# the Pocket's Cores, Platforms and Saves folders is touched.
+# the Pocket's Cores, Platforms and Saves folders is touched, and looked at
+# again for newer saves while it stays in.
 ExecStart=%h/.local/bin/cachy-console-games pocket watch
 Restart=on-failure
 RestartSec=10
