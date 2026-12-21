@@ -181,6 +181,9 @@ with tempfile.TemporaryDirectory() as home:
         fh.write("DISPLAY=HDMI-A-1\n")
     res = cli(home, "first-run", "--terminal", "--no-tiles",
               env_extra={"WAYLAND_DISPLAY": "wayland-test",
+                         # A real X display beside it (CI has none), so
+                         # there is something to hand the services.
+                         "DISPLAY": ":0",
                          # No compositor here at all, so there is nothing live
                          # to repair the dead name to.
                          "XDG_RUNTIME_DIR": home,

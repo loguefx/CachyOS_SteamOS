@@ -14,6 +14,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -349,8 +350,14 @@ def test_real_running_check():
     ld = importlib.machinery.SourceFileLoader("cem2", TARGET)
     real = importlib.util.module_from_spec(importlib.util.spec_from_loader("cem2", ld))
     ld.exec_module(real)
-    check("this test's own python counts as running from its path",
-          real.running(os.path.realpath(sys.executable)), True)
+    # Another process of this python: the check skips its own pid.
+    child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        check("this test's own python counts as running from its path",
+              real.running(os.path.realpath(sys.executable)), True)
+    finally:
+        child.kill()
+        child.wait()
     check("a folder that only shares a name prefix doesn't",
           real.running(os.path.realpath(sys.executable) + ".bak"), False)
 

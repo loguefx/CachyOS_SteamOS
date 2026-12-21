@@ -586,7 +586,7 @@ fi
 
 # gamescope's --rt flag is silently ignored without this capability, and the
 # difference shows up as stutter under load rather than as an error.
-if have gamescope && ! getcap "$(command -v gamescope)" 2>/dev/null | grep -q cap_sys_nice; then
+if have gamescope && ! grep -q cap_sys_nice < <(getcap "$(command -v gamescope)" 2>/dev/null); then
     say
     say "== realtime scheduling =="
     say "  gamescope can hold its frame pacing under load only with CAP_SYS_NICE."

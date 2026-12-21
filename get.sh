@@ -41,7 +41,7 @@ sudo pacman -S --needed "${PACMAN_PKGS[@]}"
 
 # libextest lives on the AUR. Offer it only when an AUR helper is already here;
 # we will not install paru/yay, and we will not add a third-party repo.
-if ldconfig -p 2>/dev/null | grep -q 'libextest\.so'; then
+if grep -q 'libextest\.so' < <(ldconfig -p 2>/dev/null); then
     say "  libextest       yes"
 elif have paru; then
     say
