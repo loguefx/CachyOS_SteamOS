@@ -40,6 +40,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import struct
 import subprocess
 import sys
@@ -686,6 +687,12 @@ def in_own_scope(argv):
 WAKE_AUDIO_RETRIES = (3.0, 10.0, 20.0, 40.0, 60.0)
 
 
+def session_woke_screen(session, within=600.0):
+    """Whether starting this session switched the screen on (just now)."""
+    woke = getattr(session, "_woke_at", None)
+    return woke is not None and time.monotonic() - woke < within
+
+
 class ResumeDetector:
     """Notices the PC waking from sleep, once per wake.
 
@@ -784,6 +791,21 @@ class WakeUnlock:
         return None
 
 
+def leave_big_picture():
+    """Ask the desktop Steam client to leave Big Picture. Does not wait.
+
+    There is deliberately no way to open it again from here. It used to be put
+    back on the desk after a TV that could not be woken; the open Big Picture
+    then read as the next request, so it was closed and reopened every minute
+    for as long as the TV stayed off -- over a running game, too."""
+    try:
+        subprocess.Popen(["steam", "steam://close/bigpicture"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError as exc:
+        log(f"could not ask Steam to leave Big Picture: {exc}")
+
+
 class Session:
     """Starts and tracks the console-mode gamescope session."""
 
@@ -813,6 +835,9 @@ class Session:
         return self.wake()
 
     def _has(self):
+        healed = heal_wayland_display()
+        if healed:
+            log(f"WAYLAND_DISPLAY named a compositor that is gone; using {healed}.")
         try:
             res = subprocess.run(
                 [self.helper, "has", self.display],
@@ -842,10 +867,20 @@ class Session:
         if self.dry_run:
             log(f"would wake {self.display}")
             return False
-        notify("Turning on the TV", f"Console mode is switching {self.display} on.")
+        # The Steam button put the desktop client in Big Picture on the desk's
+        # monitor, and that is what started this. Waking the TV can take a
+        # minute or two (a projector warming its lamp), and Big Picture would
+        # sit on the wrong screen all that time: leave it now, not when console
+        # mode starts.
+        leave_big_picture()
+        notify("Turning on the TV",
+               f"Console mode is switching {self.display} on. Big Picture opens on "
+               "it once it is ready; a projector can take a minute or two.")
         try:
+            # Long enough for a projector to be powered from its plug, show up,
+            # and warm its lamp (SCREEN_WARM_WAIT): two minutes and more.
             res = subprocess.run([self.helper, "screen-wake", self.display],
-                                 capture_output=True, text=True, timeout=120)
+                                 capture_output=True, text=True, timeout=360)
         except (OSError, subprocess.TimeoutExpired):
             log(f"waking {self.display} took too long")
             return False
@@ -858,6 +893,8 @@ class Session:
             if line.startswith("cachy-console-display: ") and "PJLink:" not in line:
                 self.wake_error = line[len("cachy-console-display: "):]
                 break
+        # No TV after all. Big Picture stays closed: the desk is where the
+        # player is, and the press is done with. Pressing again tries again.
         return False
 
     def wake_screen(self):
@@ -895,6 +932,19 @@ class Session:
             return False
         return any(line.startswith("SINK ") for line in out.splitlines())
 
+    def last_error(self):
+        """The launcher's own last complaint in the session log, if any: the
+        line that says why a session never came up."""
+        try:
+            with open(self.log_path, errors="replace") as fh:
+                lines = [line.strip() for line in fh if line.strip()]
+        except OSError:
+            return ""
+        for line in reversed(lines):
+            if line.startswith("cachy-console: "):
+                return line[len("cachy-console: "):]
+        return ""
+
     def running(self):
         # Live nested compositor is gamescope-wl. Polling reaps a zombie so a
         # dead session cannot pin us in GAME forever.
@@ -915,6 +965,14 @@ class Session:
         if not self.display:
             log("no display saved; not starting.")
             return False
+        # The last session's log is kept beside this one: a start that fails
+        # is usually retried at once, and the retry used to overwrite the only
+        # record of why the first one failed.
+        try:
+            if os.path.exists(self.log_path):
+                os.replace(self.log_path, self.log_path + ".1")
+        except OSError:
+            pass
         try:
             out = open(self.log_path, "w")
         except OSError as exc:
@@ -1415,6 +1473,45 @@ def running_games(xprop):
     return [(appid, name or f"App {appid}") for appid, name in games.items()]
 
 
+class ClosedGames:
+    """Which Steam games closed on the desktop since the last look, by their
+    windows. Some games start in whatever input they were last played with, and
+    one played with a controller on the desktop comes back with controller
+    prompts next time; the compat helper puts their keyboard mode back once the
+    game has gone (it waits for that, since the game saves as it exits)."""
+
+    def __init__(self, on_closed):
+        self.open = set()
+        self.on_closed = on_closed
+
+    def tick(self, games):
+        now = {appid for appid, _ in games}
+        for appid in sorted(self.open - now):
+            self.on_closed(appid)
+        self.open = now
+
+    def forget(self):
+        # A session took over: games closing now close inside it, and the
+        # session's own end puts the keyboard mode back.
+        self.open = set()
+
+
+def reset_input_mode(appid, config=None, popen=subprocess.Popen):
+    config = read_config() if config is None else config
+    if config.get("GAME_FIXES", "on").lower() in ("off", "no", "0", "false"):
+        return
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cachy-console-compat")
+    helper = here if os.access(here, os.X_OK) else shutil.which("cachy-console-compat")
+    if not helper:
+        return
+    try:
+        popen([helper, "input-mode", "desktop", appid, "--quiet", "--wait", "120"],
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        log(f"could not run {helper}: {exc}")
+
+
 def discover(xprop, bpm_re, interval):
     log("discover mode: no display changes will be made.")
     log("Press the Steam button / open Big Picture and watch the output.")
@@ -1443,6 +1540,42 @@ def discover(xprop, bpm_re, interval):
                 print(f"  {mark} {wid:>11}  {kind:<11} "
                       f"class={cls:<28} name={name!r}")
         time.sleep(interval)
+
+
+def heal_wayland_display(environ=None, runtime=None):
+    """Point WAYLAND_DISPLAY at the live compositor if it names a dead one.
+
+    Everything console mode asks about screens goes through the compositor
+    WAYLAND_DISPLAY names, and the services take it from systemd's user
+    manager -- where a test, a crashed session or a stray import can leave a
+    socket that no longer exists. Then every session saw no screens at all and
+    refused to start on the TV. A name that works is never touched; a dead one
+    is swapped for the one live wayland-* socket. Returns the new name, or "".
+    """
+    environ = os.environ if environ is None else environ
+    name = environ.get("WAYLAND_DISPLAY", "")
+    if not name:
+        return ""
+    runtime = runtime or environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"
+    path = name if os.path.isabs(name) else os.path.join(runtime, name)
+    if os.path.exists(path):
+        return ""
+    live = []
+    try:
+        for entry in sorted(os.listdir(runtime)):
+            if not entry.startswith("wayland-") or entry.endswith(".lock"):
+                continue
+            try:
+                if stat.S_ISSOCK(os.stat(os.path.join(runtime, entry)).st_mode):
+                    live.append(entry)
+            except OSError:
+                pass
+    except OSError:
+        return ""
+    if len(live) != 1:
+        return ""
+    environ["WAYLAND_DISPLAY"] = live[0]
+    return live[0]
 
 
 def main():
@@ -1577,7 +1710,8 @@ def main():
         run_loop(xprop, session, bpm_re, args, stopping, time.sleep, guide=guide,
                  flush_shortcuts=maybe_flush_shortcuts,
                  kernel=KernelModules(busy=lambda: bool(running_games(xprop))),
-                 unlock=WakeUnlock())
+                 unlock=WakeUnlock(),
+                 closed=ClosedGames(reset_input_mode))
     finally:
         guide.close()
     log("stopped.")
@@ -1589,7 +1723,7 @@ IDLE, STARTING, GAME = "idle", "starting", "game"
 
 def run_loop(xprop, session, bpm_re, args, stopping, sleep,
              now=time.monotonic, announce=notify, guide=None,
-             flush_shortcuts=None, kernel=None, unlock=None):
+             flush_shortcuts=None, kernel=None, unlock=None, closed=None):
     """The state machine, kept separate so it can be driven by fakes in tests."""
     state = IDLE
     engage_streak = 0
@@ -1642,7 +1776,9 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             log("the screen was locked on wake -> unlocked it, as it was before sleep.")
         if audio_due and now() >= audio_due[0]:
             audio_due.pop(0)
-            if state != GAME or not hasattr(session, "reroute_audio"):
+            if state == STARTING:
+                pass                    # not up yet: the next try
+            elif state != GAME or not hasattr(session, "reroute_audio"):
                 audio_due = []
             elif session.reroute_audio():
                 log("console audio is back on the saved output after the wake.")
@@ -1690,6 +1826,10 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
             elif now() >= deadline:
                 log(f"gamescope did not appear within {args.start_timeout:.0f}s; "
                     f"see {session.log_path}")
+                why = session.last_error() if hasattr(session, "last_error") else ""
+                if why:
+                    log(f"it said: {why}")
+                    announce("Console mode did not start", why)
                 state = IDLE
                 engage_streak = 0
 
@@ -1699,9 +1839,13 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                 next_scan = now() + 1.0
                 if flush_shortcuts:
                     flush_shortcuts()
+                if closed:
+                    closed.tick(running_games(xprop))
             if scan and session.running():
                 # Started by hand from a terminal, or left over from a restart.
                 log("tracking a gamescope session we did not start.")
+                if closed:
+                    closed.forget()
                 state = GAME
             else:
                 kinds = present_kinds(xprop, bpm_re)
@@ -1783,7 +1927,8 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                         if why:
                             stand_down(
                                 "wake-failed",
-                                f"{why} Big Picture is staying on the desktop.",
+                                f"{why} Staying on the desktop; press the Steam button "
+                                f"twice to try again.",
                                 headline=f"Could not turn on {session.display}")
                         else:
                             stand_down(
@@ -1798,12 +1943,18 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
 
                     starts[:] = [t for t in starts if now() - t < args.start_window]
                     if len(starts) >= args.max_starts:
+                        why = session.last_error() if hasattr(session, "last_error") else ""
                         stand_down("throttled",
                                    f"{len(starts)} sessions started in the last "
-                                   f"{args.start_window:.0f}s; refusing to loop. "
-                                   f"Turn off Steam's 'start in Big Picture' "
-                                   f"setting, then restart this service.",
-                                   headline="Console mode stopped restarting")
+                                   f"{args.start_window:.0f}s, so it is not starting "
+                                   f"another for now"
+                                   + (f". The last one said: {why}" if why else "")
+                                   + f". It tries again once {args.start_window / 60:.0f} "
+                                   f"minutes have passed; the logs are "
+                                   f"{session.log_path} and .1. If Big Picture keeps "
+                                   f"opening by itself, turn off Steam's 'start in "
+                                   f"Big Picture' setting.",
+                                   headline="Console mode stopped retrying")
                         sleep(args.interval * 10)
                         continue
 
@@ -1815,8 +1966,15 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                         f" on {session.display}.")
                     starts.append(now())
                     if session.start():
+                        if closed:
+                            closed.forget()
                         state = STARTING
                         deadline = now() + args.start_timeout
+                        if session_woke_screen(session):
+                            # A screen just switched on brings its HDMI audio
+                            # back after its picture: put console audio on it
+                            # across the first minute.
+                            audio_due = [now() + d for d in WAKE_AUDIO_RETRIES]
                     else:
                         stand_down("startfail",
                                    "could not start the session; will retry. See "

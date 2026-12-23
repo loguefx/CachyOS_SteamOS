@@ -13,7 +13,10 @@ set -euo pipefail
 
 REPO="${CACHY_CONSOLE_REPO:-https://github.com/loguefx/CachyOS_SteamOS.git}"
 DEST="${CACHY_CONSOLE_SRC:-$HOME/CachyOS_SteamOS}"
-PACMAN_PKGS=(git steam gamescope sdl2 libpulse xorg-xprop tk)
+# The last six: the Game Library and setup windows, box art, a NAS share,
+# Analogue Pocket notifications, and EmuDeck's NAS copies.
+PACMAN_PKGS=(git steam gamescope sdl2 libpulse xorg-xprop tk
+             python-gobject gtk3 python-pillow cifs-utils libnotify rsync)
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'get.sh: %s\n' "$*" >&2; }
@@ -38,7 +41,7 @@ sudo pacman -S --needed "${PACMAN_PKGS[@]}"
 
 # libextest lives on the AUR. Offer it only when an AUR helper is already here;
 # we will not install paru/yay, and we will not add a third-party repo.
-if ldconfig -p 2>/dev/null | grep -q 'libextest\.so'; then
+if grep -q 'libextest\.so' < <(ldconfig -p 2>/dev/null); then
     say "  libextest       yes"
 elif have paru; then
     say

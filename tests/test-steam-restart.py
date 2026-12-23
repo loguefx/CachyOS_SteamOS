@@ -23,6 +23,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 import tempfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -115,7 +116,7 @@ class Run:
     """One `cachy-console restart-steam` in a tree of fakes."""
 
     def __init__(self, root, config="", state=(), files=None, hold_lock=False,
-                 env=None):
+                 env=None, helpers=None, emudeck=False):
         self.root = root
         bindir = os.path.join(root, "bin")
         stubdir = os.path.join(root, "stub")
@@ -133,9 +134,14 @@ class Run:
         write_exe(os.path.join(stubdir, "steam"), STEAM)
         write_exe(os.path.join(stubdir, "pgrep"), PGREP)
         write_exe(os.path.join(stubdir, "systemd-run"), SYSTEMD_RUN)
+        for name, body in (helpers or {}).items():
+            write_exe(os.path.join(bindir, name), body)
 
         with open(os.path.join(cfgdir, "config"), "w") as fh:
             fh.write(config)
+        if emudeck:
+            os.makedirs(os.path.join(root, "config", "EmuDeck"), exist_ok=True)
+            open(os.path.join(root, "config", "EmuDeck", "settings.sh"), "w").close()
         for flag in state:
             open(os.path.join(self.state, flag), "w").close()
         for name, body in (files or {}).items():
@@ -313,6 +319,30 @@ check("a PULSE_PROP of the user's own survives, without the mark",
       own.get("PULSE_PROP"), "media.role=game")
 check("and so does a PIPEWIRE_PROPS of their own",
       own.get("PIPEWIRE_PROPS"), "{ node.latency=256/48000 }")
+
+# EmuDeck's saves go to the NAS (and new ROMs come from it) once a session is
+# over, whichever survivor puts the client back -- detached, so the client is
+# not kept waiting on a NAS.
+EMUDECK_STUB = '#!/bin/bash\necho "$*" >> "$STATE/emudeck"\n'
+
+
+def emudeck_calls(case):
+    for _ in range(50):
+        if case._lines("emudeck"):
+            break
+        time.sleep(0.1)
+    return case._lines("emudeck")
+
+
+on = run(config="EMUDECK=on\n", emudeck=True, helpers={"cachy-console-emudeck": EMUDECK_STUB})
+check("with EmuDeck installed and said yes to, leaving console mode sends the saves to the NAS",
+      emudeck_calls(on), ["after-session"])
+off = run(config="EMUDECK=off\n", emudeck=True, helpers={"cachy-console-emudeck": EMUDECK_STUB})
+time.sleep(0.5)
+check("and with it off nothing is run", off._lines("emudeck"), [])
+gone = run(helpers={"cachy-console-emudeck": EMUDECK_STUB})
+time.sleep(0.5)
+check("nor without EmuDeck installed", gone._lines("emudeck"), [])
 
 # A launch that the dying client swallowed leaves nothing running, which looks
 # exactly like no launch at all, so it is tried again before giving up.

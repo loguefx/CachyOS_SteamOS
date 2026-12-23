@@ -1,0 +1,799 @@
+#!/usr/bin/env python3
+"""EmuDeck in console mode: its emulators in Big Picture, ROMs from a NAS, and
+saves kept on the NAS like a local cloud save.
+
+EmuDeck does the emulator side itself -- it installs the emulators (mostly from
+Flathub), and its Steam ROM Manager puts every emulator and ES-DE in a Steam
+collection called "Emulation" and each system's games in their own. What
+console mode adds is the plumbing around it, all of it off unless EMUDECK=on:
+
+  - Steam ROM Manager only works with Steam closed, and console mode closes
+    Steam for a moment as it starts. In that gap new ROMs are added to Steam,
+    but only when the ROM folders changed since the last time, so an ordinary
+    start never waits on it.
+  - ROMs copied from a NAS folder (EMUDECK_ROMS_FROM) to the PC, so games load
+    from a local disk. One way, NAS to PC, and nothing is ever deleted on
+    either side. Run after a session ends, so it never competes with a game.
+  - Saves (EMUDECK_SAVES_TO) pushed to the NAS when a session ends and pulled
+    back when one starts. The newer copy of each file wins, both ways, and a
+    file either side replaces is kept in a dated history folder first.
+
+Nothing here downloads or installs EmuDeck: `install` sets up Flathub for the
+user and opens EmuDeck's own Linux installer page.
+
+    cachy-console-emudeck status [--json]      what is set up, and what is not
+    cachy-console-emudeck install              Flathub, then EmuDeck's installer page
+    cachy-console-emudeck update-games         Steam ROM Manager `add` (Steam must be closed)
+        [--force] [--timeout SECONDS]
+    cachy-console-emudeck sync-roms            copy new ROMs from EMUDECK_ROMS_FROM
+    cachy-console-emudeck pull-saves           newer saves from the NAS onto the PC
+    cachy-console-emudeck push-saves           saves from the PC onto the NAS
+    cachy-console-emudeck restore-saves STAMP  put back the saves a history folder holds
+    cachy-console-emudeck history              the dated save history folders
+    cachy-console-emudeck name-emulators       ES-DE's Emulators list: each with its consoles
+    cachy-console-emudeck before-session       pull-saves, update-games, name-emulators, emulator
+                                               update popups off (console mode runs it)
+    cachy-console-emudeck after-session        push-saves, then sync-roms (console mode runs it)
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+CONFIG_PATH = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                           NAME, "config")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                         NAME)
+EMUDECK_DIR = os.path.join(HOME, ".config", "EmuDeck")
+EMUDECK_SETTINGS = os.path.join(EMUDECK_DIR, "settings.sh")
+ESDE_APPIMAGE = os.path.join(HOME, "Applications", "ES-DE.AppImage")
+EMUDECK_INSTALL_PAGE = "https://emudeck.github.io/how-to-install-emudeck/linux"
+FLATHUB = "https://dl.flathub.org/repo/flathub.flatpakrepo"
+ROMS_STAMP = os.path.join(STATE_DIR, "emudeck-roms.sha1")
+# Saves are tiny next to ROMs; a NAS that takes longer than this to answer is
+# asleep or gone, and the session must not wait on it.
+SAVES_TIMEOUT = 90
+SRM_TIMEOUT = 180
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(f"{NAME}-emudeck: {msg}", file=sys.stderr, flush=True)
+
+
+def read_config():
+    """cachy-console's config, KEY=value, parsed rather than sourced."""
+    out = {}
+    try:
+        with open(CONFIG_PATH) as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    key, _, value = line.partition("=")
+                    out[key.strip()] = value.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def is_on(value, default=False):
+    if value is None or value == "":
+        return default
+    return str(value).strip().lower() in ("on", "yes", "1", "true")
+
+
+def _expand(value):
+    value = value.strip().strip('"').strip("'")
+    value = value.replace("${HOME}", HOME).replace("$HOME", HOME)
+    if value == "~" or value.startswith("~/"):
+        value = HOME + value[1:]
+    return value
+
+
+def emudeck_paths(settings=None):
+    """EmuDeck's folders from its settings.sh, with its own defaults.
+
+    settings.sh is shell, but only ever plain assignments; it is read, never
+    run, so a stray line in it cannot run anything here."""
+    paths = {"emulationPath": os.path.join(HOME, "Emulation")}
+    try:
+        with open(settings or EMUDECK_SETTINGS, errors="replace") as fh:
+            for line in fh:
+                m = re.match(r"\s*(?:export\s+)?(emulationPath|romsPath|toolsPath|savesPath)"
+                             r"\s*=\s*(.+?)\s*$", line)
+                if m:
+                    paths[m.group(1)] = _expand(m.group(2))
+    except OSError:
+        pass
+    base = paths["emulationPath"]
+    paths.setdefault("romsPath", os.path.join(base, "roms"))
+    paths.setdefault("toolsPath", os.path.join(base, "tools"))
+    paths.setdefault("savesPath", os.path.join(base, "saves"))
+    paths["srm"] = os.path.join(paths["toolsPath"], "Steam-ROM-Manager.AppImage")
+    paths["launchers"] = os.path.join(paths["toolsPath"], "launchers")
+    return paths
+
+
+def flathub_ready():
+    if not shutil.which("flatpak"):
+        return False
+    try:
+        out = subprocess.run(["flatpak", "remotes", "--columns=name"], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(line.strip() == "flathub" for line in out.splitlines())
+
+
+def steam_running():
+    try:
+        return subprocess.run(["pgrep", "-x", "steam"], capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+def game_running():
+    try:
+        return subprocess.run(["pgrep", "-f", "SteamLaunch AppId=[0-9]"],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
+# ---- ROM changes ----------------------------------------------------------
+
+def roms_signature(roms):
+    """A fingerprint of every file under the ROM folders: name, size and time.
+
+    Followed through symlinks, since EmuDeck links ROM folders to an SD card or
+    a second disk, but each real folder is walked once, so a link loop ends."""
+    digest = hashlib.sha1()
+    seen = set()
+    for root, dirs, files in os.walk(roms, followlinks=True):
+        real = os.path.realpath(root)
+        if real in seen:
+            dirs[:] = []
+            continue
+        seen.add(real)
+        dirs.sort()
+        for name in sorted(files):
+            path = os.path.join(root, name)
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            rel = os.path.relpath(path, roms)
+            digest.update(f"{rel}\0{st.st_size}\0{int(st.st_mtime)}\n".encode())
+    return digest.hexdigest()
+
+
+def roms_changed(roms, stamp=None):
+    stamp = stamp or ROMS_STAMP
+    try:
+        with open(stamp) as fh:
+            return fh.read().strip() != roms_signature(roms)
+    except OSError:
+        return True
+
+
+def write_stamp(roms, stamp=None):
+    stamp = stamp or ROMS_STAMP
+    os.makedirs(os.path.dirname(stamp), exist_ok=True)
+    tmp = stamp + ".new"
+    with open(tmp, "w") as fh:
+        fh.write(roms_signature(roms) + "\n")
+    os.replace(tmp, stamp)
+
+
+# ---- the Steam side -------------------------------------------------------
+
+COLLECTION = "Emulation"   # what EmuDeck's Steam ROM Manager files emulators under
+COLLECTION_JS = """(() => {
+  const c = (collectionStore.userCollections || []).find(c => c.displayName === %s);
+  return c ? c.allApps.length : -1;
+})()"""
+
+
+def collection_size(wait=2):
+    """How many apps are in Steam's "Emulation" collection: -1 if there is no
+    such collection, None if Steam's interface could not be reached (Steam
+    closed, or its DevTools port off -- console mode turns it on)."""
+    pads_path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-pads")
+    if not os.path.isfile(pads_path):
+        return None
+    try:
+        import importlib.machinery
+        import importlib.util
+        loader = importlib.machinery.SourceFileLoader("ccpads", pads_path)
+        pads = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccpads", loader))
+        loader.exec_module(pads)
+        page = pads.connect(wait)
+        if page is None:
+            return None
+        try:
+            return int(page.evaluate(COLLECTION_JS % json.dumps(COLLECTION)))
+        finally:
+            page.close()
+    except Exception:  # noqa: BLE001 -- a status line must never take status down
+        return None
+
+
+# ---- commands -------------------------------------------------------------
+
+def collect_status():
+    cfg = read_config()
+    paths = emudeck_paths()
+    launchers = []
+    if os.path.isdir(paths["launchers"]):
+        launchers = sorted(f[:-3] for f in os.listdir(paths["launchers"]) if f.endswith(".sh"))
+    roms_from = cfg.get("EMUDECK_ROMS_FROM", "")
+    saves_to = cfg.get("EMUDECK_SAVES_TO", "")
+    return {
+        "enabled": is_on(cfg.get("EMUDECK"), default=True),
+        "update_games": is_on(cfg.get("EMUDECK_UPDATE_GAMES"), default=True),
+        "flatpak": bool(shutil.which("flatpak")),
+        "flathub": flathub_ready(),
+        "installed": os.path.isfile(EMUDECK_SETTINGS),
+        "paths": paths,
+        "srm": os.path.isfile(paths["srm"]),
+        "esde": os.path.isfile(ESDE_APPIMAGE),
+        "emulators": launchers,
+        "roms_from": roms_from,
+        "roms_from_ok": bool(roms_from) and os.path.isdir(roms_from),
+        "saves_to": saves_to,
+        "saves_to_ok": bool(saves_to) and os.path.isdir(saves_to),
+        "collection": collection_size() if steam_running() else None,
+    }
+
+
+def cmd_status(args):
+    st = collect_status()
+    if args.json:
+        print(json.dumps(st))
+        return 0
+
+    def row(label, value):
+        say(f"  {label:<26} {value}")
+
+    row("EmuDeck in console mode", "on" if st["enabled"] else
+        "off (turn on in Cachy Console settings -> Emulators)")
+    row("Flatpak", "installed" if st["flatpak"] else "MISSING: sudo pacman -S flatpak")
+    row("Flathub", "added" if st["flathub"] else f"missing: {NAME} emudeck install")
+    row("EmuDeck", "installed" if st["installed"] else f"not installed: {NAME} emudeck install")
+    if st["installed"]:
+        row("Emulation folder", st["paths"]["emulationPath"])
+        row("Steam ROM Manager", "installed" if st["srm"] else "missing (re-run EmuDeck)")
+        row("ES-DE", "installed" if st["esde"] else "not installed")
+        row("emulators", ", ".join(st["emulators"]) or "none yet")
+        size = st["collection"]
+        if size is None:
+            row(f'"{COLLECTION}" collection', "Steam is not running (or its DevTools port is off)")
+        elif size < 0:
+            row(f'"{COLLECTION}" collection', "not in Steam yet: run Steam ROM Manager from EmuDeck")
+        else:
+            row(f'"{COLLECTION}" collection', f"{size} app(s) in Big Picture's Collections tab")
+        row("new ROMs added to Steam", "when console mode starts" if st["update_games"]
+            else "off")
+    if st["roms_from"]:
+        row("ROMs copied from", st["roms_from"] + ("" if st["roms_from_ok"]
+                                                  else "  (NOT REACHABLE -- is the NAS mounted?)"))
+    else:
+        row("ROMs copied from", "nowhere (EMUDECK_ROMS_FROM is empty)")
+    if st["saves_to"]:
+        row("saves kept on", st["saves_to"] + ("" if st["saves_to_ok"]
+                                              else "  (NOT REACHABLE -- is the NAS mounted?)"))
+    else:
+        row("saves kept on", "this PC only (EMUDECK_SAVES_TO is empty)")
+    return 0
+
+
+def cmd_install(args):
+    if not shutil.which("flatpak"):
+        say("EmuDeck installs most emulators from Flathub, which needs Flatpak. Install it with:")
+        say("  sudo pacman -S flatpak")
+        say(f"then run {NAME} emudeck install again.")
+        return 1
+    if not flathub_ready():
+        say("Adding Flathub for this user…")
+        res = subprocess.run(["flatpak", "remote-add", "--user", "--if-not-exists",
+                              "flathub", FLATHUB])
+        if res.returncode != 0:
+            warn("could not add Flathub")
+            return 1
+    say("Flathub is ready.")
+    if os.path.isfile(EMUDECK_SETTINGS):
+        say("EmuDeck is already installed. Run it from the app menu to add emulators.")
+    else:
+        say("Opening EmuDeck's Linux install page. Download its installer there and run it;")
+        say("it sets up the emulators, ~/Emulation and Steam ROM Manager.")
+        if shutil.which("xdg-open"):
+            subprocess.Popen(["xdg-open", EMUDECK_INSTALL_PAGE], stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+        else:
+            say(f"  {EMUDECK_INSTALL_PAGE}")
+    say(f"Then turn it on in Cachy Console settings -> Emulators, or: EMUDECK=on in {CONFIG_PATH}")
+    return 0
+
+
+def cmd_update_games(args):
+    """Steam ROM Manager's `add`, for the gap between two Steam clients."""
+    paths = emudeck_paths()
+    if not os.path.isfile(paths["srm"]):
+        say("Steam ROM Manager is not installed (EmuDeck installs it); nothing to add.")
+        return 0
+    if steam_running():
+        warn("Steam is running; Steam ROM Manager only works with Steam closed.")
+        return 1
+    if not args.force and not roms_changed(paths["romsPath"]):
+        say("No new ROMs since the last time.")
+        return 0
+    say("Adding new ROMs to Steam (Steam ROM Manager)…")
+    try:
+        res = subprocess.run([paths["srm"], "add"], stdin=subprocess.DEVNULL,
+                             timeout=args.timeout)
+    except subprocess.TimeoutExpired:
+        warn(f"Steam ROM Manager took longer than {args.timeout}s; carrying on without it.")
+        return 1
+    except OSError as exc:
+        warn(f"could not run Steam ROM Manager: {exc}")
+        return 1
+    if res.returncode != 0:
+        warn(f"Steam ROM Manager failed (exit {res.returncode}).")
+        return 1
+    write_stamp(paths["romsPath"])
+    say("Done.")
+    return 0
+
+
+def _rsync(argv, timeout=None):
+    if not shutil.which("rsync"):
+        warn("rsync is not installed")
+        return 1
+    prefix = []
+    # Copies run at the lowest disk and CPU priority, so a game or the desk
+    # never notices them.
+    if shutil.which("ionice"):
+        prefix += ["ionice", "-c", "3"]
+    if shutil.which("nice"):
+        prefix += ["nice", "-n", "19"]
+    try:
+        return subprocess.run(prefix + ["rsync", *argv], stdin=subprocess.DEVNULL,
+                              timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        warn(f"the copy took longer than {timeout}s and was stopped")
+        return 1
+    except OSError as exc:
+        warn(f"could not run rsync: {exc}")
+        return 1
+
+
+def _linked_dirs(dest):
+    """Paths, relative to dest, of the links to folders inside it -- not
+    looking inside those links, since each is handled on its own."""
+    found = []
+    for root, dirs, _ in os.walk(dest):
+        for name in list(dirs):
+            path = os.path.join(root, name)
+            if os.path.islink(path):
+                dirs.remove(name)
+                if os.path.isdir(path):
+                    found.append(os.path.relpath(path, dest))
+    return sorted(found)
+
+
+def _rsync_into(src, dest, flags, backup_dir, timeout=None, depth=0):
+    """rsync src into dest, writing *through* the links to folders dest holds.
+
+    EmuDeck's saves folder is mostly links into each emulator's own folder,
+    and rsync refuses to write through a linked folder on the receiving side
+    (a safety check since 3.4, even with --keep-dirlinks). So the links are
+    left out of the main copy and each gets its own copy into the folder it
+    points to, with its replaced files kept under the same place in the
+    history folder."""
+    links = _linked_dirs(dest) if os.path.isdir(dest) else []
+    excludes = [f"--exclude=/{rel}/" for rel in links] + [f"--exclude=/{rel}" for rel in links]
+    code = _rsync([*flags, "--backup", f"--backup-dir={backup_dir}", *excludes,
+                   src.rstrip("/") + "/", dest.rstrip("/") + "/"], timeout=timeout)
+    for rel in links:
+        sub = os.path.join(src, rel)
+        if depth < 8 and os.path.isdir(sub):
+            code |= _rsync_into(sub, os.path.realpath(os.path.join(dest, rel)), flags,
+                                os.path.join(backup_dir, rel), timeout, depth + 1)
+    return code
+
+
+def _folder(cfg_key, label):
+    value = read_config().get(cfg_key, "")
+    if not value:
+        say(f"{cfg_key} is not set, so there is no {label} to use.")
+        return None
+    value = _expand(value)
+    if not os.path.isdir(value):
+        warn(f"{value} is not reachable -- is the NAS on and mounted?")
+        return None
+    return value
+
+
+def cmd_sync_roms(args):
+    source = _folder("EMUDECK_ROMS_FROM", "NAS ROM folder")
+    if not source:
+        return 0 if not read_config().get("EMUDECK_ROMS_FROM") else 1
+    roms = emudeck_paths()["romsPath"]
+    os.makedirs(roms, exist_ok=True)
+    say(f"Copying new ROMs from {source} to {roms}…")
+    # One way and additive: --ignore-existing never touches a ROM already
+    # here, and with no --delete nothing on the PC goes because the NAS lost
+    # it. -L copies what a NAS-side link points to, not the link.
+    code = _rsync(["-rtL", "--ignore-existing", "--partial", "--human-readable",
+                   "--info=stats1", source.rstrip("/") + "/", roms.rstrip("/") + "/"])
+    if code == 0:
+        say("ROMs are up to date; console mode adds the new ones to Steam next time it starts.")
+    return code
+
+
+def _save_dirs():
+    dest = _folder("EMUDECK_SAVES_TO", "NAS save folder")
+    if not dest:
+        return None, None
+    return emudeck_paths()["savesPath"], dest
+
+
+def _stamp():
+    return time.strftime("%Y-%m-%d_%H%M%S")
+
+
+def cmd_push_saves(args):
+    saves, dest = _save_dirs()
+    if not saves:
+        return 0 if not read_config().get("EMUDECK_SAVES_TO") else 1
+    if not os.path.isdir(saves):
+        say(f"No saves yet ({saves} does not exist).")
+        return 0
+    current = os.path.join(dest, "current")
+    history = os.path.join(dest, "history", _stamp())
+    os.makedirs(current, exist_ok=True)
+    say(f"Saving to the NAS: {saves} -> {current}")
+    # --update: a newer save on the NAS (played on another machine) is never
+    # overwritten by an older one here. --backup-dir: whatever this does
+    # replace on the NAS is moved into a dated history folder first. -L: the
+    # files EmuDeck links into its saves folder, not the links.
+    code = _rsync(["-rtL", "--update", "--backup", f"--backup-dir={history}",
+                   "--info=stats1", saves.rstrip("/") + "/", current + "/"],
+                  timeout=args.timeout)
+    if code == 0:
+        say("Saves are on the NAS.")
+    return code
+
+
+def cmd_pull_saves(args):
+    saves, dest = _save_dirs()
+    if not saves:
+        return 0 if not read_config().get("EMUDECK_SAVES_TO") else 1
+    current = os.path.join(dest, "current")
+    if not os.path.isdir(current):
+        say("Nothing on the NAS yet; the first session's saves will go there.")
+        return 0
+    if game_running():
+        warn("a game is running; saves are only pulled with no game open.")
+        return 1
+    os.makedirs(saves, exist_ok=True)
+    history = os.path.join(STATE_DIR, "save-history", _stamp())
+    say(f"Getting newer saves from the NAS: {current} -> {saves}")
+    # Into the real folders behind EmuDeck's links. A local file replaced by a
+    # newer NAS copy is kept in ~/.local/state/cachy-console/save-history first.
+    code = _rsync_into(current, saves, ["-rt", "--update", "--info=stats1"], history,
+                       timeout=args.timeout)
+    if code == 0:
+        say("Saves are up to date.")
+    return code
+
+
+def _history_dirs():
+    out = []
+    dest = read_config().get("EMUDECK_SAVES_TO", "")
+    if dest:
+        nas = os.path.join(_expand(dest), "history")
+        if os.path.isdir(nas):
+            out += [(d, "NAS", os.path.join(nas, d)) for d in os.listdir(nas)]
+    local = os.path.join(STATE_DIR, "save-history")
+    if os.path.isdir(local):
+        out += [(d, "PC", os.path.join(local, d)) for d in os.listdir(local)]
+    return sorted(out, reverse=True)
+
+
+def cmd_history(args):
+    dirs = _history_dirs()
+    if not dirs:
+        say("No save history yet.")
+        return 0
+    say("Saves replaced by a newer copy, newest first (put back with restore-saves STAMP):")
+    for stamp, where, _ in dirs:
+        say(f"  {stamp}  ({where})")
+    return 0
+
+
+def cmd_restore_saves(args):
+    if game_running():
+        warn("close the game first; saves are only restored with no game open.")
+        return 1
+    match = [(s, w, p) for s, w, p in _history_dirs() if s == args.stamp]
+    if not match:
+        warn(f"no save history called {args.stamp} (see: {NAME} emudeck history)")
+        return 1
+    saves = emudeck_paths()["savesPath"]
+    keep = os.path.join(STATE_DIR, "save-history", _stamp() + "-before-restore")
+    code = 0
+    for _, where, path in match:
+        say(f"Restoring saves from {where} history {args.stamp}…")
+        code = code or _rsync_into(path, saves, ["-rt"], keep)
+    if code == 0:
+        say("Restored. The saves they replaced are kept too, in case: " + keep)
+    return code
+
+
+# ---- ES-DE's Emulators list -------------------------------------------------------
+# ES-DE lists EmuDeck's emulator launchers by file name (dolphin-emu, azahar…),
+# which says nothing about what each one plays. Its gamelist gives each a
+# name: the emulator, then its consoles. A name someone typed in ES-DE is kept.
+
+ESDE_EMULATORS = {
+    "azahar": ("Azahar", "Nintendo 3DS"),
+    "citra": ("Citra", "Nintendo 3DS"),
+    "lime3ds": ("Lime3DS", "Nintendo 3DS"),
+    "cemu": ("Cemu", "Wii U"),
+    "dolphin-emu": ("Dolphin", "GameCube & Wii"),
+    "primehack": ("PrimeHack", "Metroid Prime Trilogy, Wii"),
+    "duckstation": ("DuckStation", "PlayStation"),
+    "pcsx2-qt": ("PCSX2", "PlayStation 2"),
+    "rpcs3": ("RPCS3", "PlayStation 3"),
+    "shadps4": ("shadPS4", "PlayStation 4"),
+    "ppsspp": ("PPSSPP", "PSP"),
+    "vita3k": ("Vita3K", "PS Vita"),
+    "melonds": ("melonDS", "Nintendo DS"),
+    "ryujinx": ("Ryujinx", "Nintendo Switch"),
+    "retroarch": ("RetroArch", "NES, SNES, N64, Game Boy, Genesis & more"),
+    "xemu-emu": ("xemu", "Xbox"),
+    "xenia-emu": ("Xenia", "Xbox 360"),
+    "xenia": ("Xenia Canary", "Xbox 360, through Proton"),
+    "model-2-emulator": ("Model 2 Emulator", "Sega Model 2 arcade"),
+    "supermodel": ("Supermodel", "Sega Model 3 arcade"),
+    "scummvm": ("ScummVM", "point-and-click adventures"),
+}
+
+
+def esde_home():
+    return os.path.join(HOME, "ES-DE")
+
+
+def esde_running(proc="/proc"):
+    """ES-DE runs as "es-de", under the AppImage's own "ES-DE.AppImage"."""
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return False
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "comm")) as fh:
+                if fh.read().strip() in ("es-de", "ES-DE.AppImage"):
+                    return True
+        except OSError:
+            continue
+    return False
+
+
+# Cachy Console's own entry in the same list: the Controllers screen, there
+# with or without a NAS library.
+ESDE_CONTROLLERS_STEM = "cachy-console-controllers"
+ESDE_CONTROLLERS_TITLE = "⚙ Controllers & players"
+
+
+def controllers_script():
+    games = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-games")
+    return ("#!/bin/sh\n# Cachy Console: who is which player, and button layouts.\n"
+            f"exec {shlex.quote(games)} controllers\n")
+
+
+def add_controllers_entry(folder):
+    """The Controllers screen as an entry in ES-DE's Emulators list."""
+    if not os.path.isdir(folder):
+        return False
+    path = os.path.join(folder, f"{ESDE_CONTROLLERS_STEM}.sh")
+    body = controllers_script()
+    try:
+        with open(path) as fh:
+            if fh.read() == body:
+                return False
+    except OSError:
+        pass
+    with open(path, "w") as fh:
+        fh.write(body)
+    os.chmod(path, 0o755)
+    return True
+
+
+def emulator_title(stem):
+    if stem == ESDE_CONTROLLERS_STEM:
+        return ESDE_CONTROLLERS_TITLE
+    if stem in ESDE_EMULATORS:
+        emu, consoles = ESDE_EMULATORS[stem]
+        return f"{emu} ({consoles})"
+    return None
+
+
+def name_esde_emulators(roms=None, gamelists=None, check_running=True):
+    """Give each launcher in ES-DE's Emulators system a name with its consoles.
+    Returns the names changed; nothing is written while ES-DE runs (it writes
+    its gamelists as it closes, and would put the old names back)."""
+    import xml.etree.ElementTree as ET
+    if roms is None:
+        roms = emudeck_paths().get("romsPath") or os.path.join(HOME, "Emulation", "roms")
+    folder = os.path.join(roms, "emulators")
+    gamelists = gamelists or os.path.join(esde_home(), "gamelists")
+    if check_running and esde_running():
+        return []
+    add_controllers_entry(folder)
+    try:
+        stems = sorted(n[:-3] for n in os.listdir(folder) if n.endswith(".sh"))
+    except OSError:
+        return []
+    if check_running and esde_running():
+        return []
+    path = os.path.join(gamelists, "emulators", "gamelist.xml")
+    try:
+        tree = ET.parse(path)
+        root = tree.getroot()
+    except (OSError, ET.ParseError):
+        root = ET.Element("gameList")
+        tree = ET.ElementTree(root)
+    games = {}
+    for game in root.findall("game"):
+        games[(game.findtext("path") or "").lstrip("./")] = game
+    ours = {emulator_title(s) for s in ESDE_EMULATORS} | {ESDE_CONTROLLERS_TITLE}
+    changed = []
+    for stem in stems:
+        title = emulator_title(stem)
+        if not title:
+            continue
+        game = games.get(f"{stem}.sh")
+        if game is None:
+            game = ET.SubElement(root, "game")
+            ET.SubElement(game, "path").text = f"./{stem}.sh"
+        name = game.find("name")
+        if name is None:
+            name = ET.SubElement(game, "name")
+        # Only ES-DE's own default (the file name) or a name of ours is replaced.
+        if (name.text or "").strip() not in ("", stem, *ours) or name.text == title:
+            continue
+        name.text = title
+        changed.append(title)
+    if changed:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        ET.indent(tree, "\t")
+        tmp = path + ".tmp"
+        tree.write(tmp, encoding="utf-8", xml_declaration=True)
+        os.replace(tmp, path)
+    return changed
+
+
+def cmd_name_emulators(args):
+    if esde_running():
+        warn("ES-DE is open; close it first (it would put the old names back as it closes)")
+        return 1
+    changed = name_esde_emulators(check_running=False)
+    say(f"Named {len(changed)} emulators in ES-DE" + (":" if changed else "."))
+    for title in changed:
+        say(f"  {title}")
+    return 0
+
+
+def cmd_before_session(args):
+    """In the gap between the desktop client and console mode's: no Steam, no
+    game. Saves first, so a game launched straight away has the newest."""
+    cfg = read_config()
+    if not is_on(cfg.get("EMUDECK"), default=True) or not os.path.isfile(EMUDECK_SETTINGS):
+        return 0
+    code = 0
+    if cfg.get("EMUDECK_SAVES_TO"):
+        code |= cmd_pull_saves(argparse.Namespace(timeout=SAVES_TIMEOUT))
+    if is_on(cfg.get("EMUDECK_UPDATE_GAMES"), default=True):
+        code |= cmd_update_games(argparse.Namespace(force=False, timeout=SRM_TIMEOUT))
+    if is_on(cfg.get("EMULATOR_UPDATES"), default=True):
+        # No download here (that's the timer's job, in the background): only
+        # the emulators' own update popups off, and Eden's NAS update folders.
+        try:
+            emus = load_tool("emulators")
+            emus.quiet()
+            emus.switch_content()
+        except Exception as exc:  # noqa: BLE001 -- not worth a session
+            warn(f"emulator update popups left as they were: {exc}")
+    try:
+        name_esde_emulators()
+    except Exception as exc:  # noqa: BLE001 -- a name is not worth a session
+        warn(f"ES-DE emulator names not written: {exc}")
+    if (cfg.get("EMUDECK_AUTOMAP") or "off").strip().lower() != "emudeck":
+        try:
+            moved = load_tool("controllers").hand_over_automap()
+            if moved:
+                say("EmuDeck's AutoMap is off for " + ", ".join(moved) + "; their buttons "
+                    "are kept as the \"EmuDeck automatic\" layout.")
+        except Exception as exc:  # noqa: BLE001 -- buttons are not worth a session
+            warn(f"AutoMap left as it was: {exc}")
+    return code
+
+
+def load_tool(name):
+    """Another of Cachy Console's tools, from beside this one, as a module."""
+    import importlib.machinery
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-{name}")
+    loader = importlib.machinery.SourceFileLoader(f"cc_{name}", path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(f"cc_{name}", loader))
+    loader.exec_module(mod)
+    return mod
+
+
+def cmd_after_session(args):
+    """After a session, in the background. Both cachy-console's exit and the
+    watcher can end a session, so a lock keeps it to one run at a time."""
+    cfg = read_config()
+    if not is_on(cfg.get("EMUDECK"), default=True) or not os.path.isfile(EMUDECK_SETTINGS):
+        return 0
+    os.makedirs(STATE_DIR, exist_ok=True)
+    lock = open(os.path.join(STATE_DIR, "emudeck-after-session.lock"), "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        say("Already saving and copying from another exit; leaving it to that one.")
+        return 0
+    code = 0
+    if cfg.get("EMUDECK_SAVES_TO"):
+        code |= cmd_push_saves(argparse.Namespace(timeout=None))
+    if cfg.get("EMUDECK_ROMS_FROM"):
+        code |= cmd_sync_roms(args)
+    return code
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=f"{NAME}-emudeck")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    sub.add_parser("install").set_defaults(func=cmd_install)
+    p = sub.add_parser("update-games")
+    p.add_argument("--force", action="store_true")
+    p.add_argument("--timeout", type=float, default=SRM_TIMEOUT)
+    p.set_defaults(func=cmd_update_games)
+    sub.add_parser("sync-roms").set_defaults(func=cmd_sync_roms)
+    for name, func in (("push-saves", cmd_push_saves), ("pull-saves", cmd_pull_saves)):
+        p = sub.add_parser(name)
+        p.add_argument("--timeout", type=float, default=SAVES_TIMEOUT)
+        p.set_defaults(func=func)
+    sub.add_parser("history").set_defaults(func=cmd_history)
+    p = sub.add_parser("restore-saves")
+    p.add_argument("stamp")
+    p.set_defaults(func=cmd_restore_saves)
+    sub.add_parser("name-emulators").set_defaults(func=cmd_name_emulators)
+    sub.add_parser("before-session").set_defaults(func=cmd_before_session)
+    sub.add_parser("after-session").set_defaults(func=cmd_after_session)
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        args = ap.parse_args(["status"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

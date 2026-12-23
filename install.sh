@@ -11,8 +11,12 @@
 #   ./install.sh --no-setup      skip the interactive display picker
 #   ./install.sh --update        what `cachy-console update` runs: no questions,
 #                                nothing needing sudo, services restarted
+#   ./install.sh --games-only    a second device (a Steam Deck): the Game Library
+#                                and saves only, nothing needing sudo; the default
+#                                on SteamOS (--full for everything there)
 set -euo pipefail
 
+USER="${USER:-$(id -un 2>/dev/null || true)}"
 SRC="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${XDG_BIN_HOME:-$HOME/.local/bin}"
 UNIT_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/systemd/user"
@@ -21,6 +25,7 @@ APP_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
 WITH_SERVICES=1
 WITH_SETUP=1
 UPDATING=0
+GAMES_ONLY=auto
 
 say() { printf '%s\n' "$*"; }
 warn() { printf 'install: %s\n' "$*" >&2; }
@@ -39,53 +44,271 @@ ask() {
     read -rp "$1" reply
 }
 
+# Asked with EmuDeck: Cachy Console keeps its emulators up to date (the
+# cachy-console-emulators timer). With no terminal to ask in, the answer is
+# yes: it is the default, and can be switched off in Settings → Emulators.
+ask_emulator_updates() {
+    say "  Cachy Console can keep EmuDeck's emulators up to date for you: checked once"
+    say "  a day, never while one is open, and the version before is kept. Their own"
+    say "  \"new version\" popups are switched off, so none interrupts a game."
+    if [[ -t 0 ]] && (( ! UPDATING )); then
+        ask "  Keep the emulators up to date automatically? [Y/n] "
+    else
+        reply=y
+    fi
+    if [[ "${reply,,}" == n* ]]; then
+        "$BIN_DIR/cachy-console-display" config-set EMULATOR_UPDATES=off >/dev/null || true
+        say "  left to you; switch it on later in Settings → Emulators."
+    else
+        "$BIN_DIR/cachy-console-display" config-set EMULATOR_UPDATES=on >/dev/null || true
+        # Eden is the Switch emulator; EmuDeck no longer installs it itself.
+        "$BIN_DIR/cachy-console-emulators" eden || true
+        "$BIN_DIR/cachy-console-emulators" quiet || true
+        "$BIN_DIR/cachy-console-emulators" switch-content || true
+        say "  on: the first check runs in the background a few minutes from now."
+    fi
+}
+
+EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
+
+# Is there anything here for the Game Library to play with? EmuDeck, or any
+# emulator it knows installed another way (a package, a Flatpak, an AppImage).
+emulators_found() {
+    [[ -f "$EMUDECK_SETTINGS" ]] || "$BIN_DIR/cachy-console-games" emulators-setup --list \
+        >/dev/null 2>&1
+}
+
+install_games_entry() {
+    mkdir -p "$APP_DIR"
+    install -m644 "$SRC/share/applications/cachy-console-games.desktop" "$APP_DIR/"
+    sed -i -E "s#^(Try)?Exec=cachy-console-games#\1Exec=$BIN_DIR/cachy-console-games#" \
+        "$APP_DIR/cachy-console-games.desktop"
+    printf '  %s -> %s\n' "Game Library menu entry" "$APP_DIR"
+}
+
+# The emulators set up with the Game Library: each lists the folder downloaded
+# games go to, and gets its keys, BIOS and firmware. EmuDeck's are asked about,
+# not assumed; with no terminal to ask in, the Game Library asks later.
+setup_emulators() {
+    local firmware=()
+    # RPCS3's firmware installer opens a window, so only with someone there.
+    [[ -t 0 && -n "${DISPLAY:-}${WAYLAND_DISPLAY:-}" ]] && firmware=(--install-firmware)
+    if [[ ! -f "$EMUDECK_SETTINGS" ]]; then
+        emulators_found || return 0
+        say
+        say "== emulators =="
+        "$BIN_DIR/cachy-console-games" emulators-setup "${firmware[@]}" || true
+        return 0
+    fi
+    say
+    say "== EmuDeck =="
+    say "  EmuDeck is installed. Cachy Console can use it: each emulator then lists the"
+    say "  games you download to this PC (~/Emulation/nas-games/<console>), gets its"
+    say "  keys, BIOS and firmware from your NAS, and asks who's playing."
+    if [[ ! -t 0 ]]; then
+        say "  (no terminal to ask in; you're asked when the Game Library opens)"
+        "$BIN_DIR/cachy-console-games" emulators-setup || true
+        return 0
+    fi
+    ask "  Use EmuDeck with Cachy Console? [Y/n] "
+    if [[ "${reply,,}" == n* ]]; then
+        "$BIN_DIR/cachy-console-display" config-set EMUDECK=off >/dev/null || true
+        say "  left alone; switch it on later in Cachy Console → Emulators."
+    else
+        "$BIN_DIR/cachy-console-games" emudeck-integrate "${firmware[@]}" || true
+        ask_emulator_updates
+    fi
+}
+
 while (( $# )); do
     case "$1" in
         --no-services) WITH_SERVICES=0 ;;
         --no-setup)    WITH_SETUP=0 ;;
         --update)      UPDATING=1; WITH_SETUP=0 ;;
-        -h|--help)     sed -n '2,10p' "$0" | sed 's/^# \?//'; exit 0 ;;
+        --games-only)  GAMES_ONLY=1 ;;
+        --full)        GAMES_ONLY=0 ;;
+        -h|--help)     sed -n '2,16p' "$0" | sed 's/^# \?//'; exit 0 ;;
         *)             warn "unknown option: $1"; exit 1 ;;
     esac
     shift
 done
 
+# SteamOS has Game Mode already, and a read-only system: there the Game
+# Library and saves are what is wanted, never console mode's own session.
+OS_RELEASE="${CACHY_OS_RELEASE:-/etc/os-release}"
+os_id=""
+if [[ -r "$OS_RELEASE" ]]; then
+    while IFS='=' read -r key value; do
+        [[ $key == ID ]] && { os_id="${value//\"/}"; break; }
+    done < "$OS_RELEASE"
+fi
+LIB_DIR="$HOME/.local/lib/cachy-console"
+if [[ $GAMES_ONLY == auto ]]; then
+    GAMES_ONLY=0
+    [[ $os_id == steamos ]] && GAMES_ONLY=1
+    # An update keeps whichever kind of install this is.
+    (( UPDATING )) && [[ -e "$LIB_DIR/games-only" ]] && GAMES_ONLY=1
+fi
+
+if (( GAMES_ONLY )); then
+    say "== Cachy Console games, for a second device${os_id:+ ($os_id)} =="
+    say "  The Game Library and saves on your NAS; Steam's own Game Mode stays as it is."
+    say
+    say "== checking what you have =="
+    gaps=()
+    probe() {    # probe <label> <what to install> <test command...>
+        local label=$1 pkg=$2
+        shift 2
+        if "$@" >/dev/null 2>&1; then
+            printf '  %-22s yes\n' "$label"
+        else
+            printf '  %-22s no\n' "$label"
+            gaps+=("$pkg")
+        fi
+    }
+    probe python3 python have python3
+    probe "GTK (Game Library)" python-gobject \
+        python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+    probe "pillow (box art)" python-pillow python3 -c 'import PIL'
+    probe "cifs-utils (NAS)" cifs-utils have mount.cifs
+    probe "libnotify (Pocket)" libnotify have notify-send
+    have python3 || { warn "python3 is needed"; exit 1; }
+    if (( ${#gaps[@]} )); then
+        say "  not found: ${gaps[*]}"
+        if [[ $os_id == steamos ]]; then
+            say "  SteamOS's system is read-only and an update resets it, so nothing is"
+            say "  installed into it here; what works without them still works."
+        else
+            say "  install them with your package manager for everything to work."
+        fi
+    fi
+
+    say
+    say "== installing =="
+    mkdir -p "$BIN_DIR" "$LIB_DIR"
+    for tool in cachy-console-games cachy-console-emudeck cachy-console-shortcut \
+                cachy-console-controllers cachy-console-art cachy-console-pads \
+                cachy-console-achievements cachy-console-emulators \
+                cachy-console-display; do
+        install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
+        printf '  %s -> %s\n' "$tool" "$BIN_DIR"
+    done
+    : > "$LIB_DIR/games-only"
+    ver="$(cat "$SRC/VERSION" 2>/dev/null || echo unknown)"
+    printf '%s\n' "$ver" > "$LIB_DIR/version"
+    printf '%s\n' "$SRC" > "$LIB_DIR/source"
+    install_games_entry
+    ICON_DIR="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
+    install -Dm644 "$SRC/share/icons/cachy-console.svg" "$ICON_DIR/cachy-console.svg"
+    # The Game Library tile goes into the running Steam through its DevTools
+    # port (local only), as console mode does; it opens at Steam's next start.
+    STEAM_DIR="$HOME/.local/share/Steam"
+    if [[ -d "$STEAM_DIR" && ! -e "$STEAM_DIR/.cef-enable-remote-debugging" ]]; then
+        : > "$STEAM_DIR/.cef-enable-remote-debugging"
+        say "  Steam's local DevTools port: on at its next start (for the Game Library tile)"
+    fi
+
+    if (( WITH_SERVICES )); then
+        say
+        say "== services =="
+        mkdir -p "$UNIT_DIR"
+        new_saves=0
+        [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+        new_emus=0
+        [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
+        for unit in cachy-console-pocket.service cachy-console-games-sync.service \
+                    cachy-console-games-sync.timer cachy-console-saves.service \
+                    cachy-console-emulators.service cachy-console-emulators.timer; do
+            install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
+            printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
+        done
+        systemctl --user daemon-reload
+        if (( UPDATING )); then
+            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service
+            (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
+            (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
+        else
+            systemctl --user enable --now cachy-console-pocket.service \
+                cachy-console-games-sync.timer cachy-console-saves.service \
+                cachy-console-emulators.timer
+            say "  enabled: an Analogue Pocket card is synced when it goes in, each save"
+            say "           goes to the NAS once the game wrote it, and saves that could"
+            say "           not reach the NAS are sent every few minutes."
+        fi
+    fi
+
+    (( UPDATING )) || setup_emulators
+    (( UPDATING )) || "$BIN_DIR/cachy-console-games" background >/dev/null 2>&1 || true
+
+    say
+    say "Installed. Next:"
+    say "  cachy-console-games setup                 connect your NAS and add players"
+    say "  cachy-console-games health                is everything OK?"
+    say "  Game Library: in Steam (after its next start) and in the app menu."
+    exit 0
+fi
+
 say "== checking what you have =="
 
-missing=()
-for cmd in steam gamescope python3 pactl xprop; do
-    if have "$cmd"; then
-        printf '  %-12s yes\n' "$cmd"
+missing=()       # packages console mode cannot run without
+features=()      # packages a part of it needs (the Game Library, the NAS…)
+check() {        # check <label> <package> <required|feature> <test command…>
+    local label=$1 pkg=$2 kind=$3
+    shift 3
+    if "$@" >/dev/null 2>&1; then
+        printf '  %-22s yes\n' "$label"
+    elif [[ $kind == required ]]; then
+        printf '  %-22s MISSING\n' "$label"
+        missing+=("$pkg")
     else
-        printf '  %-12s MISSING\n' "$cmd"
-        missing+=("$cmd")
+        printf '  %-22s no\n' "$label"
+        features+=("$pkg")
     fi
-done
-
+}
+check steam steam required have steam
+check gamescope gamescope required have gamescope
+check python3 python required have python3
+check pactl libpulse required have pactl
+check xprop xorg-xprop required have xprop
 # SDL is loaded through ctypes rather than executed, so `have` cannot see it.
-if python3 -c 'import ctypes; ctypes.CDLL("libSDL2-2.0.so.0")' 2>/dev/null; then
-    printf '  %-12s yes\n' "sdl2"
-else
-    printf '  %-12s MISSING\n' "sdl2"
-    missing+=(sdl2)
+check sdl2 sdl2 required python3 -c 'import ctypes; ctypes.CDLL("libSDL2-2.0.so.0")'
+check "GTK (Game Library)" python-gobject feature \
+    python3 -c 'import gi; gi.require_version("Gtk", "3.0"); from gi.repository import Gtk'
+check "gtk3" gtk3 feature python3 -c 'import ctypes; ctypes.CDLL("libgtk-3.so.0")'
+check "pillow (box art)" python-pillow feature python3 -c 'import PIL'
+check "cifs-utils (NAS)" cifs-utils feature have mount.cifs
+check "libnotify (Pocket)" libnotify feature have notify-send
+check "rsync (EmuDeck NAS)" rsync feature have rsync
+
+wanted=("${missing[@]}" "${features[@]}")
+if (( ${#wanted[@]} )); then
+    say
+    (( ${#missing[@]} )) && warn "missing: ${missing[*]}"
+    (( ${#features[@]} )) && say "  for the Game Library, the NAS, box art and the Pocket: ${features[*]}"
+    if have pacman; then
+        ask "  Install them now with sudo pacman? [Y/n] "
+        if [[ "${reply,,}" != n* ]]; then
+            sudo pacman -S --needed "${wanted[@]}" || warn "pacman did not finish"
+            missing=()
+            for pkg in "${wanted[@]}"; do
+                pacman -Q "$pkg" >/dev/null 2>&1 || missing+=("$pkg")
+            done
+        fi
+    else
+        say "  install them with your package manager: ${wanted[*]}"
+    fi
 fi
 
-# Pillow only draws the library tiles, so its absence costs artwork rather
-# than a working install and it never joins the missing list.
-if python3 -c 'import PIL' 2>/dev/null; then
-    printf '  %-12s yes\n' "pillow"
-else
-    printf '  %-12s no (optional: pacman -S python-pillow, for library art)\n' "pillow"
-fi
-
-if (( ${#missing[@]} )); then
+# Only what console mode needs to start stops the install.
+required=()
+for pkg in "${missing[@]}"; do
+    case $pkg in
+        steam|gamescope|python|libpulse|xorg-xprop|sdl2) required+=("$pkg") ;;
+    esac
+done
+if (( ${#required[@]} )); then
     say
-    warn "missing: ${missing[*]}"
-    say "  install them with:"
-    say "    sudo pacman -S --needed gamescope sdl2 libpulse xorg-xprop"
-    say "  Steam comes from the same place if you do not have it:"
-    say "    sudo pacman -S steam"
-    say
+    warn "still missing: ${required[*]}"
     ask "Carry on anyway? [y/N] "
     [[ "${reply,,}" == y* ]] || exit 1
 fi
@@ -98,7 +321,9 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
-            cachy-console-tray cachy-console-guide; do
+            cachy-console-tray cachy-console-guide cachy-console-emudeck \
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done
@@ -159,6 +384,10 @@ install -m644 "$SRC/share/applications/cachy-console-settings.desktop" "$APP_DIR
 # the right-click actions' included.
 sed -i -E "s#^(Try)?Exec=cachy-console#\1Exec=$BIN_DIR/cachy-console#" \
     "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop"
+# The Game Library, wherever there is an emulator to play its games with.
+if emulators_found; then
+    install_games_entry
+fi
 # The old Exit Console Mode entry, from before Power → Switch to Desktop worked.
 rm -f "$APP_DIR/cachy-console-exit.desktop"
 printf '  %s -> %s\n' "desktop entries" "$APP_DIR"
@@ -198,19 +427,43 @@ if (( WITH_SERVICES )); then
     say
     say "== services =="
     mkdir -p "$UNIT_DIR"
-    for unit in cachy-console-watch cachy-console-audio; do
+    # A service new in this version is switched on even in an update.
+    new_pocket=0
+    [[ -e "$UNIT_DIR/cachy-console-pocket.service" ]] || new_pocket=1
+    new_saves=0
+    [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+    for unit in cachy-console-watch cachy-console-audio cachy-console-pocket \
+                cachy-console-saves; do
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
+    done
+    new_sync=0
+    [[ -e "$UNIT_DIR/cachy-console-games-sync.timer" ]] || new_sync=1
+    new_emus=0
+    [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
+    for unit in cachy-console-games-sync.service cachy-console-games-sync.timer \
+                cachy-console-emulators.service cachy-console-emulators.timer; do
+        install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
+        printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
     done
     systemctl --user daemon-reload
     if (( UPDATING )); then
         # An update keeps whatever was chosen: a service someone switched off
         # stays off. Running ones are restarted onto the new code.
-        systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service
+        systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
+            cachy-console-pocket.service cachy-console-saves.service
+        (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
+        (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
+        (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
+        (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
         say "  updated; services left as they were, running ones restarted."
     else
         systemctl --user enable --now cachy-console-watch.service
         systemctl --user enable --now cachy-console-audio.service
+        systemctl --user enable --now cachy-console-pocket.service
+        systemctl --user enable --now cachy-console-saves.service
+        systemctl --user enable --now cachy-console-games-sync.timer
+        systemctl --user enable --now cachy-console-emulators.timer
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi
@@ -333,7 +586,7 @@ fi
 
 # gamescope's --rt flag is silently ignored without this capability, and the
 # difference shows up as stutter under load rather than as an error.
-if have gamescope && ! getcap "$(command -v gamescope)" 2>/dev/null | grep -q cap_sys_nice; then
+if have gamescope && ! grep -q cap_sys_nice < <(getcap "$(command -v gamescope)" 2>/dev/null); then
     say
     say "== realtime scheduling =="
     say "  gamescope can hold its frame pacing under load only with CAP_SYS_NICE."
@@ -353,6 +606,9 @@ if (( WITH_SETUP )); then
     "$BIN_DIR/cachy-console" setup
 fi
 
+# On an update the save timer does this, a few minutes from now.
+(( UPDATING )) || setup_emulators
+
 # Not on an update: tiles someone removed, or declined in the setup guide,
 # must not come back every time a new version is installed.
 if (( ! UPDATING )); then
@@ -363,6 +619,9 @@ if (( ! UPDATING )); then
     "$BIN_DIR/cachy-console-shortcut" --queue-defaults || true
 fi
 
+say
+say "Have a NAS with your games? Connect it in Cachy Console → Emulators → Connect a"
+say "NAS share, then download games from the Game Library tile in Steam."
 say
 say "Installed. Useful commands:"
     say "  cachy-console settings    open Cachy Console (pick or change the display)"

@@ -1,0 +1,3186 @@
+#!/usr/bin/env python3
+"""cachy-console-games: the NAS game library, copies to the PC, and each
+player's saves on the NAS.
+
+Runs in a throwaway home: EmuDeck's launchers are shell scripts that write a
+save file the way an emulator would, the NAS is a folder, and Steam's library
+is a shortcuts.vdf in a fake userdata folder. Nothing touches the real Steam,
+the real EmuDeck or a real NAS.
+"""
+
+import argparse
+import errno
+import contextlib
+import importlib.machinery
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import stat
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+HOME = tempfile.mkdtemp(prefix="cc-games-")
+os.environ["HOME"] = HOME
+os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
+os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
+os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
+os.environ.pop("DISPLAY", None)
+os.environ.pop("WAYLAND_DISPLAY", None)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+TARGET = os.path.join(HERE, "..", "bin", "cachy-console-games")
+loader = importlib.machinery.SourceFileLoader("ccg", TARGET)
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader("ccg", loader))
+loader.exec_module(g)
+g.LIBRARY_LOOK_EVERY = 10 ** 6           # no looks at the NAS behind the tests' backs
+# Never this PC's own Steam: a test that wants one passes a fake.
+g.steam_page = lambda wait=2: None
+
+FAILURES = []
+
+
+def check(label, got, want):
+    ok = got == want
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
+    if not ok:
+        print(f"        got  = {got!r}")
+        print(f"        want = {want!r}")
+        FAILURES.append(label)
+
+
+def write(path, text="x", mode=None):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as fh:
+        fh.write(text)
+    if mode:
+        os.chmod(path, mode)
+
+
+def read(path):
+    with open(path) as fh:
+        return fh.read()
+
+
+def quiet(func, *args, **kw):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+        code = func(*args, **kw)
+    return code, out.getvalue()
+
+
+def set_config(**values):
+    lines = [f"{k}={v}" for k, v in values.items()]
+    write(os.path.join(HOME, ".config", "cachy-console", "config"), "\n".join(lines) + "\n")
+
+
+# ---- a fake EmuDeck -----------------------------------------------------------
+
+EMU = os.path.join(HOME, "Emulation")
+LAUNCHERS = os.path.join(EMU, "tools", "launchers")
+RA_SAVES = os.path.join(HOME, ".var", "app", "org.libretro.RetroArch", "config", "retroarch",
+                        "saves")
+RA_STATES = os.path.join(os.path.dirname(RA_SAVES), "states")
+XEMU = os.path.join(EMU, "storage", "xemu")
+DS_SAVES = os.path.join(EMU, "saves", "duckstation", "saves")
+LOG = os.path.join(HOME, "launch.log")
+
+# Each fake emulator appends $FAKE_PLAY to a save named after the game, as a
+# battery save would be, and logs its command line.
+write(os.path.join(LAUNCHERS, "retroarch.sh"), f"""#!/bin/sh
+echo "retroarch $*" >> "{LOG}"
+rom="$3"; stem=$(basename "${{rom%.*}}")
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{RA_SAVES}/$stem.srm"
+exit 0
+""", 0o755)
+write(os.path.join(LAUNCHERS, "xemu-emu.sh"), f"""#!/bin/sh
+echo "xemu $*" >> "{LOG}"
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{XEMU}/xbox_hdd.qcow2"
+exit 0
+""", 0o755)
+write(os.path.join(LAUNCHERS, "duckstation.sh"), f"""#!/bin/sh
+echo "duckstation $*" >> "{LOG}"
+for a; do rom="$a"; done
+stem=$(basename "${{rom%.*}}")
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{DS_SAVES}/$stem_1.mcd"
+exit 0
+""", 0o755)
+os.makedirs(RA_SAVES)
+os.makedirs(RA_STATES)
+write(os.path.join(XEMU, "xbox_hdd.qcow2"), "blank-hdd\n")
+os.makedirs(DS_SAVES)
+os.makedirs(os.path.join(EMU, "saves", "duckstation", "states"))
+os.makedirs(os.path.join(EMU, "saves", "retroarch"))
+os.symlink(RA_SAVES, os.path.join(EMU, "saves", "retroarch", "saves"))
+os.symlink(RA_STATES, os.path.join(EMU, "saves", "retroarch", "states"))
+os.makedirs(os.path.join(EMU, "saves", "xemu"))
+os.symlink(XEMU, os.path.join(EMU, "saves", "xemu", "saves"))
+write(os.path.join(g.RA_CORES, "snes9x_libretro.so"))
+
+RA = ("-L ${os:win|cores|${os:mac|${racores}|${os:linux|${racores}}}}${/}"
+      "snes9x_libretro.${os:win|dll|${os:mac|dylib|${os:linux|so}}} \"${filePath}\"")
+TEMPLATES = [
+    {"configTitle": "Emulators - Emulators", "romDirectory": "/run/media/x/Emulation/tools/launchers",
+     "executableArgs": "", "parserInputs": {"glob": "${title}@(.sh)"}},
+    {"configTitle": "Nintendo SNES (Super Nintendo) - RetroArch Snes9x", "romDirectory": "",
+     "executable": {"path": "${retroarchpath}"}, "executableArgs": RA,
+     "parserInputs": {"glob": "{snes/**/!(homebrew),snes,snesna/**}/${title}@(.7z|.7Z|.sfc|.SFC|.smc|.SMC|.zip|.ZIP)"}},
+    {"configTitle": "Nintendo Switch - Eden", "romDirectory": "${romsdirglobal}/switch",
+     "executable": {"path": "eden.sh"}, "executableArgs": "vblank_mode=0 %command% -f -g \"${filePath}\"",
+     "parserInputs": {"glob": "**/${title}@(.nsp|.NSP|.xci|.XCI)"}},
+    {"configTitle": "Microsoft Xbox - Xemu", "romDirectory": "${romsdirglobal}/xbox",
+     "executable": {"path": "xemu-emu.sh"}, "executableArgs": " -full-screen -dvd_path \"${filePath}\"",
+     "parserInputs": {"glob": "**/${title}@(.iso|.ISO)"}},
+    {"configTitle": "Sony PlayStation - DuckStation", "romDirectory": "${romsdirglobal}/psx",
+     "executable": {"path": "duckstation.sh"}, "executableArgs": "-batch -fullscreen -nogui \"${filePath}\"",
+     "parserInputs": {"glob": "**/${title}@(.cue|.CUE|.chd|.CHD|.m3u|.M3U|.pbp|.PBP)"}},
+    {"configTitle": "Sony PlayStation 3 - RPCS3 (Extracted ISO/PSN)", "romDirectory": "${romsdirglobal}/ps3",
+     "executable": {"path": "rpcs3.sh"}, "executableArgs": "--no-gui \"${filePath}\"",
+     "parserInputs": {"glob": "**/${title}/PS3_GAME/USRDIR/@(eboot.bin|EBOOT.BIN)"}},
+    {"configTitle": "Nintendo Metroid Prime Trilogy - PrimeHack", "romDirectory": "${romsdirglobal}/primehacks",
+     "executable": {"path": "primehack.sh"},
+     "executableArgs": "vblank_mode=0 %command% run io.github.shiiion.primehack -b -e \"${filePath}\"",
+     "parserInputs": {"glob": "**/${title}@(.iso|.ISO|.rvz|.RVZ)"}},
+]
+write(g.SRM_TEMPLATES, json.dumps(TEMPLATES))
+
+# ---- a fake NAS ---------------------------------------------------------------
+
+NAS = os.path.join(HOME, "nas", "Game_Roms")
+write(os.path.join(NAS, "Nintendo", "SNES", "Super Metroid (Japan, USA) (En,Ja).sfc"), "rom-sm\n")
+write(os.path.join(NAS, "Nintendo", "SNES", "Secret of Mana (USA).sfc"), "rom-som\n")
+write(os.path.join(NAS, "Nintendo", "SNES", "notes.txt"), "not a game\n")
+write(os.path.join(NAS, "Nintendo", "Switch 2", "Zelda.nup"), "unsupported\n")
+gta = os.path.join(NAS, "playstation", "PlayStation 1", "Grand Theft Auto (USA)")
+write(os.path.join(gta, "Grand Theft Auto (USA).cue"),
+      'FILE "Grand Theft Auto (USA) (Track 01).bin" BINARY\n'
+      'FILE "Grand Theft Auto (USA) (Track 02).bin" BINARY\n')
+write(os.path.join(gta, "Grand Theft Auto (USA) (Track 01).bin"), "t1" * 100)
+write(os.path.join(gta, "Grand Theft Auto (USA) (Track 02).bin"), "t2" * 100)
+write(os.path.join(NAS, "playstation", "PlayStation 1", "JoJo (USA)", "JoJo (USA).bin"), "jojo")
+loose = os.path.join(NAS, "playstation", "PlayStation 1")
+write(os.path.join(loose, "Crash (USA).cue"), 'FILE "Crash (USA).bin" BINARY\n')
+write(os.path.join(loose, "Crash (USA).bin"), "crash")
+write(os.path.join(NAS, "playstation bios IMPORTANT", "psx", "scph1001.bin"), "bios")
+write(os.path.join(NAS, "saves", "psx", "Old.srm"), "old")
+write(os.path.join(NAS, "Xbox", "Halo (USA).iso"), "halo")
+write(os.path.join(NAS, "Legacy", "snes", "Secret of Mana (USA).sfc"), "dup")
+
+set_config(GAMES_LIBRARY=NAS, GAMES_AFTER_PLAY="keep", GAMES_ART_ONLINE="off")
+
+
+# ---- tests ---------------------------------------------------------------------
+
+def test_titles():
+    print("titles")
+    check("article moved to the front",
+          g.nice_title("Legend of Zelda, The - Skyward Sword (USA) (En,Fr,Es)"),
+          "The Legend of Zelda - Skyward Sword")
+    check("tags and ids dropped",
+          g.nice_title("Mario Kart 8 Deluxe [0100152000022000][v0]"), "Mario Kart 8 Deluxe")
+    check("dotted scene names spaced, ids and versions dropped",
+          g.nice_title("Suika.Game.0100800015926000.v0"), "Suika Game")
+    check("version dropped", g.nice_title("Super Mario Galaxy v1.0.0"), "Super Mario Galaxy")
+    check("a version-like word inside a name kept", g.nice_title("Mega Man V"), "Mega Man V")
+    print("Switch add-ons")
+    check("a base game starts", g.startable("switch", "Smash [01006A800016E000][v0].nsp"), True)
+    check("an update does not", g.startable("switch", "MK8 [0100152000022800][v3].nsp"), False)
+    check("DLC does not", g.startable("switch", "Smash - Costume [01006A800016F045][v0].nsp"),
+          False)
+    check("named updates do not", g.startable("switch", "Mario Kart 8 Deluxe v3.0.4[UPD].nsp"),
+          False)
+    check("other systems untouched", g.startable("wii", "Game [UPD].rvz"), True)
+    check("plain names kept", g.nice_title("Donkey Kong 64"), "Donkey Kong 64")
+
+
+def test_parsers_and_commands():
+    print("parsers and launch commands")
+    ps = g.load_parsers()
+    check("systems from EmuDeck's templates", sorted(ps),
+          ["primehacks", "ps3", "psx", "snes", "switch", "xbox"])
+    p = g.pick_parser("snes", ps)
+    argv, env = g.build_command(p, "/games/Super Metroid.sfc")
+    check("RetroArch: launcher, core and ROM",
+          argv, [os.path.join(LAUNCHERS, "retroarch.sh"), "-L",
+                 os.path.join(g.RA_CORES, "snes9x_libretro.so"), "/games/Super Metroid.sfc"])
+    check("no environment for RetroArch", env, {})
+    check("Switch skipped: its launcher is not installed", g.pick_parser("switch", ps), None)
+    write(os.path.join(LAUNCHERS, "primehack.sh"), "#!/bin/sh\n", 0o755)
+    argv, env = g.build_command(g.pick_parser("primehacks", ps), "/g/Prime.rvz")
+    check("%command% prefix becomes environment", env, {"vblank_mode": "0"})
+    check("flatpak's own 'run <id>' dropped", argv[1:], ["-b", "-e", "/g/Prime.rvz"])
+    check("PS3 folder games: file inside the game folder",
+          ps["ps3"][0]["launch"][0], "inside")
+    check("emulator from launcher", g.emulator_key("/x/dolphin-emu.sh"), "dolphin")
+    os.remove(os.path.join(g.RA_CORES, "snes9x_libretro.so"))
+    check("RetroArch without the core is not picked", g.pick_parser("snes", ps), None)
+    write(os.path.join(g.RA_CORES, "snes9x_libretro.so"))
+
+
+def test_eden_first_and_online():
+    print("Eden before Ryujinx for the Switch; Eden's online name")
+    ps = {"switch": [{"title": "Ryujinx", "exe": "/sd/launchers/ryujinx.sh", "args": "${filePath}"},
+                     {"title": "Eden", "exe": "/sd/launchers/eden.sh",
+                      "args": "vblank_mode=0 %command% -f -g \"${filePath}\""}]}
+    write(os.path.join(LAUNCHERS, "ryujinx.sh"), "#!/bin/sh\n", 0o755)
+    try:
+        check("only Ryujinx installed: Ryujinx", g.pick_parser("switch", ps)["title"], "Ryujinx")
+        write(os.path.join(LAUNCHERS, "eden.sh"), "#!/bin/sh\n", 0o755)
+        check("both: Eden, though listed second", g.pick_parser("switch", ps)["title"], "Eden")
+        argv, _env = g.build_command(g.pick_parser("switch", ps), "/g/MK8.nsp")
+        check("  full screen, as EmuDeck starts it", argv[1:], ["-f", "-g", "/g/MK8.nsp"])
+    finally:
+        for n in ("ryujinx.sh", "eden.sh"):
+            if os.path.exists(os.path.join(LAUNCHERS, n)):
+                os.remove(os.path.join(LAUNCHERS, n))
+    check("Play online for both emulators", sorted(g.ONLINE_EMULATORS), ["dolphin", "eden"])
+    check("a room name as Eden takes it", g.eden_nickname("Sam=1 ☺"), "Sam1")
+    check("  too short: made long enough", g.eden_nickname("Al"), "Al Player")
+    check("  nothing usable", g.eden_nickname("☺☺"), "Player")
+    check("  at most 20", len(g.eden_nickname("A" * 40)), 20)
+    cfg = os.path.join(HOME, ".config", "eden", "qt-config.ini")
+    write(cfg,
+                "[UI]\ntheme=dark\nMultiplayer\\nickname\\default=true\nMultiplayer\\nickname=\n"
+                "Multiplayer\\port=24872\n\n[Renderer]\nx=1\n")
+    check("set as Eden's name in rooms", g.eden_online_setup("Sam", cfg), "Sam Player")
+    text = open(cfg).read()
+    check("  to join and to host, as not-default; the rest kept", text,
+          "[UI]\ntheme=dark\nMultiplayer\\nickname\\default=false\nMultiplayer\\nickname=Sam Player\n"
+          "Multiplayer\\room_nickname\\default=false\nMultiplayer\\room_nickname=Sam Player\n"
+          "Multiplayer\\port=24872\n\n[Renderer]\nx=1\n")
+
+
+def test_controller_settings():
+    print("each emulator opened for its controller settings")
+    check("every emulator on the Controllers screen can be opened",
+          sorted(k for k in g.ctl.EMULATORS if k not in g.CONTROLLER_SETTINGS), [])
+    made = [n for n in ("duckstation.sh", "eden.sh", "xemu-emu.sh")
+            if not os.path.exists(os.path.join(LAUNCHERS, n))]
+    if "xemu-emu.sh" in made:
+        check("not installed: not offered", g.controller_settings_command("xemu"), None)
+    for n in made:
+        write(os.path.join(LAUNCHERS, n), "#!/bin/sh\n", 0o755)
+    try:
+        argv, where = g.controller_settings_command("duckstation")
+        check("DuckStation: its Big Picture mode, worked with a controller",
+              (argv, where), (["bash", os.path.join(LAUNCHERS, "duckstation.sh"), "-bigpicture"],
+                              "Big Picture opens: Settings → Controllers"))
+        check("Eden: its window, and where its controls are",
+              g.controller_settings_command("eden"),
+              (["bash", os.path.join(LAUNCHERS, "eden.sh")], "Emulation → Configure → Controls"))
+    finally:
+        for n in made:
+            os.remove(os.path.join(LAUNCHERS, n))
+
+
+def test_scan():
+    print("reading the NAS library")
+    code, out = quiet(g.cmd_scan)
+    check("scan works", code, 0)
+    games = g.read_library()
+    by = {(x["system"], x["title"]): x for x in games}
+    titles = sorted(x["title"] for x in games)
+    check("every game, BIOS and old saves folders left out", titles,
+          ["Crash", "Grand Theft Auto", "Halo", "JoJo", "Secret of Mana (USA)",
+           "Secret of Mana (USA)", "Super Metroid"])
+    gta = by[("psx", "Grand Theft Auto")]
+    check("a game folder is one game", gta["folder"], True)
+    check("the cue sheet is started", gta["launch"],
+          "Grand Theft Auto (USA)/Grand Theft Auto (USA).cue")
+    jojo = by[("psx", "JoJo")]
+    check("a lone .bin still starts", jojo["launch"], "JoJo (USA)/JoJo (USA).bin")
+    crash = by[("psx", "Crash")]
+    check("a loose cue brings its tracks", sorted(crash["files"]),
+          ["Crash (USA).bin", "Crash (USA).cue"])
+    check("ids are stable", g.game_id(crash["rel"]), crash["id"])
+    check("summary printed", "games in" in out, True)
+
+
+def snes(title="Super Metroid"):
+    return next(x for x in g.read_library() if x["title"] == title and x["system"] == "snes")
+
+
+def play(game, player, save=None, fake=""):
+    os.environ["FAKE_PLAY"] = fake
+    args = argparse.Namespace(id=game["id"], player=player, save=save, no_ui=True)
+    return quiet(g.cmd_play, args)
+
+
+def nas_files(player, game):
+    d = g.player_save_dir(player, game)
+    out = []
+    for r, dirs, files in os.walk(d):
+        dirs[:] = [x for x in dirs if not (r == d and x == "history")]
+        out += [os.path.relpath(os.path.join(r, f), d) for f in files
+                if not (r == d and f == "save.json")]
+    return sorted(out)
+
+
+def test_keep_mode_and_saves():
+    print("Play: copy, emulator, save to the NAS (keep on this PC)")
+    game = snes()
+    code, out = play(game, "Alex", fake="alex-1")
+    check("played", code, 0)
+    check("copied to the PC", g.is_installed(game), True)
+    check("local copy is the NAS file", read(g.local_launch(game)), "rom-sm\n")
+    check("emulator ran the local copy", read(LOG).strip().endswith(g.local_launch(game)), True)
+    check("save sent to the NAS", nas_files("Alex", game),
+          ["retroarch/saves/Super Metroid (Japan, USA) (En,Ja).srm"])
+    rec = g.read_save("Alex", game)
+    check("save record names the emulator", rec["emulator"], "retroarch")
+    check("player added", g.load_players(), ["Alex"])
+    check("nothing pending", g.load_state()["games"][game["id"]]["pending"], False)
+
+    print("a second player starts a new save on the same game")
+    code, out = play(game, "Sam", save="new", fake="sam-1")
+    sav = os.path.join(RA_SAVES, "Super Metroid (Japan, USA) (En,Ja).srm")
+    check("Sam's save is only Sam's", read(sav), "sam-1\n")
+    check("Alex's save was stashed, not lost",
+          any("alex-1" in read(os.path.join(r, f))
+              for r, _, fs in os.walk(g.STASH_DIR) for f in fs), True)
+    check("Sam has their own NAS save",
+          read(os.path.join(g.player_save_dir("Sam", game), "retroarch", "saves",
+                            "Super Metroid (Japan, USA) (En,Ja).srm")), "sam-1\n")
+    check("Alex's NAS save untouched",
+          read(os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
+                            "Super Metroid (Japan, USA) (En,Ja).srm")), "alex-1\n")
+
+    print("Alex continues")
+    code, out = play(game, "Alex", save="continue", fake="alex-2")
+    check("Alex's save came back from the NAS and carried on", read(sav), "alex-1\nalex-2\n")
+    check("NAS has Alex's newest", read(os.path.join(
+        g.player_save_dir("Alex", game), "retroarch", "saves",
+        "Super Metroid (Japan, USA) (En,Ja).srm")), "alex-1\nalex-2\n")
+    hist = os.path.join(g.player_save_dir("Alex", game), "history")
+    check("the save it replaced is in the NAS history", os.path.isdir(hist), True)
+
+    print("same player again: the save on this PC is used as is")
+    code, out = play(game, "Alex", save="continue", fake="alex-3")
+    check("said so", "already on this PC" in out, True)
+    check("kept going", read(sav), "alex-1\nalex-2\nalex-3\n")
+
+    print("a newer save from another PC comes down first")
+    rec_path = os.path.join(g.player_save_dir("Alex", game), "save.json")
+    remote = os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
+                          "Super Metroid (Japan, USA) (En,Ja).srm")
+    write(remote, "from-the-other-pc\n")
+    rec = json.load(open(rec_path))
+    rec["updated"] = time.time() + 100
+    rec["version"] = g.save_version(rec) + 1           # as the other PC writes it
+    write(rec_path, json.dumps(rec))
+    code, out = play(game, "Alex", save="continue", fake="here")
+    check("the other PC's save was used", read(sav), "from-the-other-pc\nhere\n")
+
+
+def test_remove_mode():
+    print("remove after playing")
+    game = snes("Secret of Mana (USA)")
+    check("per-game override", quiet(g.cmd_mode, argparse.Namespace(id=game["id"], mode="remove"))[0], 0)
+    code, out = play(game, "Alex", fake="som")
+    check("played", code, 0)
+    check("removed from the PC afterwards", g.is_installed(game), False)
+    check("the ROM file is gone", os.path.exists(g.local_launch(game)), False)
+    check("the save is on the NAS", len(nas_files("Alex", game)), 1)
+    print("played again: copied again, save asked for")
+    session = g.Session(game)
+    check("the save question comes back", session.needs_save_question("Alex"), True)
+    check("Alex has a NAS save to continue", bool(session.has_nas_save("Alex")), True)
+    code, out = play(game, "Alex", save="continue", fake="som-2")
+    sav = os.path.join(RA_SAVES, "Secret of Mana (USA).srm")
+    check("continued", read(sav), "som\nsom-2\n")
+    quiet(g.cmd_mode, argparse.Namespace(id=game["id"], mode="default"))
+    check("back to the default", g.game_mode(game), "keep")
+
+
+def test_nas_offline():
+    print("NAS gone when the game ends")
+    game = snes("Secret of Mana (USA)")
+    g.load_state()
+    state = g.load_state()
+    state["modes"][game["id"]] = "remove"
+    g.save_state(state)
+    real = g.push_saves
+
+    def offline(*a, **k):
+        raise OSError("Host is down")
+    g.push_saves = offline
+    try:
+        code, out = play(game, "Alex", save="continue", fake="offline")
+    finally:
+        g.push_saves = real
+    check("reported", code, 1)
+    rec = g.load_state()["games"][game["id"]]
+    check("save marked to send later", rec["pending"], True)
+    check("game kept until its save is safe", g.is_installed(game), True)
+    check("remove refuses too", quiet(g.cmd_remove, argparse.Namespace(id=game["id"]))[0], 1)
+    code, out = quiet(g.push_pending)
+    check("sent once the NAS is back", code, 0)
+    check("NAS has it", "offline" in read(os.path.join(
+        g.player_save_dir("Alex", game), "retroarch", "saves",
+        "Secret of Mana (USA).srm")), True)
+    check("no longer pending", g.load_state()["games"][game["id"]]["pending"], False)
+    check("remove works now", quiet(g.cmd_remove, argparse.Namespace(id=game["id"]))[0], 0)
+    state = g.load_state()
+    state["modes"].pop(game["id"], None)
+    g.save_state(state)
+
+
+def test_whole_folder_emulator():
+    print("an emulator whose saves go as a whole (xemu)")
+    halo = next(x for x in g.read_library() if x["title"] == "Halo")
+    hdd = os.path.join(XEMU, "xbox_hdd.qcow2")
+    code, out = play(halo, "Alex", save="new", fake="halo-alex")
+    check("played", code, 0)
+    check("blank disk kept as the starting point",
+          read(os.path.join(g.PRISTINE_DIR, "xemu", "saves", "xbox_hdd.qcow2")), "blank-hdd\n")
+    check("disk now has Alex's game", read(hdd), "blank-hdd\nhalo-alex\n")
+    code, out = play(halo, "Sam", save="new", fake="halo-sam")
+    check("Sam's new save starts from the blank disk", read(hdd), "blank-hdd\nhalo-sam\n")
+    code, out = play(halo, "Alex", save="continue", fake="more")
+    check("Alex's disk comes back", read(hdd), "blank-hdd\nhalo-alex\nmore\n")
+
+
+def test_folder_game():
+    print("a game folder with tracks")
+    gta = next(x for x in g.read_library() if x["title"] == "Grand Theft Auto")
+    code, out = play(gta, "Alex", fake="gta")
+    check("played", code, 0)
+    local = os.path.dirname(g.local_launch(gta))
+    check("every track copied", sorted(os.listdir(local)), [
+        "Grand Theft Auto (USA) (Track 01).bin", "Grand Theft Auto (USA) (Track 02).bin",
+        "Grand Theft Auto (USA).cue"])
+    check("DuckStation started the cue", read(LOG).splitlines()[-1].endswith(".cue"), True)
+
+
+def test_copy_safety():
+    print("copying safely")
+    game = snes()
+    g.remove_local(game)
+    cancel = threading.Event()
+    cancel.set()
+    try:
+        g.copy_game(game, cancel=cancel)
+        got = "copied"
+    except g.Cancelled:
+        got = "cancelled"
+    check("a cancelled copy stops", got, "cancelled")
+    check("and is not installed", g.is_installed(game), False)
+    check("no half-copied folder left",
+          [n for n in os.listdir(g.local_dir(game)) if n.startswith(".partial")], [])
+    real = shutil.disk_usage
+    shutil.disk_usage = lambda p: real(p)._replace(free=10)
+    try:
+        g.copy_game(game)
+        got = "copied"
+    except OSError as exc:
+        got = "not enough space" in str(exc)
+    finally:
+        shutil.disk_usage = real
+    check("refuses to fill the disk", got, True)
+
+
+def test_steam():
+    print("Steam tiles: the store, and a tile per game on this PC")
+    games = g.read_library()
+    exe = "/home/u/.local/bin/cachy-console-games"
+    obj = {"shortcuts": {"0": {"AppName": "Discord", "Exe": '"/usr/bin/discord"'}}}
+    added, removed = g.sync_shortcuts(obj, games, exe)
+    check("the store plus a tile per game given", added, len(games) + 1)
+    names = [e["AppName"] for e in obj["shortcuts"].values()]
+    check("other tiles kept", names[0], "Discord")
+    check("the store tile", names[1], "Game Library")
+    check("its launch options", obj["shortcuts"]["1"]["LaunchOptions"], "store")
+    check("every tile has its own name, so its own appid", len(set(names)), len(names))
+    check("a title shared by two copies keeps the system in the name",
+          sum(n.startswith("Secret of Mana (USA) (Super Nintendo") for n in names), 2)
+    entry = next(e for e in obj["shortcuts"].values() if e["AppName"] == "Super Metroid")
+    check("launch options carry the id", entry["LaunchOptions"], f"play {snes()['id']}")
+    check("Emulation collection and system tags", entry["tags"],
+          {"0": "Emulation", "1": "Super Nintendo"})
+    entry["LastPlayTime"] = 1234
+    entry["appid"] = 0x80001234          # numbered by Steam when it was added live
+    added, removed = g.sync_shortcuts(obj, [x for x in games if x["title"] != "Halo"], exe)
+    check("a game gone loses its tile", (added, removed), (0, 1))
+    entry = next(e for e in obj["shortcuts"].values() if e["AppName"] == "Super Metroid")
+    check("play time kept", entry["LastPlayTime"], 1234)
+    check("Steam's own appid kept", entry["appid"], 0x80001234)
+    check("numbered from 0", sorted(obj["shortcuts"], key=int)[0], "0")
+    state = g.load_state()
+    on_pc = g.tiled_games(games, state)
+    check("only games on this PC get tiles",
+          sorted(x["title"] for x in on_pc), sorted(x["title"] for x in games
+                                                    if g.is_installed(x, state)))
+    check("and some are not", len(on_pc) < len(games), True)
+
+    userdata = os.path.join(HOME, ".steam", "steam", "userdata", "42", "config")
+    os.makedirs(userdata)
+    g.shortcut.STEAM_ROOT = os.path.join(HOME, ".steam", "steam")
+    real = g.shortcut.steam_running
+    g.shortcut.steam_running = lambda: True
+    code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    check("not while Steam is open (and unreachable)", code, 1)
+
+    class FakeSteam:
+        def __init__(self):
+            self.calls, self.apps = [], set()
+
+        def evaluate(self, js):
+            self.calls.append(js)
+            if js.startswith("!!appStore"):
+                return int(js.split("(")[1].rstrip(")")) in self.apps
+            if "AddShortcut" in js:
+                self.apps.add(7001)
+                return 7001
+            return None
+
+        def close(self):
+            pass
+
+    fake = FakeSteam()
+    real_page = g.steam_page
+    g.steam_page = lambda wait=2: fake
+    code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    check("Steam open: the Game Library tile goes in through the running client",
+          (code, g.load_state().get("store_appid"),
+           sum("AddShortcut" in c for c in fake.calls)), (0, 7001, 1))
+    check("and into the Emulation collection, made if Steam has none",
+          "NewUnsavedCollection(\"Emulation\"" in next(c for c in fake.calls if "AddShortcut" in c),
+          True)
+    quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    check("not added twice", sum("AddShortcut" in c for c in fake.calls), 1)
+    g.steam_page = real_page
+    state = g.load_state()
+    state.pop("store_appid", None)
+    g.save_state(state)
+    g.shortcut.steam_running = lambda: False
+    code, out = quiet(g.cmd_steam_sync, argparse.Namespace(force=False))
+    g.shortcut.steam_running = real
+    check("written with Steam closed", code, 0)
+    data = g.shortcut.load(os.path.join(userdata, "shortcuts.vdf"))
+    check("shortcuts.vdf: the store and the games on this PC", len(data["shortcuts"]),
+          len(on_pc) + 1)
+    grid = os.path.join(userdata, "grid")
+    art = g._load("cc_art2", "cachy-console-art")
+    store = data["shortcuts"]["0"]
+    check("the store tile has its pictures",
+          os.path.exists(os.path.join(grid, art.grid_filename(store["appid"], "capsule"))), True)
+    one = data["shortcuts"]["1"]
+    check("a game tile has all four", sorted(
+        k for k in ("capsule", "wide", "hero", "logo")
+        if os.path.exists(os.path.join(grid, art.grid_filename(one["appid"], k)))),
+        ["capsule", "hero", "logo", "wide"])
+
+
+def test_live_tiles():
+    print("tiles added while Steam runs")
+    game = snes()
+    sent = []
+
+    class Page:
+        def evaluate(self, js):
+            sent.append(js)
+            return 0x80004321 if "AddShortcut" in js else None
+
+        def close(self):
+            pass
+    appid = g.live_add_tile(game, page=Page())
+    check("added through SteamClient", appid, 0x80004321)
+    check("named, with its launch options", '"Super Metroid"' in sent[0] and
+          f'"play {game["id"]}"' in sent[0], True)
+    check("with its four pictures", sum("SetCustomArtworkForApp" in js for js in sent), 4)
+    check("appid remembered", g.load_state()["games"][game["id"]]["appid"], 0x80004321)
+    check("removed again", g.live_remove_tile(game, page=Page()), True)
+    check("RemoveShortcut with that appid", sent[-1], f"SteamClient.Apps.RemoveShortcut({0x80004321})")
+    real = g.steam_page
+    g.steam_page = lambda wait=2: None
+    try:
+        check("no live Steam: left for next time", g.live_add_tile(game), None)
+    finally:
+        g.steam_page = real
+    check("rungameid for a shortcut", g.tile_gameid(0x80004321), (0x80004321 << 32) | 0x02000000)
+
+
+def test_standard_and_rules():
+    print("the library standard: library.json, game.json, EmuDeck folder names")
+    lib = os.path.join(HOME, "nas2")
+    write(os.path.join(lib, "snes", "Chrono Trigger (USA).sfc"), "ct")
+    write(os.path.join(lib, "My Stuff", "Earthbound.sfc"), "eb")
+    write(os.path.join(lib, "Odd", "thing.sfc"), "odd")
+    write(os.path.join(lib, "Hidden", "snes", "Skip Me.sfc"), "x")
+    write(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "FF7.m3u"),
+          "FF7 (Disc 1).cue\n")
+    write(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "FF7 (Disc 1).cue"),
+          'FILE "FF7 (Disc 1).bin" BINARY\n')
+    write(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "FF7 (Disc 1).bin"), "d1")
+    write(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "game.json"),
+          json.dumps({"title": "FINAL FANTASY VII"}))
+    write(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "cover.jpg"), "jpg")
+    write(os.path.join(lib, "snes", "Chrono Trigger (USA)-logo.png"), "png")
+    write(os.path.join(lib, "library.json"), json.dumps({
+        "folders": {"My Stuff": "snes"}, "ignore": ["Hidden"],
+        "games": {"snes/Chrono Trigger (USA).sfc": {"title": "Chrono Trigger!"}}}))
+    rules = g.load_rules(lib)
+    report = []
+    ps = g.load_parsers()
+    games = g.scan_library(lib, ps, g.alias_table({}, rules, ps), 4, rules, report)
+    titles = sorted(x["title"] for x in games)
+    check("EmuDeck names, library.json folders, game.json and title overrides",
+          titles, ["Chrono Trigger!", "Earthbound", "FINAL FANTASY VII"])
+    ff7 = next(x for x in games if x["system"] == "psx")
+    check("the playlist is started for a multi-disc game", ff7["launch"].endswith("FF7.m3u"), True)
+    check("ignored folder skipped, unknown one reported",
+          [r["folder"] for r in report], ["Odd"])
+    check("cover.jpg in a game folder", sorted(g.nas_art(ff7, lib)), ["cover"])
+    ct = next(x for x in games if x["title"] == "Chrono Trigger!")
+    check("<file>-logo.png beside a one-file game", sorted(g.nas_art(ct, lib)), ["logo"])
+
+    print("libretro names")
+    check("characters libretro replaces", g.libretro_name('Who? Me: A/B "x"'),
+          "Who_ Me_ A_B _x_")
+    names = ["Super Mario Kart (USA)", "Super Mario Kart (Europe)", "Super Metroid (Japan, USA) (En,Ja)"]
+    game = {"stem": "Super Mario Kart (Europe) (Rev 1)"}
+    check("near names matched, region preferred", g._best_libretro_name(game, names),
+          "Super Mario Kart (Europe)")
+    check("no match", g._best_libretro_name({"stem": "Unknown Game"}, names), None)
+
+    print("downloads")
+    import urllib.request
+    import urllib.error
+    replies = {}
+
+    class Res(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def fake(req, timeout=0):
+        url = req.full_url if hasattr(req, "full_url") else req
+        if url not in replies:
+            raise urllib.error.HTTPError(url, 404, "nf", {}, None)
+        return Res(replies[url])
+    real = urllib.request.urlopen
+    urllib.request.urlopen = fake
+    try:
+        dest = os.path.join(HOME, "dl", "logo.png")
+        replies["https://x/Named_Logos/A.png"] = b"A (Europe).png"
+        replies["https://x/Named_Logos/A%20%28Europe%29.png"] = b"\x89PNG real"
+        check("a symlink is followed", g._fetch("https://x/Named_Logos/A.png", dest), True)
+        check("to the picture", open(dest, "rb").read(), b"\x89PNG real")
+        miss = os.path.join(HOME, "dl", "none.png")
+        check("a 404 is remembered", g._fetch("https://x/none.png", miss), False)
+        replies["https://x/none.png"] = b"\x89PNG"
+        check("and not asked again", g._fetch("https://x/none.png", miss), False)
+        junk = os.path.join(HOME, "dl", "junk.png")
+        replies["https://x/junk.png"] = b"<html>error</html>\n<p>"
+        check("not a picture: refused", g._fetch("https://x/junk.png", junk), False)
+    finally:
+        urllib.request.urlopen = real
+
+    print("tile pictures")
+    out = g.steam_art(ff7, online=False) if False else None
+    g_lib = g.library_root
+    g.library_root = lambda cfg=None: lib
+    try:
+        from PIL import Image
+        Image.new("RGB", (300, 300), (200, 0, 0)).save(
+            os.path.join(lib, "psx", "Final Fantasy VII (USA)", "cover.png"))
+        os.remove(os.path.join(lib, "psx", "Final Fantasy VII (USA)", "cover.jpg"))
+        out = g.steam_art(ff7, online=False)
+        check("four pictures", sorted(out), ["capsule", "hero", "logo", "wide"])
+        check("Steam's sizes", (Image.open(out["capsule"]).size, Image.open(out["wide"]).size,
+                                Image.open(out["hero"]).size), ((600, 900), (920, 430), (1920, 620)))
+        check("the cover is in the capsule",
+              Image.open(out["capsule"]).convert("RGB").getpixel((300, 450)), (200, 0, 0))
+        bare = g.steam_art({**ct, "id": "bare", "title": "No Art"}, online=False)
+        check("no pictures at all: a title card", os.path.exists(bare["capsule"]), True)
+    except ImportError:
+        print("  (Pillow not installed: pictures skipped)")
+    finally:
+        g.library_root = g_lib
+
+
+def test_gamepad():
+    print("controller")
+    sysfs = os.path.join(HOME, "sys", "class", "input")
+    for name, key in (("event3", "7fdb000000000000 0 0 0 0 0 0 0 0 0 0"),
+                      ("event4", "0")):
+        write(os.path.join(sysfs, name, "device", "capabilities", "key"), key)
+    pad = "1" + "0" * (0x130 // 4)
+    write(os.path.join(sysfs, "event5", "device", "capabilities", "key"), f"{int(pad, 16):x}")
+    nodes = g.gamepad_nodes(sysfs, "/dev/input")
+    check("only nodes with a south button", nodes, ["/dev/input/event5"])
+    fifo = os.path.join(HOME, "pad")
+    os.mkfifo(fifo)
+    got, stop = [], threading.Event()
+    reader = os.open(fifo, os.O_RDONLY | os.O_NONBLOCK)
+    writer = os.open(fifo, os.O_WRONLY)
+    os.close(reader)
+    t = threading.Thread(target=g.gamepad_actions, args=([fifo], got.append, stop))
+    t.start()
+    time.sleep(0.1)
+
+    def ev(t_, c, v):
+        return struct.pack("llHHi", 0, 0, t_, c, v)
+    os.write(writer, ev(1, 0x130, 1) + ev(1, 0x130, 1) + ev(3, 0x11, 1) + ev(1, 0x131, 1)
+             + ev(1, 0x130, 0) + ev(1, 0x133, 1))
+    time.sleep(0.4)
+    stop.set()
+    t.join(2)
+    os.close(writer)
+    check("A, down, B, Y; the doubled A counted once; releases ignored",
+          got, ["a", "down", "b", "y"])
+
+
+def test_players():
+    print("players")
+    code, out = quiet(g.cmd_players, argparse.Namespace(action="rename", name="Sam", new="Sammy"))
+    check("renamed", "Sammy" in g.load_players(), True)
+    check("their saves moved with them",
+          any(os.path.isdir(os.path.join(g.saves_root(), c, x, "Sammy"))
+              for c in os.listdir(g.saves_root()) if not c.startswith(".")
+              for x in os.listdir(os.path.join(g.saves_root(), c))), True)
+    check("shared through the NAS", json.load(open(g.players_file()))["players"],
+          g.load_players())
+
+
+def test_nas_shares():
+    print("NAS shares: address, login, the mount")
+    check("//NAS/Share", g.parse_share("//nas/Share"), ("nas", "Share", "", ""))
+    check("Windows form with a folder", g.parse_share(r"\\nas\Share\Games\Retro"),
+          ("nas", "Share", "Games/Retro", ""))
+    check("smb:// with a user", g.parse_share("smb://sam@NAS.local/Media/"),
+          ("NAS.local", "Media", "", "sam"))
+    try:
+        g.parse_share("nas/share")
+        check("not an address refused", False, True)
+    except ValueError:
+        check("not an address refused", True, True)
+
+    what, where, unit, opts, cred, secret, sub = g.share_plan("//192.168.1.20/Games")
+    check("guest share", (what, where, opts.split(",")[0], cred, secret),
+          ("//192.168.1.20/Games", "/mnt/nas/games", "guest", "", ""))
+    check("mounted as this user", f"uid={os.getuid()}" in opts, True)
+    plan = g.share_plan("smb://alex@192.168.1.20/Media/Games", password="p@ss w'rd;x")
+    check("a login goes in a root-only file, not the options",
+          (plan[3].startswith("credentials=/etc/cachy-console/nas/"), "p@ss" in plan[3]),
+          (True, False))
+    check("the login file has the password", plan[5], "username=alex\npassword=p@ss w'rd;x\n")
+    check("the folder inside the share kept", plan[6], "Games")
+
+    # The root part, run for real against a folder standing in for /etc,
+    # with a systemctl that only writes down what it was asked.
+    root = os.path.join(HOME, "fake-root")
+    fakebin = os.path.join(root, "bin")
+    os.makedirs(fakebin, exist_ok=True)
+    write(os.path.join(fakebin, "systemctl"),
+          f"#!/bin/sh\necho \"$*\" >> {root}/systemctl.log\n")
+    os.chmod(os.path.join(fakebin, "systemctl"), 0o755)
+    units = os.path.join(root, "units")
+    os.makedirs(units, exist_ok=True)
+    where = os.path.join(root, "mnt", "x")
+    cred = os.path.join(root, "cred", "x.cred")
+    script = g.NAS_ADD_SCRIPT.replace("/etc/systemd/system", units)
+    # Run under a strict umask, as root's shell may have.
+    rc = subprocess.run(["sh", "-c", script, "sh", plan[0], where, "mnt-x",
+                         plan[3].replace(plan[4], cred), cred], input=plan[5], text=True,
+                        preexec_fn=lambda: os.umask(0o077),
+                        env={**os.environ, "PATH": fakebin + ":" + os.environ["PATH"]}).returncode
+    check("mount set up", rc, 0)
+    mount = read(os.path.join(units, "mnt-x.mount"))
+    check("mount unit", ("What=//192.168.1.20/Media" in mount, f"Where={where}" in mount,
+                         "Type=cifs" in mount, "p@ss" in mount), (True, True, True, False))
+    check("automount lets go when idle",
+          "TimeoutIdleSec=600" in read(os.path.join(units, "mnt-x.automount")), True)
+    check("login file private", (oct(os.stat(cred).st_mode & 0o777), read(cred)),
+          ("0o600", plan[5]))
+    check("everything but the login opens for everyone, the user's umask whatever it was",
+          (oct(os.stat(os.path.dirname(where)).st_mode & 0o777),
+           oct(os.stat(where).st_mode & 0o777),
+           oct(os.stat(os.path.join(units, "mnt-x.mount")).st_mode & 0o777),
+           oct(os.stat(os.path.dirname(cred)).st_mode & 0o777)),
+          ("0o755", "0o755", "0o644", "0o700"))
+    check("automount switched on", "enable mnt-x.automount" in
+          read(os.path.join(root, "systemctl.log")), True)
+    shares = g.nas_shares(units)
+    check("listed", [(s["what"], s["where"], s["login"]) for s in shares],
+          [("//192.168.1.20/Media", where, True)])
+
+    code, out = quiet(g.cmd_nas_add, argparse.Namespace(
+        share="//192.168.1.20/Games", username="", password_stdin=False, domain="",
+        where=None, no_library=False, print=True))
+    path = os.path.join(g.STATE_DIR, "mount-nas.sh")
+    check("--print writes a sudo script", (code, "sudo sh" in out), (0, True))
+    check("only you can read it", oct(os.stat(path).st_mode & 0o777), "0o700")
+    check("it is valid shell", subprocess.run(["sh", "-n", path]).returncode, 0)
+    check("bad share refused", quiet(g.cmd_nas_add, argparse.Namespace(
+        share="Games", username="", password_stdin=False, domain="", where=None,
+        no_library=False, print=True))[0], 2)
+
+    # Which folder on a share holds the games.
+    share = os.path.join(HOME, "share")
+    for d in ("Movies", "Backups/old", "Games/Nintendo/snes", "Games/n64", "Games/psx"):
+        os.makedirs(os.path.join(share, d), exist_ok=True)
+    check("the games folder found", g.find_games_folder(share), os.path.join(share, "Games"))
+
+
+def test_several_folders():
+    print("several games folders: a second drive")
+    nas2 = os.path.join(HOME, "nas2", "More")
+    write(os.path.join(nas2, "snes", "Zelda (USA).sfc"), "z" * 50)
+    write(os.path.join(nas2, "snes", "Super Metroid (USA).sfc"), "m" * 50)   # same path as NAS
+    set_config(GAMES_LIBRARY=f"{NAS}; {nas2}", GAMES_AFTER_PLAY="keep", GAMES_ART_ONLINE="off")
+    check("both read", g.library_roots(), [NAS, nas2])
+    code, _ = quiet(g.cmd_scan)
+    games = g.read_library()
+    zelda = [x for x in games if x["title"] == "Zelda"]
+    check("a game on the second drive", (code, len(zelda), zelda and zelda[0]["root"]),
+          (0, 1, nas2))
+    ids = [x["id"] for x in games]
+    check("the same path on two drives is two games", len(ids), len(set(ids)))
+    src = os.path.join(nas2, "snes", "Zelda (USA).sfc")
+    check("installed from its own drive", g.copy_game(zelda[0]) is None or True, True)
+    check("the copy is the second drive's file",
+          read(g.local_launch(zelda[0])), read(src))
+    gone = nas2 + ".off"
+    os.rename(nas2, gone)
+    code, _ = quiet(g.cmd_scan)
+    check("a drive that is off keeps its games listed",
+          (code, any(x["title"] == "Zelda" for x in g.read_library())), (1, True))
+    os.rename(gone, nas2)
+    check("added once", (g.add_library_folder(nas2), g.add_library_folder(NAS + "-3")),
+          (False, True))
+    check("written to the config", g.library_roots()[-1], NAS + "-3")
+    g.remove_local(zelda[0])
+    set_config(GAMES_LIBRARY=NAS, GAMES_AFTER_PLAY="keep", GAMES_ART_ONLINE="off")
+    quiet(g.cmd_scan)
+
+
+def test_esde():
+    print("ES-DE: the NAS Game Library system")
+    esde = os.path.join(HOME, "ES-DE")
+    roms = os.path.join(HOME, "esde-roms")
+    media = os.path.join(HOME, "esde-media")
+    write(os.path.join(esde, "settings", "es_settings.xml"),
+          f'<string name="MediaDirectory" value="{media}" />\n'
+          f'<string name="ROMDirectory" value="{roms}" />\n')
+    write(os.path.join(esde, "custom_systems", "es_systems.xml"),
+          '<?xml version="1.0"?>\n<systemList>\n  <system>\n\t<name>model2</name>\n'
+          '  </system>\n</systemList>\n')
+    quiet(g.cmd_scan)
+    games = g.read_library()
+    metroid = next(x for x in games if x["title"] == "Super Metroid")
+    art = os.path.join(g.ART_DIR, metroid["id"], "libretro", "cover.png")
+    os.makedirs(os.path.dirname(art), exist_ok=True)
+    write(art, "png")
+    n = g.esde_sync(exe="/opt/cc games")
+    check("a file per game, and the Controllers screen", n, len(games) + 1)
+    systems = read(os.path.join(esde, "custom_systems", "es_systems.xml"))
+    check("our system added beside EmuDeck's, once",
+          (systems.count("<name>naslibrary</name>"), "<name>model2</name>" in systems,
+           "'/opt/cc games' play-file %ROM%" in systems), (1, True, True))
+    g.esde_sync(exe="/opt/cc games")
+    check("and still once after a second run",
+          read(os.path.join(esde, "custom_systems", "es_systems.xml")).count("naslibrary</name>"), 1)
+    systems = read(os.path.join(esde, "custom_systems", "es_systems.xml"))
+    snes_folder = g.safe_name(g.DISPLAY["snes"])
+    check("each console on ES-DE's first page too, with the theme's picture, once",
+          (systems.count("<name>nassnes</name>"), "<theme>snes</theme>" in systems,
+           f"%ROMPATH%/naslibrary/{snes_folder}</path>" in systems), (1, True, True))
+    sub = read(os.path.join(esde, "gamelists", "nassnes", "gamelist.xml"))
+    check("its own list of games, named as in the library",
+          ("<path>./Super Metroid.nasgame</path>" in sub, "<name>Super Metroid</name>" in sub,
+           "Controllers" not in sub), (True, True, True))
+    check("and the cover", os.path.isfile(os.path.join(media, "nassnes", "covers",
+                                                       "Super Metroid.png")), True)
+    check("ES-DE's Emulators list taken over, once, asking which game first",
+          (systems.count("<name>emulators</name>"),
+           "'/opt/cc games' open-emulator %ROM%" in systems,
+           "Without Cachy Console" in systems), (1, True, True))
+    stub = os.path.join(roms, "naslibrary", g.DISPLAY["snes"], "Super Metroid.nasgame")
+    check("sorted into a folder per console", read(stub).strip(), metroid["id"])
+    dupes = [p for p in os.listdir(os.path.join(roms, "naslibrary", g.DISPLAY["snes"]))
+             if p.startswith("Secret of Mana")]
+    check("two games of one name are two files", len(dupes), 2)
+    listing = read(os.path.join(esde, "gamelists", "naslibrary", "gamelist.xml"))
+    check("named, and says what Play will do",
+          ("<name>Super Metroid</name>" in listing, "On your NAS" in listing), (True, True))
+    check("a cover ES-DE can show",
+          os.path.isfile(os.path.join(media, "naslibrary", "covers", g.DISPLAY["snes"],
+                                      "Super Metroid.png")), True)
+    # ES-DE's own play count is kept; a game gone from the NAS goes from ES-DE.
+    gl = os.path.join(esde, "gamelists", "naslibrary", "gamelist.xml")
+    write(gl, read(gl).replace("<name>Super Metroid</name>",
+                               "<name>Super Metroid</name><playcount>4</playcount>"))
+    old = os.path.join(roms, "naslibrary", "Gone", "Old.nasgame")
+    write(old, "x\n")
+    g.esde_sync(games, exe="/opt/cc games")
+    check("ES-DE's play count kept", "<playcount>4</playcount>" in read(gl), True)
+    check("a game gone from the NAS goes, and its empty folder",
+          os.path.exists(os.path.dirname(old)), False)
+    played = []
+    real = g.cmd_play
+    g.cmd_play = lambda a: played.append(a.id) or 0
+    try:
+        g.cmd_play_file(argparse.Namespace(file=stub))
+    finally:
+        g.cmd_play = real
+    check("picking it in ES-DE plays that game", played, [metroid["id"]])
+    shutil.rmtree(os.path.join(roms, "naslibrary"))
+    shutil.rmtree(esde)
+
+
+def test_pocket():
+    print("Analogue Pocket: its card's saves and the NAS")
+    card = os.path.join(HOME, "pocket-card")
+    for d in ("Cores", "Platforms", "Saves/snes/common", "Assets/snes/common"):
+        os.makedirs(os.path.join(card, d), exist_ok=True)
+    check("a Pocket card is known by its folders", (g.is_pocket(card), g.is_pocket(HOME)),
+          (True, False))
+    mounts = os.path.join(HOME, "mounts")
+    write(mounts, f"/dev/sda1 {card.replace(' ', chr(92) + '040')} exfat rw 0 0\n"
+                  f"/dev/sdb1 {HOME} ext4 rw 0 0\n")
+    check("found among the mounted disks", g.mounted_pockets(mounts), [card])
+    game = snes()
+    sav = os.path.join(card, "Saves", "snes", "common", game["stem"] + ".sav")
+    nas_file = os.path.join(g.player_save_dir("Alex", game), "retroarch", "saves",
+                            game["stem"] + ".srm")
+    write(sav, "pocket-1\n")
+    later = time.time() + 60
+    os.utime(sav, (later, later))
+    res = g.sync_pocket(card, "Alex", dry_run=True)
+    check("a dry run changes nothing", (len(res["conflicts"]), read(sav), g.save_conflicts(
+        "Alex", game)), (1, "pocket-1\n", []))
+    before = read(nas_file)
+    res = g.sync_pocket(card, "Alex")
+    check("played on both: neither overwritten (the Pocket's clock can't say which is newer)",
+          (res["to_nas"], res["to_pocket"], len(res["conflicts"]), read(nas_file), read(sav)),
+          ([], [], 1, before, "pocket-1\n"))
+    kept = g.save_conflicts("Alex", game)
+    check("the Pocket's save kept beside the NAS one", [c["from"] for c in kept],
+          ["Analogue Pocket"])
+    v = g.save_version(g.read_save("Alex", game))
+    g.resolve_conflict("Alex", game, kept[0]["name"])
+    check("picked: it becomes the save, at the next version",
+          (read(nas_file), g.save_version(g.read_save("Alex", game)),
+           g.save_conflicts("Alex", game)), ("pocket-1\n", v + 1, []))
+    check("the NAS's old save is in its history",
+          any(f.endswith(".srm") for _t, _d, fs in os.walk(os.path.join(
+              g.player_save_dir("Alex", game), "history")) for f in fs), True)
+    check("and the NAS says it came from the Pocket",
+          g.read_save("Alex", game)["from"], "Analogue Pocket")
+    res = g.sync_pocket(card, "Alex")
+    check("again: nothing to do", (res["to_nas"], res["to_pocket"]), ([], []))
+    # Played on the PC: the NAS has a newer save.
+    write(nas_file, "pc-2\n")
+    rec = g.read_save("Alex", game)
+    rec["updated"] = time.time()
+    g.write_json(os.path.join(g.player_save_dir("Alex", game), "save.json"), rec)
+    res = g.sync_pocket(card, "Alex")
+    check("played on the PC: the NAS save goes onto the card",
+          (res["to_pocket"], read(sav)), ([game["title"]], "pc-2\n"))
+    check("the card's old save was kept",
+          any(os.path.basename(t) == "pocket" for t, _d, _f in os.walk(
+              g.player_save_dir("Alex", game))), True)
+    write(sav, "pocket-3\n")
+    res = g.sync_pocket(card, "Alex")
+    check("played on the Pocket: to the NAS, no conflict",
+          (res["to_nas"], res["conflicts"], read(nas_file)), ([game["title"]], [], "pocket-3\n"))
+    check("this PC's copy is behind the NAS now, so Play brings it down",
+          g.read_save("Alex", game)["updated"] > g.load_state()["games"].get(
+              game["id"], {}).get("synced", 0), True)
+    # A game on the card with no Pocket save yet, and a save on the NAS.
+    other = next(x for x in g.read_library() if x["system"] == "snes" and x["id"] != game["id"]
+                 and g.nas_battery("Alex", x)[0])
+    write(os.path.join(card, "Assets", "snes", "common", other["stem"] + ".sfc"), "rom")
+    res = g.sync_pocket(card, "Alex")
+    check("a game on the card gets its NAS save", other["title"] in res["to_pocket"], True)
+    check("named as the Pocket names it", os.path.isfile(os.path.join(
+        card, "Saves", "snes", "common", other["stem"] + ".sav")), True)
+    # A save for a game the NAS library does not have.
+    write(os.path.join(card, "Saves", "gba", "common", "Advance Wars (USA).sav"), "aw\n")
+    res = g.sync_pocket(card, "Alex")
+    check("kept on the NAS under its name, for when the game is added",
+          read(os.path.join(g.saves_root(), "gba", "Advance Wars (USA)", "Alex",
+                            "retroarch", "saves", "Advance Wars (USA).srm")), "aw\n")
+    check("the summary", g.pocket_summary(res), "Pocket saves for Alex: 1 to the NAS.")
+
+
+def test_save_forms():
+    print("one save, every device: the N64 and GBA forms")
+    raw = {n: bytes((i * 7 + n) % 251 for i in range(n)) for n in (512, 2048, 32768, 131072)}
+    for n, data in raw.items():
+        srm = g.to_library("n64", {".sav": data})
+        check(f"N64, {n} bytes: RetroArch's size, and back the same",
+              (len(srm), g.for_device("n64", srm, {".sav": b"\xff" * n})), (296960, {".sav": data}))
+    srm = g.to_library("n64", {".sav": raw[131072]})
+    check("FlashRAM where RetroArch keeps it, each four bytes reversed",
+          srm[0x28800:0x28804], raw[131072][:4][::-1])
+    check("SRAM too", g.to_library("n64", {".sav": raw[32768]})[0x20800:0x20804],
+          raw[32768][:4][::-1])
+    pak = bytearray(g._blank_pak(0))
+    ident = pak[32:64]
+    total = sum(int.from_bytes(ident[i:i + 2], "big") for i in range(0, 28, 2)) & 0xFFFF
+    check("an empty Controller Pak is a formatted one",
+          (len(pak), int.from_bytes(ident[28:30], "big"), int.from_bytes(ident[30:32], "big"),
+           pak[0x101], g._pak_empty(bytes(pak))),
+          (32768, total, (0xFFF2 - total) & 0xFFFF, (3 * 123) & 0xFF, True))
+    pak[0x300:0x306] = b"NGE01\1"
+    both = g.to_library("n64", {".mpk": bytes(pak)}, base=srm)
+    check("a Controller Pak joins the save it belongs to",
+          g.for_device("n64", both, chip=131072), {".sav": raw[131072], ".mpk": bytes(pak)})
+    check("a device without one leaves the NAS's alone",
+          g.to_library("n64", {".sav": raw[131072]}, base=both), both)
+    check("no save yet: nothing to write",
+          g.for_device("n64", g.to_library("n64", {".sav": b"\xff" * 512}), chip=512), {})
+    check("a file copied as it was is put right", g.library_form("n64", raw[131072]), srm)
+    for what, call in (("an unknown N64 form is refused", lambda: g.library_form("n64", b"x" * 99)),
+                       ("and a device file of an odd size",
+                        lambda: g.to_library("n64", {".sav": b"x" * 99})),
+                       ("an EEPROM nobody knows the size of isn't guessed",
+                        lambda: g.for_device("n64", g.to_library("n64", {".sav": raw[512]})))):
+        try:
+            call()
+            got = "no error"
+        except ValueError:
+            got = "refused"
+        check(what, got, "refused")
+    parts = {".eep": raw[2048], ".fla": g._swap4(raw[131072])}
+    srm = g.to_library("n64", parts)
+    check("an emulator's separate files, there and back", g.for_device("n64", srm, parts), parts)
+    # GBA: RetroArch writes 128 KB whatever the game has.
+    for chip, size, name in ((b"EEPROM_V124", 8192, "eep"), (b"SRAM_V113", 32768, "sram"),
+                             (b"FLASH512_V131", 65536, "flash")):
+        rom = os.path.join(HOME, f"chip-{name}.gba")
+        with open(rom, "wb") as fh:
+            fh.write(b"\0" * 64 + chip + b"\0" * 64)
+        save = bytes(i % 200 for i in range(size))
+        check(f"GBA {name}: the Pocket gets the game's own size",
+              len(g.for_device("gba", save + b"\xff" * (131072 - size), rom=rom)[".sav"]), size)
+    clock = b"clock-after-save"
+    rom = os.path.join(HOME, "chip-sram.gba")
+    save = bytes(i % 200 for i in range(32768))
+    check("what the card keeps after the save (its clock) stays there",
+          (g.to_library("gba", {".sav": save + clock}, rom=rom),
+           g.for_device("gba", save[::-1], {".sav": save + clock}, rom)),
+          (save, {".sav": save[::-1] + clock}))
+
+
+def test_pocket_every_way():
+    print("Analogue Pocket: N64, asked before the card is written, while it stays in")
+    card = os.path.join(HOME, "pocket-n64")
+    for d in ("Cores", "Platforms", "Saves/n64/common", "Assets/n64/common"):
+        os.makedirs(os.path.join(card, d), exist_ok=True)
+    game = {"id": "n64flash", "system": "n64", "stem": "Mask (USA)", "title": "Mask",
+            "rel": "n64/Mask (USA).z64", "launch": "Mask (USA).z64", "size": 64}
+    library, g.read_library = g.read_library, lambda *a, **k: [game]
+    window, g.card_window_here = g.card_window_here, lambda: False
+    notes, notify = [], g.notify
+    g.notify = lambda title, text: notes.append(text)
+    roots, asked = g.saves_roots, g.ask_for_card
+    try:
+        rom = os.path.join(card, "Assets", "n64", "common", "Mask (USA).z64")
+        with open(rom, "wb") as fh:
+            fh.write(b"\0" * 0x3B + b"NZSE\0")
+        write(os.path.join(card, "Assets", "n64", "common", "n64savedb.txt"),
+              "# list\nNZS? flash # Mask\n")
+        check("the core's list says which chip", g.n64_chip(card, rom), 131072)
+        sav = os.path.join(card, "Saves", "n64", "common", "Mask (USA).sav")
+        one, two = bytes(range(256)) * 512, bytes(range(255, -1, -1)) * 512
+        def put(path, data):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as fh:
+                fh.write(data)
+        def get(path):
+            with open(path, "rb") as fh:
+                return fh.read()
+        put(sav, one)
+        res = g.sync_pocket(card, "Kim")
+        nas = g.nas_battery("Kim", game)[0]
+        check("N64: to the NAS as RetroArch keeps it",
+              (res["to_nas"], len(get(nas)), get(nas) == g.to_library("n64", {".sav": one})),
+              (["Mask"], 296960, True))
+        check("again: nothing to do", (lambda r: (r["to_nas"], r["to_pocket"], r["waiting"]))(
+            g.sync_pocket(card, "Kim")), ([], [], []))
+        # An older version copied the card's file as it was.
+        put(nas, one)
+        res = g.sync_pocket(card, "Kim")
+        check("a raw copy on the NAS is put right", (res["to_nas"], len(get(nas))),
+              (["Mask"], 296960))
+        def play_on(data):
+            """Played further on another device."""
+            put(nas, g.to_library("n64", {".sav": data}, base=get(nas)))
+            rec = g.read_save("Kim", game)
+            rec.update(updated=rec["updated"] + 5, version=g.save_version(rec) + 1)
+            rec["from"] = "Deck"
+            g.write_json(os.path.join(g.player_save_dir("Kim", game), "save.json"), rec)
+        play_on(two)
+        res = g.sync_pocket(card, "Kim", to_card=False)
+        check("a newer save waits for a yes",
+              ([w["title"] for w in res["waiting"]], get(sav) == one), (["Mask"], True))
+        res = g.sync_pocket(card, "Kim", to_card={"n64flash"})
+        check("yes: on the card, as the Pocket keeps it",
+              (res["to_pocket"], get(sav) == two), (["Mask"], True))
+        # Memory lost, and the card has a save the NAS had before.
+        os.unlink(g.POCKET_STATE)
+        put(sav, one)
+        hist = os.path.join(g.player_save_dir("Kim", game), "history", "2026-01-01_000000",
+                            "retroarch", "saves", "Mask (USA).srm")
+        put(hist, g.to_library("n64", {".sav": one}))
+        res = g.sync_pocket(card, "Kim", to_card=False)
+        check("the card has an older save of the same game: offered, no question of which",
+              ([w["title"] for w in res["waiting"]], res["conflicts"]), (["Mask"], []))
+        # Both changed: never replaced, and one copy kept however often it looks.
+        g.sync_pocket(card, "Kim")
+        put(sav, bytes(131072 - 1) + b"p")
+        play_on(bytes(131072 - 1) + b"q")
+        for _ in range(3):
+            res = g.sync_pocket(card, "Kim", to_card=False)
+        check("played on both: kept once, the card not offered a replacement",
+              (len(res["conflicts"]), res["waiting"], len(g.save_conflicts("Kim", game)),
+               get(sav)[-1:]), (1, [], 1, b"p"))
+        kept = g.save_conflicts("Kim", game)[0]
+        check("the kept one is RetroArch's form too", os.path.getsize(os.path.join(
+            g.player_save_dir("Kim", game), "conflicts", kept["name"], "retroarch",
+            kept["files"][0])), 296960)
+        g.resolve_conflict("Kim", game)
+        check("picked: now it is offered", [w["title"] for w in g.sync_pocket(
+            card, "Kim", to_card=False)["waiting"]], ["Mask"])
+        g.sync_pocket(card, "Kim")
+        # While the card stays in.
+        answers, g.ask_for_card = [], lambda root, waiting, who: answers.append(
+            [w["title"] for w in waiting]) or True
+        player, g.pocket_player = g.pocket_player, lambda cfg=None: "Kim"
+        try:
+            watch = g.PocketCard(card)
+            watch.look(0)
+            check("card in, all in step: no question", (answers, watch.asking), ([], None))
+            play_on(one)
+            check("not due until something changes", watch.due(1), False)
+            check("due again after a while", watch.due(g.CARD_FULL_LOOK), True)
+            watch.look(g.CARD_FULL_LOOK)
+            watch.asking.join(20)
+            check("a new save while it stays in: asked, then on the card",
+                  (answers, get(sav) == one), ([["Mask"]], True))
+            play_on(two)
+            g.ask_for_card = lambda root, waiting, who: answers.append("no") and False
+            watch.look(300)
+            watch.asking.join(20)
+            before = len(answers)
+            watch.look(600)
+            check("not now: the card is left, and not asked again for the same save",
+                  (get(sav) == one, len(answers)), (True, before))
+        finally:
+            g.pocket_player = player
+        # A full first drive.
+        spare = os.path.join(HOME, "spare-saves")
+        os.makedirs(spare, exist_ok=True)
+        first = g.saves_root()
+        g.saves_roots = lambda cfg=None: [first, spare]
+        real = g.write_checked
+        def full(path, data):
+            if path.startswith(first):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real(path, data)
+        g.write_checked = full
+        try:
+            play_on(one)
+            g.sync_pocket(card, "Kim")          # in step again
+            put(sav, two)
+            res = g.sync_pocket(card, "Kim")
+            check("the first drive full: the save goes on to the next",
+                  (res["to_nas"], res["failed"], g.save_home("Kim", game)), (["Mask"], [], spare))
+            g.saves_roots = lambda cfg=None: [first]
+            shutil.rmtree(os.path.join(first, "n64", "Mask (USA)"), ignore_errors=True)
+            put(sav, one)
+            res = g.sync_pocket(card, "Kim")
+            check("nowhere to go: said, not called up to date",
+                  (res["to_nas"], "could not be synced" in g.pocket_summary(res),
+                   "up to date" in g.pocket_summary(res)), ([], True, False))
+        finally:
+            g.write_checked = real
+    finally:
+        g.read_library, g.card_window_here, g.notify = library, window, notify
+        g.saves_roots, g.ask_for_card = roots, asked
+
+
+def test_saves_layout():
+    print("the saves folder: by console, then game, then player")
+    shares = [{"what": "//NAS.local/Share", "where": "/mnt/nas/share"}]
+    check("smb:// as the file manager shows it",
+          g.nas_path("smb://nas.local/Share/Game_Roms/saves/", shares),
+          "/mnt/nas/share/Game_Roms/saves")
+    check("//nas/share too, spaces as %20",
+          g.nas_path("//nas.local/share/My%20Games", shares), "/mnt/nas/share/My Games")
+    check("a plain folder as it is", g.nas_path("/srv/games", shares), "/srv/games")
+    root = g.saves_root()
+    os.makedirs(os.path.join(root, "PlayStation 1"), exist_ok=True)
+    g._CONSOLE_DIRS.clear()
+    psx = {"system": "psx", "stem": "Crash Bandicoot (USA)"}
+    check("a console folder already there is used",
+          g.player_save_dir("Alex", psx),
+          os.path.join(root, "PlayStation 1", "Crash Bandicoot (USA)", "Alex"))
+    check("otherwise named by the console",
+          g.player_save_dir("Alex", {"system": "n64", "stem": "Mario"}),
+          os.path.join(root, "n64", "Mario", "Alex"))
+    check("Cachy Console's own files kept out of the way",
+          os.path.dirname(g.players_file()), os.path.join(root, ".cachy-console"))
+
+
+def _installed(game, body="rom"):
+    """A game as if downloaded to this PC."""
+    write(g.local_launch(game), body)
+    state = g.load_state()
+    state["games"].setdefault(game["id"], {})["installed"] = True
+    g.save_state(state)
+
+
+def test_emulator_folders():
+    print("downloaded games in each emulator's own game list, never the NAS")
+    conf = os.path.join(HOME, "emu")
+    g.ctl.HOME, g.ctl.CONFIG_HOME = conf, os.path.join(conf, ".config")
+    g.ctl.DOLPHIN = os.path.join(conf, "dolphin")
+    g.EMU_FOLDERS_STATE = os.path.join(HOME, "emulator-folders.json")
+    files = g.emulator_folder_settings()
+    write(files["dolphin"][0], "[General]\nRecursiveISOPaths = True\nISOPath0 = /local/gc\n"
+                               "ISOPaths = 2\nISOPath1 = /local/wii\n\n[Core]\nCPUThread = True\n")
+    write(files["duckstation"][0], "[Main]\nX = 1\n\n[GameList]\nRecursivePaths = /local/psx\n")
+    write(files["cemu"][0], "<content>\n    <GamePaths>\n\t\t<Entry>/local/wiiu</Entry>\n"
+                            "\t</GamePaths>\n</content>\n")
+    write(files["eden"][0], "[UI]\nPaths\\gamedirs\\1\\path=/local/switch\n"
+                            "Paths\\gamedirs\\size=1\n")
+    write(files["azahar"][0], "[UI]\nPaths\\gamedirs\\1\\path=INSTALLED\n"
+                              "Paths\\gamedirs\\size=1\n")
+    before = {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}
+    lib, local = g.library_root(), g.cache_root()
+    nas_gc = os.path.join(lib, "Nintendo/gamecube")
+    # An older version put the NAS's folder in Dolphin's list.
+    write(files["dolphin"][0], g.dolphin_set(before["dolphin"],
+                                             ["/local/gc", "/local/wii", nas_gc]))
+    g.write_json(g.EMU_FOLDERS_STATE, {"dolphin": [nas_gc]})
+    games = [{"system": "gc", "root": lib, "rel": "Nintendo/gamecube/Melee.rvz"},
+             {"system": "wii", "root": lib, "rel": "Nintendo/wii/Sports/Sports.rvz"},
+             {"system": "wii", "root": lib, "rel": "Nintendo/wii/Kart.wbfs"},
+             {"system": "psx", "root": lib, "rel": "PlayStation 1/Crash (USA)"},
+             {"system": "wiiu", "root": lib, "rel": "Wii U/Mario Kart 8.wux"},
+             {"system": "switch", "root": lib, "rel": "Switch/Zelda.nsp"},
+             {"system": "n3ds", "root": lib, "rel": "3DS/Pokemon.3ds"}]
+    check("a console's folder on the NAS, not each game's (for Wii U keys)",
+          g.console_folders(games)["wii"], [os.path.join(lib, "Nintendo/wii")])
+    real_running = g.ctl.running
+    g.ctl.running = lambda emu: False
+    added = g.sync_emulator_folders(games=games, log=lambda m: None)
+    check("added to every emulator that has a list", sorted(added),
+          ["azahar", "cemu", "dolphin", "duckstation", "eden"])
+    rd = files["dolphin"]
+    check("Dolphin: its own folders, then this PC's downloaded games; the NAS's taken out",
+          rd[2](read(rd[0])), ["/local/gc", "/local/wii", os.path.join(local, "gc"),
+                               os.path.join(local, "wii")])
+    check("no emulator lists a folder on the NAS",
+          [k for k, v in files.items() if os.path.isfile(v[0]) and
+           any(p.startswith(lib) for p in v[2](read(v[0])))], [])
+    check("each console's download folder made, so a downloaded game is listed at once",
+          os.path.isdir(os.path.join(local, "wiiu")), True)
+    check("the rest of Dolphin's settings untouched",
+          "[Core]\nCPUThread = True" in read(rd[0]) and "RecursiveISOPaths = True" in read(rd[0]),
+          True)
+    check("Ryujinx isn't set up any more", "ryujinx" in files, False)
+    for k in ("duckstation", "cemu", "eden", "azahar"):
+        path, systems, rf, _w = files[k]
+        check(f"{k}: its download folder beside its own",
+              rf(read(path))[-1], os.path.join(local, systems[0]))
+    once = {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}
+    shutil.rmtree(lib)                  # the NAS off: downloaded games still play
+    g.sync_emulator_folders(games=games, log=lambda m: None)
+    check("again, NAS off: nothing changes",
+          {k: read(v[0]) for k, v in files.items() if os.path.isfile(v[0])}, once)
+    os.makedirs(lib, exist_ok=True)
+    write(files["eden"][0], "[UI]\nPaths\\gamedirs\\1\\path=/mine\nPaths\\gamedirs\\size=1\n")
+    g.ctl.running = lambda emu: emu.key == "duckstation"
+    g.sync_emulator_folders(g.config() | {"GAMES_IN_EMULATORS": "off"}, games=games,
+                            log=lambda m: None)
+    check("switched off: everything it added taken out",
+          (rd[2](read(rd[0])), read(files["cemu"][0]) == before["cemu"],
+           read(files["azahar"][0]) == before["azahar"]),
+          (["/local/gc", "/local/wii"], True, True))
+    check("folders the user put there stay", files["eden"][2](read(files["eden"][0])),
+          ["/mine"])
+    check("an emulator that is open is left for next time",
+          files["duckstation"][2](read(files["duckstation"][0]))[-1],
+          os.path.join(local, "psx"))
+    g.ctl.running = lambda emu: False
+    g.sync_emulator_folders(games=[], log=lambda m: None)
+    check("no NAS library at all: each emulator still gets this PC's games folders",
+          rd[2](read(rd[0])), ["/local/gc", "/local/wii", os.path.join(local, "gc"),
+                               os.path.join(local, "wii")])
+    g.sync_emulator_folders(g.config() | {"EMUDECK": "off"}, games=[], log=lambda m: None)
+    check("EmuDeck not used with Cachy Console: its emulators left as they were",
+          (rd[2](read(rd[0])), read(files["cemu"][0]) == before["cemu"]),
+          (["/local/gc", "/local/wii"], True))
+    g.ctl.running = real_running
+
+    print("Wii U disc keys and file dialog bookmarks")
+    keys = os.path.join(HOME, "cemu-keys.txt")
+    write(keys, "# comment\n" + "a" * 32 + " # example\n")
+    wiiu = os.path.join(HOME, "nas-wiiu")
+    write(os.path.join(wiiu, "Wii U Keys", "keys.txt"),
+          "# from the NAS\n" + "A" * 32 + " # same key\n" + "b" * 32 + " # Zelda\n")
+    check("keys Cemu lacks are added from the NAS's keys.txt",
+          (g.sync_cemu_keys([wiiu], keys), read(keys).splitlines()[-1]), (1, "b" * 32 + " # Zelda"))
+    check("again: nothing added", g.sync_cemu_keys([wiiu], keys), 0)
+    marks = os.path.join(HOME, "bookmarks")
+    write(marks, f"file:///home/me/Music Music\nfile://{wiiu} Game Library (NAS)\n")
+    g.add_bookmarks([(local, "Downloaded games"), ("/nowhere", "Gone")], marks)
+    g.add_bookmarks([(local, "Downloaded games")], marks)
+    g.drop_bookmark(wiiu, marks)
+    check("Downloaded games added once; an older version's NAS bookmark gone, the user's kept",
+          read(marks), f"file:///home/me/Music Music\nfile://{local} Downloaded games\n")
+
+
+def _sfo(title_id):
+    """A minimal PARAM.SFO with one TITLE_ID entry."""
+    key, value = b"TITLE_ID\0", title_id.encode() + b"\0"
+    keys, values = 20 + 16, 20 + 16 + len(key)
+    head = b"\x00PSF" + (0x101).to_bytes(4, "little") + keys.to_bytes(4, "little") + \
+        values.to_bytes(4, "little") + (1).to_bytes(4, "little")
+    entry = (0).to_bytes(2, "little") + (0x0204).to_bytes(2, "little") + \
+        len(value).to_bytes(4, "little") + len(value).to_bytes(4, "little") + \
+        (0).to_bytes(4, "little")
+    return head + entry + key + value
+
+
+def test_more_emulator_lists():
+    print("RetroArch's playlists, PPSSPP's pinned folders, RPCS3's games: downloaded ones")
+    conf = os.path.join(HOME, "emu2")
+    g.ctl.HOME, g.ctl.CONFIG_HOME, g.ctl.FLATPAK = conf, os.path.join(conf, ".config"), \
+        os.path.join(conf, "flatpak")
+    g.ctl.DOLPHIN = os.path.join(conf, "dolphin")
+    g.EMU_FOLDERS_STATE = os.path.join(HOME, "emulator-folders-2.json")
+    g.RA_DIR = os.path.join(conf, "retroarch")
+    lists = os.path.join(g.RA_DIR, "playlists")
+    write(os.path.join(g.RA_DIR, "retroarch.cfg"),
+          f'libretro_directory = "{g.RA_DIR}/cores"\nplaylist_directory = "{lists}"\n')
+    theirs = "Nintendo - Game Boy (Downloaded).lpl"
+    write(os.path.join(lists, theirs), "the user's own\n")
+    old = "Nintendo - Super Nintendo Entertainment System (NAS).lpl"
+    write(os.path.join(lists, old), "an older version's\n")
+    g.write_json(g.EMU_FOLDERS_STATE, {"retroarch": [old]})
+    ppsspp = g.emulator_folder_settings()["ppsspp"][0]
+    write(ppsspp, "[General]\nCurrentDirectory = /local/psp\n")
+    write(os.path.join(g.ctl.CONFIG_HOME, "rpcs3", "games.yml"), "BLES00001: /mine/\n")
+    lib, local = g.library_root(), g.cache_root()
+    snes = {"id": "t-snes", "system": "snes", "root": lib, "rel": "SNES/Metroid.sfc",
+            "launch": "Metroid.sfc", "title": "Super Metroid", "files": ["Metroid.sfc"]}
+    snes2 = {"id": "t-snes2", "system": "snes", "root": lib, "rel": "SNES/Mana.sfc",
+             "launch": "Mana.sfc", "title": "Secret of Mana", "files": ["Mana.sfc"], "size": 3}
+    gb = {"id": "t-gb", "system": "gb", "root": lib, "rel": "GB/Tetris.gb", "launch": "Tetris.gb",
+          "title": "Tetris", "files": ["Tetris.gb"]}
+    ps3 = {"id": "t-ps3", "system": "ps3", "root": lib, "rel": "PS3/Demon's Souls",
+           "launch": "Demon's Souls/PS3_GAME/USRDIR/EBOOT.BIN", "title": "Demon's Souls",
+           "files": ["Demon's Souls"]}
+    psp = {"id": "t-psp", "system": "psp", "root": lib, "rel": "PSP/Daxter.iso",
+           "launch": "Daxter.iso", "title": "Daxter", "files": ["Daxter.iso"]}
+    games = [snes, snes2, gb, ps3, psp]
+    _installed(snes)
+    _installed(ps3)
+    with open(os.path.join(g.local_dir(ps3), "Demon's Souls", "PS3_GAME", "PARAM.SFO"),
+              "wb") as fh:
+        fh.write(_sfo("BLUS30443"))
+    check("a PS3 game's title id, read from its PARAM.SFO",
+          g.ps3_title_id(os.path.join(g.local_dir(ps3), "Demon's Souls")), "BLUS30443")
+    real = g.pick_parser, g.load_parsers, g.ctl.running, g.read_library
+    cores = {"snes": "snes9x", "gb": "gambatte"}
+    g.pick_parser = lambda system, parsers, paths=None, **k: \
+        {"args": f"-L ${{racores}}/{cores[system]}_libretro.so"} if system in cores else None
+    g.load_parsers = lambda: {}
+    g.ctl.running = lambda emu: False
+    g.read_library = lambda: games
+    g.sync_emulator_folders(games=games, log=lambda m: None)
+    mine = os.path.join(lists, "Nintendo - Super Nintendo Entertainment System (Downloaded).lpl")
+    data = json.loads(read(mine))
+    check("a playlist per RetroArch console: downloaded games only, opened from this PC",
+          ([i["label"] for i in data["items"]], data["items"][0]["path"],
+           data["items"][0]["core_path"], data["items"][0]["db_name"]),
+          (["Super Metroid"], os.path.join(local, "snes", "Metroid.sfc"),
+           os.path.join(g.RA_DIR, "cores", "snes9x_libretro.so"),
+           "Nintendo - Super Nintendo Entertainment System.lpl"))
+    check("an older version's NAS playlist gone; none for a console with nothing downloaded; "
+          "the user's own left alone",
+          (sorted(os.listdir(lists)), read(os.path.join(lists, theirs))),
+          (sorted([theirs, os.path.basename(mine)]), "the user's own\n"))
+    check("PPSSPP: the PSP download folder pinned, its own setting kept",
+          (g.ppsspp_folders(read(ppsspp)), "CurrentDirectory = /local/psp" in read(ppsspp)),
+          ([os.path.join(local, "psp")], True))
+    yml = os.path.join(g.ctl.CONFIG_HOME, "rpcs3", "games.yml")
+    check("RPCS3: the downloaded game by its title id, the user's kept",
+          read(yml), "BLES00001: /mine/\nBLUS30443: "
+          f"{os.path.join(g.local_dir(ps3), 'Demon' + chr(39) + 's Souls')}/\n")
+    write(os.path.join(lib, "SNES", "Mana.sfc"), "rom")
+    g.copy_game(snes2)
+    check("downloading a game puts it in the playlist at once",
+          [i["label"] for i in json.loads(read(mine))["items"]],
+          ["Secret of Mana", "Super Metroid"])
+    g.remove_local(snes)
+    g.remove_local(snes2)
+    g.remove_local(ps3)
+    check("removing the last one takes the playlist and RPCS3's entry out",
+          (sorted(os.listdir(lists)), read(yml)), ([theirs], "BLES00001: /mine/\n"))
+    g.pick_parser, g.load_parsers, g.ctl.running, g.read_library = real
+
+
+def test_open_emulator():
+    print("an emulator opened by itself asks which downloaded game")
+    import argparse
+    ran = []
+    real = (g.emulator_games, g.subprocess.call)
+    try:
+        g.subprocess.call = lambda argv, **kw: ran.append(argv) or 0
+        g.emulator_games = lambda key, *a, **k: []
+        code = g.cmd_open_emulator(argparse.Namespace(launcher="/x/roms/emulators/dolphin-emu.sh"))
+        check("no downloaded games: the emulator opens straight away", (code, ran),
+              (0, [["bash", "/x/roms/emulators/dolphin-emu.sh"]]))
+        ran.clear()
+        env = {k: os.environ.pop(k) for k in ("DISPLAY", "WAYLAND_DISPLAY") if k in os.environ}
+        g.emulator_games = lambda key, *a, **k: [{"id": "x", "title": "X", "system": "gc"}]
+        try:
+            g.cmd_open_emulator(argparse.Namespace(launcher="/x/a.AppImage"))
+        finally:
+            os.environ.update(env)
+        check("no screen to ask on: it still opens", ran, [["/x/a.AppImage"]])
+    finally:
+        g.emulator_games, g.subprocess.call = real
+    check("its key comes from EmuDeck's launcher name",
+          g.emulator_key("/x/roms/emulators/dolphin-emu.sh"), "dolphin")
+
+
+def test_found_saves():
+    print("saves found on the NAS in other layouts")
+    root = g.saves_root()
+    psx = os.path.join(root, "psx")
+    write(os.path.join(psx, "Old.srm"), "old")
+    with open(os.path.join(psx, "Crash (USA).srm"), "wb") as fh:
+        fh.write(b"\0" * g.PSX_CARD)
+    write(os.path.join(psx, "libretro.core", "Crash (USA).state.auto"), "state")
+    write(os.path.join(psx, "libretro.core", "Crash (USA).state.auto.png"), "png")
+    gci = os.path.join(root, "gamecube", "dolphin-emu", "User", "GC", "USA", "01-GZLE-x.gci")
+    write(gci, "card")
+    write(os.path.join(root, "wii", "User", "Wii", "shared2", "sys", "SYSCONF"), "menu")
+    write(os.path.join(root, "wii", "User", "Wii", "title", "00010000", "525a4445", "data",
+                       "save.bin"), "wii-save")
+    disc = os.path.join(HOME, "discs", "gc", "Zelda (USA).rvz")
+    os.makedirs(os.path.dirname(disc))
+    with open(disc, "wb") as fh:
+        fh.write(b"RVZ\x01" + b"\0" * (0x58 - 4) + b"GZLE01" + b"\0" * 16)
+    wdisc = os.path.join(HOME, "discs", "wii", "Kart (USA).iso")
+    os.makedirs(os.path.dirname(wdisc))
+    with open(wdisc, "wb") as fh:
+        fh.write(b"RZDE01" + b"\0" * 16)
+    zelda = {"id": "gc-zelda", "system": "gc", "stem": "Zelda (USA)", "title": "Zelda",
+             "rel": "gc/Zelda (USA).rvz", "launch": "Zelda (USA).rvz", "folder": False,
+             "root": os.path.join(HOME, "discs"), "size": 1}
+    kart = {"id": "wii-kart", "system": "wii", "stem": "Kart (USA)", "title": "Kart",
+            "rel": "wii/Kart (USA).iso", "launch": "Kart (USA).iso", "folder": False,
+            "root": os.path.join(HOME, "discs"), "size": 1}
+    check("a disc's id read from an RVZ's header", g.disc_id(zelda), "GZLE01")
+    games = g.read_library() + [zelda, kart]
+    crash = next(x for x in games if x["title"] == "Crash")
+    players, found = g.walk_nas_saves(root)
+    g.match_found(found, games)
+    by = {(e["kind"], os.path.basename(e["path"])): e.get("game") for e in found}
+    check("a memory card file matched by name", by.get(("battery", "Crash (USA).srm")),
+          crash["id"])
+    check("a save state (and its picture) too",
+          (by.get(("state", "Crash (USA).state.auto")),
+           len(next(e for e in found if e["kind"] == "state")["files"])), (crash["id"], 2))
+    check("a GameCube card save matched by the disc's id", by.get(("gci", "01-GZLE-x.gci")),
+          "gc-zelda")
+    check("a Wii save matched by its title id", by.get(("wii", "data")), "wii-kart")
+    check("the Wii menu's own files are nobody's save",
+          any("SYSCONF" in f for e in found for f in e["files"]), False)
+    check("a save with no game left unmatched", by.get(("battery", "Old.srm"), "?"), None)
+    card = next(e for e in found if e["kind"] == "battery" and e.get("game") == crash["id"])
+    check("DuckStation gets a PlayStation card under the game's names",
+          sorted(g.found_targets(card, crash, "duckstation")),
+          ["saves/Crash (USA)_1.mcd", "saves/Crash_1.mcd"])
+    check("RetroArch the same file as its .srm",
+          list(g.found_targets(card, crash, "retroarch")), ["saves/Crash (USA).srm"])
+    state = next(e for e in found if e["kind"] == "state")
+    check("a RetroArch save state is no use to DuckStation",
+          g.found_targets(state, crash, "duckstation"), {})
+    gc = next(e for e in found if e["kind"] == "gci")
+    check("a GameCube save goes on Dolphin's card A",
+          list(g.found_targets(gc, zelda, "dolphin")), ["GC/USA/Card A/01-GZLE-x.gci"])
+    g._NAS_SAVES.clear()
+    session = g.Session(crash)
+    check("a found save is offered to a player with no save of their own",
+          (bool(session.found_saves()), session.needs_save_question("Bea")), (True, True))
+    quiet(g.import_found, card, "Bea", crash, "duckstation")
+    rec = g.read_save("Bea", crash)
+    check("used, it becomes that player's save",
+          (rec["emulator"], rec["files"]), ("duckstation",
+                                            ["saves/Crash (USA)_1.mcd", "saves/Crash_1.mcd"]))
+    check("the card's bytes copied in, the found file left where it was",
+          (os.path.getsize(os.path.join(g.save_files_dir("Bea", crash, "duckstation"),
+                                        "saves", "Crash_1.mcd")),
+           os.path.exists(os.path.join(psx, "Crash (USA).srm"))), (g.PSX_CARD, True))
+    g._NAS_SAVES.clear()
+    data = g.nas_saves(fresh=True)
+    check("listed with every save on the NAS: the player's and the found ones",
+          ([w for w, _ in data["players"].get(crash["id"], [])],
+           len(data["found"].get(crash["id"], []))), (["Bea"], 2))
+    check("and shown on the game's screen",
+          any(x.startswith("Found on the NAS") for x in g.save_lines(crash, ["Bea"])), True)
+
+
+def test_system_files():
+    print("keys, BIOS and firmware from the NAS library")
+    bios = os.path.join(EMU, "bios")
+    os.makedirs(bios, exist_ok=True)
+    ryu = os.path.join(HOME, ".config", "Ryujinx")
+    os.makedirs(ryu, exist_ok=True)
+    write(os.path.join(NAS, "Switch Keys", "prod.keys"), "new-keys")
+    write(os.path.join(NAS, "playstation bios", "scph1001.bin"), "bios")
+    write(os.path.join(NAS, "BIOS", "BIOS_CD_U.BIN"), "segacd")
+    write(os.path.join(NAS, "BIOS", "gba_bios.bin"), "nas-gba")
+    write(os.path.join(bios, "gba_bios.bin"), "mine!")
+    write(os.path.join(ryu, "system", "prod.keys"), "old")
+    os.utime(os.path.join(ryu, "system", "prod.keys"), (1, 1))
+    gta = os.path.join(NAS, "playstation", "PlayStation 1", "Grand Theft Auto (USA)")
+    write(os.path.join(gta, "dc_boot.bin"), "inside a game")
+    fw = os.path.join(NAS, "Switch Keys", "Firmware.19.0.1")
+    for i in range(22):
+        write(os.path.join(fw, f"{i:032x}" + (".cnmt.nca" if i % 2 else ".nca")), "nca")
+    eden = os.path.join(HOME, ".local", "share", "eden")
+    os.makedirs(eden, exist_ok=True)
+    write(os.path.join(LAUNCHERS, "pcsx2-qt.sh"), "#!/bin/sh\n", 0o755)
+    real_running = g.ctl.running
+    g.ctl.running = lambda emu: False          # never this PC's own Ryujinx
+    try:
+        lines = []
+        n = g.sync_system_files(log=lines.append)
+        check("Switch keys to Ryujinx, the older ones kept dated",
+              (read(os.path.join(ryu, "system", "prod.keys")),
+               any(f.startswith("prod.keys.bak-") for f in os.listdir(os.path.join(ryu, "system")))),
+              ("new-keys", True))
+        check("and to Eden", read(os.path.join(eden, "keys", "prod.keys")), "new-keys")
+        check("a PlayStation BIOS under the name RetroArch's cores look for",
+              read(os.path.join(bios, "scph1001.bin")), "bios")
+        check("Sega CD BIOS in the case its cores want",
+              os.path.exists(os.path.join(bios, "bios_CD_U.bin")), True)
+        check("a BIOS already here is never replaced", read(os.path.join(bios, "gba_bios.bin")),
+              "mine!")
+        check("nothing taken from inside a game's own folder",
+              os.path.exists(os.path.join(bios, "dc", "dc_boot.bin")), False)
+        reg = os.path.join(eden, "nand", "system", "Contents", "registered")
+        check("Switch firmware copied for Eden", len(os.listdir(reg)), 22)
+        ryu_reg = os.path.join(ryu, "bis", "system", "Contents", "registered")
+        sample = sorted(os.listdir(fw))[1]
+        check("and laid out as Ryujinx's own installer does (<file>/00)",
+              (len(os.listdir(ryu_reg)), read(os.path.join(ryu_reg, sample, "00"))), (22, "nca"))
+        check("what is still missing is said", any("PCSX2 needs" in x for x in lines), True)
+        lines2 = []
+        check("a second run has nothing to do",
+              (n > 0, g.sync_system_files(log=lines2.append)), (True, 0))
+    finally:
+        g.ctl.running = real_running
+        os.unlink(os.path.join(LAUNCHERS, "pcsx2-qt.sh"))
+        shutil.rmtree(eden)
+
+
+def test_nas_setup():
+    print("a NAS with no games folder yet gets one")
+    folder = os.path.join(HOME, "fresh-nas", "Games")
+    made = quiet(g.nas_prepare, folder)[0]
+    parsers = g.load_parsers()
+    names = sorted(os.listdir(folder))
+    check("a folder per console this PC plays, saves, BIOS and a note",
+          ("saves" in names, "BIOS" in names, "README - Cachy Console.txt" in names,
+           len(made) == len(g.playable_systems(parsers)) + 2), (True, True, True, True))
+    snes_dir = os.path.join(folder, g.console_folder_name("snes", g.alias_table({}, {}, parsers)))
+    write(os.path.join(snes_dir, "Test Game (USA).sfc"), "rom")
+    found = g.scan_library(folder, parsers, g.alias_table({}, {}, parsers))
+    check("and the scan reads a game put in it", [(x["system"], x["title"]) for x in found],
+          [("snes", "Test Game")])
+    check("made again: nothing changes", quiet(g.nas_prepare, folder)[0], [])
+    write(os.path.join(EMU, "roms", "snes", "Brand New (USA).sfc"), "new")
+    write(os.path.join(EMU, "roms", "snes", "Super Metroid (Japan, USA) (En,Ja).sfc"), "dup")
+    write(os.path.join(EMU, "roms", "snes", "systeminfo.txt"), "info")
+    only = g.roms_not_on_nas()
+    check("games only on this PC are found (and not ones already on the NAS)",
+          [os.path.basename(f) for f in only.get("snes", [])], ["Brand New (USA).sfc"])
+    lines = g.report_lines(g.nas_report())
+    check("the check says where the games folder is and what is only on this PC",
+          (any(x.startswith("Games folder: ") for x in lines),
+           any("only on this PC" in x for x in lines)), (True, True))
+    shutil.rmtree(os.path.join(EMU, "roms"))
+
+
+def test_emudeck_question():
+    print("EmuDeck: asked, not assumed")
+    settings = g.emudeck.EMUDECK_SETTINGS
+    had = os.path.exists(settings)
+    calls = []
+    real = (g.set_config, g.sync_emulator_folders, g.sync_system_files)
+    try:
+        write(settings, "")
+        check("EmuDeck here and never answered: asked",
+              g.emudeck_pending({"EMUDECK": "ask"}), True)
+        check("answered either way: not asked again",
+              (g.emudeck_pending({"EMUDECK": "on"}), g.emudeck_pending({"EMUDECK": "off"})),
+              (False, False))
+        entries = g.steam_entries([], "/x/games", store=False, setup=True)
+        check("a Steam tile asks the question in console mode",
+              [(e["LaunchOptions"], e["tags"]) for e in entries],
+              [("emudeck-setup", {"0": g.COLLECTION})])
+        g.set_config = lambda k, v: calls.append((k, v)) or True
+        g.sync_emulator_folders = lambda *a, **k: calls.append("folders")
+        g.sync_system_files = lambda *a, **k: calls.append("keys") or 0
+        quiet(g.emudeck_integrate, False)
+        check("no: kept, and EmuDeck's emulators left alone", calls, [("EMUDECK", "off")])
+        calls.clear()
+        quiet(g.emudeck_integrate, True)
+        check("yes (also later, after a no): set up right away",
+              calls[:3], [("EMUDECK", "on"), "folders", "keys"])
+        os.unlink(settings)
+        check("no EmuDeck: nothing to ask", g.emudeck_pending({"EMUDECK": "ask"}), False)
+    finally:
+        g.set_config, g.sync_emulator_folders, g.sync_system_files = real
+        if had:
+            write(settings, "")
+    toml = 'installDirs = ["/a"]\ninstallDirsEnabled = [true]\n'
+    new = g.shadps4_set(toml, ["/a", "/b"])
+    check("shadPS4's game folders, with their on switches",
+          (g.shadps4_folders(new), "installDirsEnabled = [true, true]" in new),
+          (["/a", "/b"], True))
+    check("Eden and shadPS4 list downloaded games too",
+          {"eden", "shadps4"} <= set(g.emulator_folder_settings()), True)
+
+
+def test_save_versions():
+    print("save versions: playing in two places never loses a save")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    play(game, "Vic", save="new", fake="vic-1")
+    rec = g.read_save("Vic", game) or {}
+    check("a save has a version, and says where it was made",
+          (rec["version"], rec["from"]), (1, g.device_name()))
+    play(game, "Vic", save="continue", fake="vic-2")
+    check("each save moves it on", g.save_version(g.read_save("Vic", game)), 2)
+    # This PC starts from version 2; meanwhile a handheld saves version 3
+    # (its clock far behind, as after days offline); then this PC sends.
+    session = g.Session(game)
+    key = f"saves/{game['stem']}.srm"
+    quiet(g.prepare_saves, game, "Vic", "continue", session.emu, session.roots)
+    nas = os.path.join(g.save_files_dir("Vic", game, "retroarch"), key)
+    write(nas, "from-the-handheld\n")
+    rec = g.read_save("Vic", game)
+    rec.update(version=3, base=2, updated=0, **{"from": "Handheld"})
+    g.write_json(os.path.join(g.player_save_dir("Vic", game), "save.json"), rec)
+    with open(srm, "a") as fh:
+        fh.write("vic-3\n")
+    quiet(g.push_saves, game, "Vic", session.emu, session.roots, [key])
+    check("the NAS's newer version is not overwritten", read(nas), "from-the-handheld\n")
+    kept = g.save_conflicts("Vic", game)
+    check("this PC's save is kept beside it", (len(kept), kept[0]["from"] if kept else None),
+          (1, g.device_name()))
+    check("and listed with the game", any("two places" in x
+                                          for x in g.save_lines(game, ["Vic"])), True)
+    g.resolve_conflict("Vic", game, None)
+    check("keeping the NAS's: version moves on, the other goes to history",
+          (g.save_version(g.read_save("Vic", game)), g.save_conflicts("Vic", game),
+           any("vic-3" in read(os.path.join(t, f)) for t, _, fs in os.walk(
+               os.path.join(g.player_save_dir("Vic", game), "history")) for f in fs)),
+          (4, [], True))
+    play(game, "Vic", save="continue", fake="vic-4")
+    check("playing again starts from the kept one", read(srm), "from-the-handheld\nvic-4\n")
+    hist = g.save_history("Vic", game)
+    check("older saves are listed, newest first",
+          len(hist) >= 2 and hist[0]["when"] >= hist[-1]["when"], True)
+    oldest = hist[-1]["stamp"]
+    g.restore_history("Vic", game, oldest)
+    check("an older save put back", read(nas).startswith("vic-1"), True)
+    check("and the one it replaced kept, so it can be undone",
+          any("vic-4" in read(os.path.join(t, f)) for t, _, fs in os.walk(
+              os.path.join(g.player_save_dir("Vic", game), "history")) for f in fs), True)
+    base = os.path.join(HOME, "prune", "history")
+    for i in range(30):
+        os.makedirs(os.path.join(base, f"2026-12-{i % 28 + 1:02d}_1200{i:02d}"))
+    for m in range(1, 7):
+        for d in (3, 9, 20):
+            os.makedirs(os.path.join(base, f"2025-{m:02d}-{d:02d}_120000"))
+    g.prune_history(os.path.dirname(base))
+    left = sorted(os.listdir(base))
+    check("history: the newest 20 kept, then one a month",
+          (len(left), sum(n.startswith("2025-") for n in left)), (26, 6))
+
+
+_BROADWAY = []
+
+
+def broadway():
+    """One off-screen display for every window test: GTK stays tied to the
+    first display it opens, so it is shared and closed when the run ends."""
+    if not _BROADWAY:
+        bw = shutil.which("broadwayd")
+        if not bw:
+            return False
+        import atexit
+        proc = subprocess.Popen([bw, ":23"], stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL)
+        atexit.register(proc.terminate)
+        time.sleep(1)
+        os.environ.update(GDK_BACKEND="broadway", BROADWAY_DISPLAY=":23")
+        _BROADWAY.append(proc)
+    return True
+
+
+def test_room_and_tidy():
+    print("making room: only games whose saves are safe, least played first")
+    games, stems = [], set()
+    for x in g.read_library():
+        if x["stem"] not in stems:
+            stems.add(x["stem"])
+            games.append(x)
+    games = games[:3]
+    for x in games:
+        rom = os.path.join(x["root"], x["rel"])
+        if not os.path.exists(rom):
+            write(rom, "rom\n")
+        _installed(x)
+    state = g.load_state()
+    state["games"][games[0]["id"]]["played"] = time.time() - 90 * 86400
+    state["games"][games[1]["id"]]["played"] = time.time()
+    state["games"][games[2]["id"]].update(played=1, pending=True)
+    g.save_state(state)
+    order = [x["id"] for x in g.removable_games(games)]
+    check("a game whose save hasn't reached the NAS is never offered",
+          games[2]["id"] in order, False)
+    check("the one played longest ago first", order[:2], [games[0]["id"], games[1]["id"]])
+    code, out = quiet(g.cmd_tidy, argparse.Namespace(days=60, dry_run=False))
+    check("tidy removes only what wasn't played for the days given",
+          (g.is_installed(games[0]), g.is_installed(games[1]), g.is_installed(games[2])),
+          (False, True, True))
+
+
+def test_download_queue():
+    print("the Game Library's download queue")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    try:
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        games = [x for x in g.read_library() if x["system"] == "snes"][:2]
+        for x in games:
+            rom = os.path.join(x["root"], x["rel"])
+            if not os.path.exists(rom):
+                write(rom, "rom\n")
+            if g.is_installed(x):
+                g.remove_local(x)
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        g.live_add_tile = lambda *a, **k: None
+        seen = []
+
+        def go():
+            st.show_grid()
+            for x in games:
+                st.enqueue(x, g.Session(x), "Queue", "new")
+            seen.append(st.badges[games[1]["id"]].get_text()
+                        if games[1]["id"] in st.badges else None)
+            GLib.timeout_add(200, wait)
+            return False
+
+        def wait():
+            if st.downloading or st.queue:
+                return True
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(go)
+        GLib.timeout_add(20000, Gtk.main_quit)
+        Gtk.main()
+        check("both downloaded, one after the other, with the player's save set up",
+              ([g.is_installed(x) for x in games],
+               g.load_state()["games"][games[1]["id"]].get("owner")), ([True, True], "Queue"))
+    finally:
+        pass
+
+
+def test_rom_ids():
+    print("a game known by its contents, whatever its file is called")
+    import zlib
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    with open(rom, "rb") as fh:
+        want = f"{zlib.crc32(fh.read()) & 0xFFFFFFFF:08x}"
+    check("a cartridge's checksum", g.game_ids(game), {"rom_crc": want})
+    card = os.path.join(HOME, "pocket-renamed")
+    os.makedirs(os.path.join(card, "Assets", "snes", "common"))
+    shutil.copy(rom, os.path.join(card, "Assets", "snes", "common", "SM renamed.sfc"))
+    crc = g.file_crc(g.pocket_rom(card, "snes", "SM renamed"))
+    check("a Pocket ROM named otherwise still finds its game",
+          (g.match_game("snes", "SM renamed", g.read_library()) is None,
+           (g.match_game("snes", "SM renamed", g.read_library(), crc) or {}).get("id")),
+          (True, game["id"]))
+    play(game, "Ids", save="new", fake="ids-1")
+    check("and every save says which game it is", g.read_save("Ids", game).get("rom_crc"), want)
+
+
+def test_save_screens():
+    print("the TV screens for a save changed in two places, and older saves")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    game = snes()
+    key = f"saves/{game['stem']}.srm"
+    other = os.path.join(HOME, "handheld.srm")
+    write(other, "handheld\n")
+    g.keep_conflict("Vic", game, "retroarch", {key: other}, "Handheld",
+                    g.save_version(g.read_save("Vic", game)), g.config())
+    shots = os.environ.get("CC_SHOTS")
+    seen = {}
+    try:
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+
+        def texts(w):
+            out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    out += texts(c)
+            return out
+
+        def shoot(name):
+            seen[name] = texts(st.win)
+            if shots:
+                gw = st.win.get_window()
+                Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                    os.path.join(shots, name + ".png"), "png", [])
+
+        def step1():
+            st.win.show_all()
+            st.ask_conflict(game, "Vic", lambda: None, lambda: None)
+            GLib.timeout_add(700, step2)
+            return False
+
+        def step2():
+            shoot("conflict")
+            st.ask_history(game, "Vic", lambda c: None, lambda: None)
+            GLib.timeout_add(700, step3)
+            return False
+
+        def step3():
+            shoot("history")
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(step1)
+        GLib.timeout_add(15000, Gtk.main_quit)
+        Gtk.main()
+    finally:
+        pass
+    check("both saves offered, by where they were made",
+          [t for t in seen.get("conflict", []) if t.startswith("Keep the save from")],
+          [f"Keep the save from {g.read_save('Vic', game)['from']}",
+           "Keep the save from Handheld"])
+    check("older saves listed by date", sum(t[:2].isdigit() for t in seen.get("history", []))
+          >= 2, True)
+    g.resolve_conflict("Vic", game, None)
+
+
+def test_health():
+    print("is everything OK: the NAS, saves, space, emulators")
+    game = snes()
+    checks = g.health()
+    whats = [c["what"] for c in checks]
+    check("the library is counted", any(w.endswith("games in your library") for w in whats), True)
+    check("the saves folder is ready", "Saves folder is ready" in whats, True)
+    state = g.load_state()
+    state["games"].setdefault(game["id"], {})["pending"] = True
+    g.save_state(state)
+    other = os.path.join(HOME, "hc.srm")
+    write(other, "x\n")
+    play_rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(play_rom):
+        write(play_rom, "rom-sm\n")
+    if not g.read_save("Hc", game):
+        play(game, "Hc", save="new", fake="hc-1")
+        state = g.load_state()
+        state["games"][game["id"]]["pending"] = True
+        g.save_state(state)
+    g.keep_conflict("Hc", game, "retroarch", {f"saves/{game['stem']}.srm": other}, "Handheld",
+                    1, g.config())
+    real_free, real_wt = g.space_free, g.with_timeout
+    g.space_free = lambda cfg=None: 3 * 1024 ** 3
+
+    def full(func, *a, **k):
+        if getattr(func, "__name__", "") == "<lambda>":      # only the write test
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_wt(func, *a, **k)
+    g.with_timeout = full
+    try:
+        checks = g.health()
+    finally:
+        g.space_free, g.with_timeout = real_free, real_wt
+    by = {c["what"]: c for c in checks}
+    waiting = next((c for c in checks if c["what"].endswith("not on the NAS yet")), None)
+    check("a save waiting is said, with a fix", (waiting or {}).get("fix"),
+          ["Send them now", ["send"]])
+    check("a save changed in two places is said",
+          f"Hc's save for {game['title']} changed in two places" in by, True)
+    check("a full NAS is said in plain words",
+          any(w == "Saves can't be written to the NAS: the NAS is full" for w in by), True)
+    low = next((c for c in checks if c["what"].startswith("Only ")), {})
+    check("little space on this PC: a warning, and old games offered",
+          (low.get("level"), (low.get("fix") or [None])[0]),
+          ("warn", "Remove games not played for 60 days"))
+    check("the summary counts problems first", g.health_summary(checks).split(" ")[:2],
+          ["1", "problem,"])
+    code, out = quiet(g.cmd_health, argparse.Namespace(json=True))
+    check("as JSON for other tools", isinstance(json.loads(out), list), True)
+    g.resolve_conflict("Hc", game, None)
+    state = g.load_state()
+    state["games"][game["id"]]["pending"] = False
+    g.save_state(state)
+
+    print("the Check tab in the Game Library")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    seen = []
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def go():
+        st.win.show_all()
+        st.show_grid()
+        st.tab = len(st.tabs()) - 1
+        st.show_grid()
+        GLib.timeout_add(300, wait)
+        return False
+
+    def wait():
+        if getattr(st, "checks", None) is None:
+            return True
+        GLib.timeout_add(500, done)
+        return False
+
+    def done():
+        seen.extend(texts(st.win))
+        shots = os.environ.get("CC_SHOTS")
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, "check.png"), "png", [])
+        Gtk.main_quit()
+        return False
+    GLib.idle_add(go)
+    GLib.timeout_add(30000, Gtk.main_quit)
+    Gtk.main()
+    check("the last tab is Check, and it ends with a bug report",
+          ("Make a bug report" in seen, "Check again" in seen), (True, True))
+
+
+def test_second_device():
+    print("a second device: setup finds the NAS, the Deck's name, the timer's job")
+    fake = os.path.join(HOME, "fakebin")
+    os.makedirs(fake, exist_ok=True)
+    write(os.path.join(fake, "avahi-browse"),
+          "#!/bin/sh\necho '+;wlan0;IPv4;My\\032NAS;_smb._tcp;local'\n"
+          "echo '=;wlan0;IPv4;My\\032NAS;_smb._tcp;local;mynas.local;192.168.1.20;445;'\n"
+          "echo '=;wlan0;IPv6;My\\032NAS;_smb._tcp;local;mynas.local;fe80::1;445;'\n", 0o755)
+    write(os.path.join(fake, "smbclient"),
+          "#!/bin/sh\ncase \"$*\" in *-N*) echo 'session setup failed: "
+          "NT_STATUS_LOGON_FAILURE' >&2; exit 1;; esac\n"
+          "[ \"$PASSWD\" = right ] || { echo NT_STATUS_LOGON_FAILURE >&2; exit 1; }\n"
+          "echo 'Disk|Games|'; echo 'Disk|Media|'; echo 'IPC|IPC$|'; echo 'Disk|admin$|'\n",
+          0o755)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = fake + os.pathsep + old_path
+    try:
+        check("the NAS found on the network, by its own name",
+              g.discover_nas(), [{"name": "My NAS", "host": "mynas.local",
+                                  "address": "192.168.1.20"}])
+        check("a NAS that needs a login says so", g.list_shares("mynas.local"), ([], "login"))
+        check("logged in: its shares, without the hidden ones",
+              g.list_shares("mynas.local", "sam", "right"), (["Games", "Media"], None))
+        check("the password goes through the environment, never the command line",
+              "right" in open(os.path.join(fake, "smbclient")).read().split("PASSWD")[0],
+              False)
+    finally:
+        os.environ["PATH"] = old_path
+    real_host = g.socket.gethostname
+    g.socket.gethostname = lambda: "steamdeck"
+    try:
+        check("a Deck's default name reads as Steam Deck in a save's history",
+              g.device_name(), "Steam Deck")
+    finally:
+        g.socket.gethostname = real_host
+    rel = os.path.join(HOME, "os-release")
+    write(rel, 'NAME="SteamOS"\nID=steamos\n')
+    check("SteamOS is known", g.os_id(rel), "steamos")
+    code, out = quiet(g.cmd_report, argparse.Namespace(path=os.path.join(HOME, "rep.txt")))
+    text = read(os.path.join(HOME, "rep.txt"))
+    check("a games bug report, with the check in it and the home folder hidden",
+          ("===== is everything OK =====" in text, HOME in text), (True, False))
+    calls = []
+    real_push, real_add = g.push_pending, g.live_add_store
+    g.push_pending = lambda cfg=None, log=None: calls.append("push") or 0
+    g.live_add_store = lambda page=None: calls.append("tile") or 5
+    state = g.load_state()
+    game = snes()
+    state["games"].setdefault(game["id"], {})["pending"] = True
+    g.save_state(state)
+    try:
+        quiet(g.cmd_background, argparse.Namespace())
+        check("the timer: a waiting save is sent; no Steam tile on a full install", calls,
+              ["push"])
+        os.makedirs(os.path.dirname(g.GAMES_ONLY_MARK), exist_ok=True)
+        write(g.GAMES_ONLY_MARK, "")
+        calls.clear()
+        quiet(g.cmd_background, argparse.Namespace())
+        quiet(g.cmd_background, argparse.Namespace())
+        check("games-only: the Game Library tile too, then not again for an hour",
+              calls, ["push", "tile", "push"])
+    finally:
+        g.push_pending, g.live_add_store = real_push, real_add
+        os.unlink(g.GAMES_ONLY_MARK)
+        state = g.load_state()
+        state["games"][game["id"]]["pending"] = False
+        g.save_state(state)
+
+    print("the setup screens")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    real = (g.discover_nas, g.list_shares, g.connect_share)
+    g.discover_nas = lambda timeout=4: [{"name": "My NAS", "host": "mynas.local",
+                                         "address": "192.168.1.20"}]
+    g.list_shares = lambda host, user="", password="": (["Games", "Media"], None)
+    asked = []
+    g.connect_share = lambda share, user="", password="", log=None: (
+        asked.append(share) or (True, "Connected"))
+    shots = os.environ.get("CC_SHOTS")
+    seen = {}
+    finished = []
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def shoot(name):
+        seen[name] = texts(st.win)
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, name + ".png"), "png", [])
+
+    steps = [("find", lambda: st.on_action("a")),           # the NAS
+             ("share", lambda: st.on_action("a")),          # the first share
+             ("done", lambda: st.on_action("a"))]
+
+    def go():
+        st.win.show_all()
+        st.setup(lambda: finished.append(True) or Gtk.main_quit())
+        GLib.timeout_add(900, step)
+        return False
+
+    def step():
+        if not steps:
+            return False
+        name, act = steps.pop(0)
+        shoot(name)
+        act()
+        GLib.timeout_add(900, step)
+        return False
+    GLib.idle_add(go)
+    GLib.timeout_add(20000, Gtk.main_quit)
+    Gtk.main()
+    g.discover_nas, g.list_shares, g.connect_share = real
+    check("the NAS found is offered first", "My NAS" in seen.get("find", []), True)
+    check("then its shares", "Games" in seen.get("share", []), True)
+    check("picked: connected through nas-add, then into the library",
+          (asked, bool(finished)), (["//mynas.local/Games"], True))
+
+
+def test_tidy_library():
+    print("the library tidied: discs as one game, each game once")
+    ps1 = os.path.join(NAS, "playstation", "PlayStation 1")
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 1).cue"),
+          'FILE "Final Fantasy VII (USA) (Disc 1).bin" BINARY\n')
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 1).bin"), "d1")
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 2).cue"),
+          'FILE "Final Fantasy VII (USA) (Disc 2).bin" BINARY\n')
+    write(os.path.join(ps1, "Final Fantasy VII (USA) (Disc 2).bin"), "d2")
+    snes_dir = os.path.join(NAS, "Nintendo", "SNES")
+    write(os.path.join(snes_dir, "Super Mario Kart (USA).sfc"), "smk-u")
+    write(os.path.join(snes_dir, "Super Mario Kart (Europe).sfc"), "smk-e")
+    quiet(g.cmd_scan)
+    games = g.read_library()
+    ff = [x for x in games if x["stem"].startswith("Final Fantasy VII")]
+    check("two discs are one game", [(x["title"], x["launch"]) for x in ff],
+          [("Final Fantasy VII", "Final Fantasy VII (USA).m3u")])
+    check("with every disc and its tracks", sorted(ff[0]["files"]), sorted([
+        "Final Fantasy VII (USA) (Disc 1).cue", "Final Fantasy VII (USA) (Disc 1).bin",
+        "Final Fantasy VII (USA) (Disc 2).cue", "Final Fantasy VII (USA) (Disc 2).bin"]))
+    g.copy_game(ff[0])
+    check("downloaded: a playlist of the discs, in order, is what starts",
+          read(g.local_launch(ff[0])),
+          "Final Fantasy VII (USA) (Disc 1).cue\nFinal Fantasy VII (USA) (Disc 2).cue\n")
+    check("and it counts as on this PC", g.is_installed(ff[0]), True)
+    smk = sorted((x for x in games if "Mario Kart" in x["stem"]), key=lambda x: x["stem"])
+    shown, others = g.one_per_game(games)
+    pick = [x["stem"] for x in shown if "Mario Kart" in x["stem"]]
+    check("two regions: one card, the first region in the order", pick,
+          ["Super Mario Kart (USA)"])
+    check("the other version is kept for its screen",
+          [x["stem"] for x in others[next(x["id"] for x in smk if "USA" in x["stem"])]],
+          ["Super Mario Kart (Europe)"])
+    check("GAMES_REGIONS changes the order",
+          g.pick_version(smk, cfg={"GAMES_REGIONS": "Europe, USA"})["stem"],
+          "Super Mario Kart (Europe)")
+    europe = next(x for x in smk if "Europe" in x["stem"])
+    _installed(europe)
+    check("a version already on this PC is the one shown", g.pick_version(smk)["stem"],
+          "Super Mario Kart (Europe)")
+    g.remove_local(europe)
+    check("a game's regions read from its tags",
+          (g.game_regions({"stem": "Zelda (USA, Europe) (Rev 2)"}),
+           g.game_regions({"stem": "Star Wars (U) (V1.1) [!]"})),
+          ({"USA", "Europe"}, {"USA"}))
+
+
+def test_full_nas_never_harms_a_save():
+    print("a NAS that fills up mid-save: its save untouched, the new one waits here")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    play(game, "Full", save="new", fake="full-1")
+    nas = os.path.join(g.save_files_dir("Full", game, "retroarch"), "saves",
+                       game["stem"] + ".srm")
+    before = read(nas)
+    real_copy = g.shutil.copy2
+
+    def full(src, dst, *a, **k):
+        if str(dst).endswith(".cc-new"):
+            with open(dst, "w") as fh:
+                fh.write("half")                       # a copy cut off part way
+            raise OSError(errno.ENOSPC, "No space left on device")
+        return real_copy(src, dst, *a, **k)
+    g.shutil.copy2 = full
+    try:
+        code, out = play(game, "Full", save="continue", fake="full-2")
+    finally:
+        g.shutil.copy2 = real_copy
+    folder = os.path.dirname(nas)
+    check("the NAS save is exactly as it was", read(nas), before)
+    check("no half-copied file left beside it",
+          [n for n in os.listdir(folder) if n.endswith(".cc-new")], [])
+    check("the new save waits on this PC, to be sent later",
+          g.load_state()["games"][game["id"]]["pending"], True)
+    code, out = quiet(g.cmd_send, argparse.Namespace())
+    check("room again: it is sent", (read(nas).endswith("full-2\n"),
+                                     g.load_state()["games"][game["id"]]["pending"]),
+          (True, False))
+
+
+def test_real_save_folders():
+    print("save folders: the emulator's own settings win over EmuDeck's link")
+    conf = g.ctl.CONFIG_HOME
+    path = os.path.join(conf, "Cemu", "settings.xml")
+    old = read(path) if os.path.exists(path) else None
+    try:
+        write(path, "<content><mlc_path></mlc_path></content>")
+        check("Cemu without its own folder set: its default",
+              g.real_save_folder("cemu"),
+              os.path.realpath(os.path.join(HOME, ".local", "share", "Cemu", "mlc01", "usr",
+                                            "save")))
+        write(path, f"<content><mlc_path>{HOME}/mlc</mlc_path></content>")
+        check("set: that one, and it's where saves are looked for",
+              (g.real_save_folder("cemu"), g.save_roots("cemu")["saves"]),
+              (os.path.join(HOME, "mlc", "usr", "save"),) * 2)
+    finally:
+        if old is None:
+            os.unlink(path)
+        else:
+            write(path, old)
+    check("an emulator with no such setting goes by EmuDeck's links",
+          g.real_save_folder("dolphin"), None)
+
+
+def test_cut_off_files():
+    print("a game file cut off part way: found before it's copied or started")
+    import struct
+    d = os.path.join(HOME, "cutoff")
+    os.makedirs(d, exist_ok=True)
+    sector, usize = 0x8000, 0x8000 * 4
+    wux = struct.pack("<8sIIQQ", b"WUX0\x2e\xd0\x99\x10", sector, 0, usize, 0) + \
+        struct.pack("<4I", 0, 1, 2, 3)
+    whole = wux + b"\0" * (sector - len(wux)) + b"d" * (sector * 4)
+    with open(os.path.join(d, "Good.wux"), "wb") as fh:
+        fh.write(whole)
+    with open(os.path.join(d, "Cut.wux"), "wb") as fh:
+        fh.write(whole[:sector * 2])
+    check("a whole Wii U image is fine", g.file_problem(os.path.join(d, "Good.wux")), None)
+    check("a cut one is said, with how much is there",
+          g.file_problem(os.path.join(d, "Cut.wux")), "only 64 KB of 160 KB")
+    rvz = b"RVZ\x01" + b"\0" * 0x28 + struct.pack(">Q", 4096)
+    with open(os.path.join(d, "Cut.rvz"), "wb") as fh:
+        fh.write(rvz + b"\0" * 100)
+    check("RVZ too", g.file_problem(os.path.join(d, "Cut.rvz")) is not None, True)
+    fake_nsp(os.path.join(d, "Whole.nsp"), ["a.nca"])
+    check("an .nsp whose files are all there is fine",
+          g.file_problem(os.path.join(d, "Whole.nsp")), None)
+    with open(os.path.join(d, "Cut.zip"), "wb") as fh:
+        fh.write(b"PK\x03\x04" + b"\0" * 200)
+    check("a zip without its end", g.file_problem(os.path.join(d, "Cut.zip")),
+          "the end of the archive is missing")
+    check("a format that doesn't say its size is left alone", g.file_problem(__file__), None)
+    long_ago = time.time() - 3600           # copied an hour ago, not still being copied
+    os.utime(os.path.join(d, "Cut.wux"), (long_ago, long_ago))
+    game = {"id": "cutgame", "title": "Cut Game", "system": "wiiu", "stem": "Cut",
+            "rel": "cutoff/Cut.wux", "files": ["Cut.wux"], "launch": "Cut.wux",
+            "size": os.path.getsize(os.path.join(d, "Cut.wux")), "root": HOME, "folder": False}
+    try:
+        g.copy_game(game)
+        copied = True
+    except g.GameFileProblem as exc:
+        copied = str(exc)
+    check("not copied, and why, in plain words",
+          isinstance(copied, str) and "incomplete" in copied and "Copy it to the NAS again"
+          in copied, True)
+    check("nothing left half there", os.path.exists(g.local_launch(game)), False)
+    state = g.load_state()
+    found = g.incomplete_games([game], state)
+    check("the Check tab lists it", [x["id"] for x, _w in found], ["cutgame"])
+    check("remembered by size and time",
+          state["file_checks"]["cutgame"]["why"] is not None, True)
+
+    print("games added to the NAS while the Game Library is open")
+    root = os.path.join(HOME, "sigroot")
+    os.makedirs(os.path.join(root, "Nintendo", "Wii U"), exist_ok=True)
+    before = g.library_signature([root])
+    time.sleep(0.02)
+    write(os.path.join(root, "Nintendo", "Wii U", "New Game.wux"), "x")
+    check("a game copied in changes its folder's mark", g.library_signature([root]) != before,
+          True)
+    check("and the same again when nothing changed",
+          g.library_signature([root]) == g.library_signature([root]), True)
+    with open(os.path.join(d, "Copying.wux"), "wb") as fh:
+        fh.write(whole[:sector * 2])
+    copying = dict(game, rel="cutoff/Copying.wux", files=["Copying.wux"])
+    check("a file still being copied is said as that, not as broken",
+          "still being copied" in g.game_problem(copying, d), True)
+    old = time.time() - 3600
+    os.utime(os.path.join(d, "Copying.wux"), (old, old))
+    check("an hour later it's incomplete", "incomplete" in g.game_problem(copying, d), True)
+
+
+def test_controllers_matched():
+    print("controllers: an emulator set for a controller that isn't there gets the one that is")
+    vpad = lambda crc: {"name": "Steam Virtual Gamepad",
+                        "guid": f"0300{crc}de280000ff11000001000000"}
+    pads = [vpad("79f6"), vpad("f837"), {"name": "Xbox Series X Controller",
+                                          "guid": "03001234" "5e040000130b000017050000"}]
+    d = os.path.join(HOME, "padtest", "dolphin")
+    os.makedirs(d, exist_ok=True)
+    gc = "".join(f"[GCPad{i}]\nDevice = SDL/{i - 1}/Steam Deck Controller\n"
+                 f"Buttons/A = `Button E`\n" for i in range(1, 5))
+    write(os.path.join(d, "GCPadNew.ini"), gc)
+    write(os.path.join(d, "WiimoteNew.ini"),
+          "[Wiimote1]\nDevice = SDL/0/Steam Virtual Gamepad\nSource = 1\n"
+          "[Wiimote2]\nDevice = evdev/0/Keyboard\n"
+          "[BalanceBoard]\nDevice = XInput2/0/Virtual core pointer\n")
+    check("Dolphin: changed", g.fix_dolphin_pads(d, pads), True)
+    text = read(os.path.join(d, "GCPadNew.ini"))
+    check("each player its own pad, numbered as Dolphin numbers them",
+          re.findall(r"^Device = (.*)$", text, re.M),
+          ["SDL/0/Steam Virtual Gamepad", "SDL/1/Steam Virtual Gamepad",
+           "SDL/0/Xbox Series X Controller", "SDL/3/Steam Deck Controller"])
+    check("buttons left as they were", text.count("Buttons/A = `Button E`"), 4)
+    check("a pad that is there, and a keyboard, are left alone",
+          re.findall(r"^Device = (.*)$", read(os.path.join(d, "WiimoteNew.ini")), re.M),
+          ["SDL/0/Steam Virtual Gamepad", "evdev/0/Keyboard", "XInput2/0/Virtual core pointer"])
+    check("nothing to change: the file isn't written", g.fix_dolphin_pads(d, pads), False)
+
+    check("Ryujinx's id for an SDL pad", g.ryujinx_pad_id("030079f6de280000ff11000001000000", 1),
+          "1-00000003-28de-0000-ff11-000001000000")
+    rj = os.path.join(HOME, "padtest", "Config.json")
+    write(rj, json.dumps({"input_config": [
+        {"player_index": "Player1", "backend": "GamepadSDL3",
+         "id": "0-00000003-28de-0000-0413-000002006800", "name": "Steam Controller (0)"},
+        {"player_index": "Player2", "backend": "WindowKeyboard", "id": "0", "name": "Keyboard"},
+        {"player_index": "Player3", "backend": "GamepadSDL3", "id": "x", "name": "x"}]}))
+    g.fix_ryujinx_pads(rj, pads)
+    got = [(e["id"], e["name"]) for e in json.load(open(rj))["input_config"]]
+    check("Ryujinx: the hidden pad replaced, the keyboard kept, player 3 the Xbox pad", got,
+          [("0-00000003-28de-0000-ff11-000001000000", "Steam Virtual Gamepad (0)"),
+           ("0", "Keyboard"),
+           ("0-00000003-045e-0000-130b-000017050000", "Xbox Series X Controller (0)")])
+
+    cm = os.path.join(HOME, "padtest", "cemu")
+    os.makedirs(cm, exist_ok=True)
+    write(os.path.join(cm, "controller0.xml"),
+          "<emulated_controller><controller><api>SDLController</api>"
+          "<uuid>0_03002854de2800000413000002006800</uuid>"
+          "<display_name>Steam Controller</display_name></controller></emulated_controller>")
+    write(os.path.join(cm, "controller1.xml"),
+          "<controller><api>SDLController</api><uuid>0_0300f837de280000ff11000001000000</uuid>"
+          "<display_name>Steam Virtual Gamepad</display_name></controller>")
+    g.fix_cemu_pads(cm, pads)
+    check("Cemu: a missing pad replaced, one that is there kept",
+          [re.search(r"<uuid>(.*)</uuid>", read(os.path.join(cm, f"controller{i}.xml"))).group(1)
+           for i in (0, 1)],
+          ["0_030079f6de280000ff11000001000000", "0_0300f837de280000ff11000001000000"])
+
+    # Eden: a controller's buttons from its SDL layout (Steam's virtual pad as
+    # SDL3 describes it: xpad buttons, triggers on axes 2 and 5, a hat).
+    xpad = [[1, 0, 0, 0, 1, 0], [1, 1, 0, 0, 1, 1], [1, 2, 0, 0, 1, 2], [1, 3, 0, 0, 1, 3],
+            [1, 6, 0, 0, 1, 4], [1, 8, 0, 0, 1, 5], [1, 7, 0, 0, 1, 6], [1, 9, 0, 0, 1, 7],
+            [1, 10, 0, 0, 1, 8], [1, 4, 0, 0, 1, 9], [1, 5, 0, 0, 1, 10], [3, 0, 1, 0, 1, 11],
+            [3, 0, 4, 0, 1, 12], [3, 0, 8, 0, 1, 13], [3, 0, 2, 0, 1, 14],
+            [2, 0, -32768, 32767, 2, 0], [2, 1, -32768, 32767, 2, 1],
+            [2, 3, -32768, 32767, 2, 2], [2, 4, -32768, 32767, 2, 3],
+            [2, 2, 0, 32767, 2, 4], [2, 5, 0, 32767, 2, 5]]
+    epads = [dict(pads[0], bindings=xpad), dict(pads[1], bindings=xpad),
+             {"name": "Old pad", "guid": pads[2]["guid"]}]
+    check("Eden's id for a controller: SDL's without the name checksum",
+          g.eden_guid("030079f6de280000ff11000001000000"), "03000000de280000ff11000001000000")
+    b0 = g.eden_bindings(epads[0], 0)
+    check("Eden: A is the right face button, as Eden maps it",
+          (b0["button_a"], b0["button_b"]),
+          ("engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:1",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:0"))
+    check("  ZL on its trigger axis, the d-pad on the hat, the left stick",
+          (b0["button_zl"], b0["button_dup"], b0["lstick"]),
+          ("engine:sdl,port:0,guid:03000000de280000ff11000001000000,axis:2,threshold:0.500000,"
+           "invert:+",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,hat:0,direction:up",
+           "engine:sdl,port:0,guid:03000000de280000ff11000001000000,axis_x:0,axis_y:1,"
+           "offset_x:0.000000,offset_y:0.000000,invert_x:+,invert_y:+,deadzone:0.150000"))
+    check("  every Switch button but Capture (an xpad has none) and both sticks", len(b0), 23)
+    check("  no layout from SDL: nothing to write", g.eden_bindings(epads[2], 0), {})
+    eden = os.path.join(HOME, "padtest", "qt-config.ini")
+    write(eden, "[Controls]\nplayer_0_type=0\n"
+          'player_0_button_a\\default=false\nplayer_0_button_a="engine:keyboard,code:67,toggle:0"\n'
+          "player_1_connected\\default=true\nplayer_1_connected=false\n"
+          'player_1_button_a\\default=false\n'
+          'player_1_button_a="engine:sdl,port:1,guid:03000000de280000ff11000001000000,button:2"\n'
+          "\n[Renderer]\nx=1\n")
+    g.fix_eden_pads(eden, epads)
+    text = read(eden)
+    check("Eden: the keyboard-only player 1 gets the first controller",
+          'player_0_button_a="engine:sdl,port:0,guid:03000000de280000ff11000001000000,button:1"'
+          in text and "player_0_button_a\\default=false" in text, True)
+    check("  player 2, already on the second controller (port 1): their own buttons kept",
+          'player_1_button_a="engine:sdl,port:1,guid:03000000de280000ff11000001000000,button:2"'
+          in text, True)
+    check("  a controller SDL couldn't describe: that player left as it was",
+          "player_2_" in text, False)
+    check("  the rest of Eden's settings kept", text.endswith("\n[Renderer]\nx=1\n"), True)
+    check("again: nothing to change", g.fix_eden_pads(eden, epads), False)
+    sony = {"name": "DualSense", "guid": "030012344c050000e60c000011810000"}
+    xbox = {"name": "Xbox", "guid": "030012345e040000130b000017050000"}
+    valve = {"name": "Steam Controller", "guid": "03002854de2800000413000002006800"}
+    check("the primary controller (PRIMARY_CONTROLLER) first, the rest in SDL's order",
+          [p["name"] for p in g.primary_first([sony, xbox, valve], "steam")],
+          ["Steam Controller", "DualSense", "Xbox"])
+    check("  an Xbox one as primary", [p["name"] for p in g.primary_first([sony, xbox, valve], "xbox")],
+          ["Xbox", "DualSense", "Steam Controller"])
+    check("  not connected, or left to Steam: SDL's order",
+          ([p["name"] for p in g.primary_first([sony, xbox], "switch")],
+           [p["name"] for p in g.primary_first([valve, sony], "off")]),
+          (["DualSense", "Xbox"], ["Steam Controller", "DualSense"]))
+    virtual = [vpad("79f6"), vpad("f837")]
+    check("  under Steam (its virtual pads, already in Cachy Console's order): unchanged",
+          g.primary_first(virtual, "steam"), virtual)
+    check("an emulator that goes by place is left alone (nothing to do)",
+          g.match_pads("pcsx2", pads=pads, log=lambda m: None), False)
+    check("SDL not there: nothing changed", g.match_pads("dolphin", pads=[], log=lambda m: None),
+          False)
+
+
+def test_nothing_to_send():
+    print("a game played without saving: nothing is written to the NAS")
+    game = snes()
+    before = os.path.exists(g.player_save_dir("Quiet", game))
+    sent = g.push_saves(game, "Quiet", "retroarch", {"saves": os.path.join(HOME, "nosaves")},
+                        set(), log=lambda m: None)
+    check("no save: nothing sent, nothing made on the NAS, nothing waiting",
+          (sent, before, os.path.exists(g.player_save_dir("Quiet", game)),
+           g.load_state()["games"][game["id"]]["pending"]), (set(), False, False, False))
+
+
+def test_saves_on_several_drives():
+    print("saves on several drives: a full drive moves a save on to the next")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    first = g.saves_root()
+    second = os.path.join(HOME, "nas2", "Game_Roms", "saves")
+    os.makedirs(second, exist_ok=True)
+    old_value = g.config().get("GAMES_SAVES", "")
+    g.set_config("GAMES_SAVES", f"{first};{second}")
+    try:
+        check("both drives listed, in order", g.saves_roots(), [first, second])
+        g.set_config("GAMES_SAVES", "")
+        check("a new drive's saves folder goes after the others",
+              (g.add_saves_folder(second), g.saves_roots(), g.add_saves_folder(second)),
+              (True, [first, second], False))
+        play(game, "Drive", save="new", fake="d-1")
+        check("a save starts on the first drive", g.save_home("Drive", game), first)
+        old_dir = g.player_save_dir("Drive", game)
+        real_copy = g.shutil.copy2
+
+        def full(src, dst, *a, **k):
+            if str(dst).startswith(first + "/"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy(src, dst, *a, **k)
+        g.shutil.copy2 = full
+        try:
+            code, out = play(game, "Drive", save="continue", fake="d-2")
+        finally:
+            g.shutil.copy2 = real_copy
+        check("the first drive full: the save went to the second",
+              g.save_home("Drive", game), second)
+        nas = os.path.join(g.save_files_dir("Drive", game, "retroarch"), "saves",
+                           game["stem"] + ".srm")
+        check("the new save is there", read(nas).endswith("d-2\n"), True)
+        check("its version follows on", g.read_save("Drive", game)["version"], 2)
+        check("its history came along",
+              os.path.isdir(os.path.join(g.player_save_dir("Drive", game), "history")), True)
+        check("nothing waits on this PC", g.load_state()["games"][game["id"]]["pending"], False)
+        check("the old folder is kept, out of sight",
+              (os.path.exists(old_dir),
+               any(n.startswith(".moved-Drive-") for n in os.listdir(os.path.dirname(old_dir)))),
+              (False, True))
+        check("no half copies anywhere",
+              [n for r in (first, second) for _h, _d, fs in os.walk(r) for n in fs
+               if n.endswith((".cc-new", ".cc-tmp"))], [])
+        play(game, "Drive", save="continue", fake="d-3")
+        check("and it stays on the second drive from then on",
+              (g.save_home("Drive", game), read(nas).endswith("d-3\n")), (second, True))
+        check("listed with the other saves",
+              any(who == "Drive" for who, _r in g.nas_saves(fresh=True)["players"].get(
+                  game["id"], [])), True)
+
+        print("every drive full: the save waits here, nothing harmed")
+        def all_full(src, dst, *a, **k):
+            if str(dst).startswith((first + "/", second + "/")):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_copy(src, dst, *a, **k)
+        before = read(nas)
+        g.shutil.copy2 = all_full
+        try:
+            play(game, "Drive", save="continue", fake="d-4")
+        finally:
+            g.shutil.copy2 = real_copy
+        check("the save is as it was", read(nas), before)
+        check("the new one waits on this PC", g.load_state()["games"][game["id"]]["pending"],
+              True)
+        quiet(g.cmd_send, argparse.Namespace())
+        check("room again: sent", read(nas).endswith("d-4\n"), True)
+
+        print("the shared players list moves on too")
+        real_write = g.write_json
+
+        def meta_full(path, data):
+            if str(path).startswith(first + "/"):
+                raise OSError(errno.ENOSPC, "No space left on device")
+            return real_write(path, data)
+        names = g.load_players()
+        g.write_json = meta_full
+        try:
+            g.save_players(names + ["Newcomer"])
+        finally:
+            g.write_json = real_write
+        check("written on the second drive",
+              (g.meta_dir(), "Newcomer" in g.load_players()),
+              (os.path.join(second, g.META), True))
+    finally:
+        g.set_config("GAMES_SAVES", old_value)
+        # The rest of the tests use one drive: what moved comes back.
+        src = os.path.join(second, g.META)
+        if os.path.isdir(src):
+            shutil.rmtree(os.path.join(first, g.META), ignore_errors=True)
+            shutil.copytree(src, os.path.join(first, g.META))
+        shutil.rmtree(os.path.join(HOME, "nas2"), ignore_errors=True)
+
+
+def test_carry_on_and_coop():
+    print("carry on where you stopped, on any device")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    play(game, "Alex", save="continue", fake="carry-1")
+    rec = g.read_recent()["Alex"]
+    check("a save on the NAS notes where it stopped",
+          (rec["game"], rec["device"]), (game["id"], g.device_name()))
+    check("the device it was played on isn't offered its own game",
+          [o["player"] for o in g.carry_on_offers(g.read_library())], [])
+    data = g.read_json(g.recent_file(), {})
+    data["players"]["Alex"].update(device="Steam Deck", when=time.time() + 5,
+                                   **{"with": ["Sam"]})
+    g.write_json(g.recent_file(), data)
+    offers = g.carry_on_offers(g.read_library())
+    check("played on the Deck since: offered here, with who played along",
+          [(o["player"], o["game"]["id"], o["device"], o["with"]) for o in offers],
+          [("Alex", game["id"], "Steam Deck", ["Sam"])])
+    g.mark_carry_seen(offers)
+    check("'Not now': not offered again", g.carry_on_offers(g.read_library()), [])
+    data["players"]["Alex"]["when"] = time.time() - 20 * 86400
+    g.write_json(g.recent_file(), data)
+    g.save_state({**g.load_state(), "carry_seen": {}})
+    check("nor two weeks later", g.carry_on_offers(g.read_library()), [])
+    g.set_quick_start(game, "Alex")
+    other = next(x for x in g.read_library() if x["id"] != game["id"])
+    check("carry on: the tile starts straight into the save, once, and only that game",
+          (g.take_quick_start(other), g.take_quick_start(game) is None),
+          (None, True))
+    g.set_quick_start(game, "Alex")
+    check("", (g.take_quick_start(game) or {}).get("player"), "Alex")
+    check("when it was", (g.ago(time.time() - 600), g.ago(time.time() - 90000)),
+          ("10 minutes ago", "yesterday"))
+
+    print("co-op: whose controller is whose")
+    sysfs = os.path.join(HOME, "sys")
+    devs = os.path.join(HOME, "sysdevices")
+    caps = "1000000000000000 0 0 0 0 0 0 0 0 0\n".replace("1000000000000000",
+                                                         format(1 << (0x130 % 64), "x"))
+    words = ["0"] * 12
+    words[-1 - 0x130 // 64] = format(1 << (0x130 % 64), "x")
+    for ev, name, uniq, virtual in (("event3", "DualSense Wireless Controller",
+                                     "a0:ab:51:11:22:33", False),
+                                    ("event4", "Xbox Wireless Controller", "", False),
+                                    ("event9", "Microsoft X-Box 360 pad 0", "", True)):
+        real = os.path.join(devs, "devices", "virtual" if virtual else "pci0000", "input", ev)
+        write(os.path.join(real, "name"), name + "\n")
+        write(os.path.join(real, "uniq"), uniq + "\n")
+        write(os.path.join(real, "phys"), "" if virtual else f"usb-{ev}\n")
+        write(os.path.join(real, "capabilities", "key"), " ".join(words) + "\n")
+        os.makedirs(os.path.join(sysfs, ev), exist_ok=True)
+        os.symlink(real, os.path.join(sysfs, ev, "device"))
+    pads = g.physical_pads(sysfs, "/dev/input")
+    check("the controllers in hand, not Steam's virtual copies",
+          [p["name"] for p in pads], ["DualSense Wireless Controller",
+                                      "Xbox Wireless Controller"])
+    steam = [{"slot": 0, "name": "Xbox Wireless Controller", "serial": ""},
+             {"slot": 1, "name": "DualSense", "serial": "A0AB51112233"}]
+    check("matched to Steam's slots: by serial, else by a name only one has",
+          (g.steam_slot_for(pads[0], steam), g.steam_slot_for(pads[1], steam)), (1, 0))
+    check("two of the same kind with no serial can't be told apart",
+          g.steam_slot_for({"name": "Xbox Wireless Controller", "uniq": ""},
+                           steam + [{"slot": 2, "name": "Xbox Wireless Controller"}]), None)
+
+    def apply(current, swaps):
+        slots = {s: i for i, s in enumerate(current) if s is not None}
+        for a, b in swaps:
+            slots[a], slots[b] = slots.get(b), slots.get(a)
+        return [next((s for s, who in slots.items() if who == i), None)
+                for i in range(len(current))]
+    for current in ([1, 0], [2, None], [2, 0, 1], [0, 1], [3, 2, 1, 0]):
+        want = [i if s is not None else None for i, s in enumerate(current)]
+        check(f"slots {current}: each player's controller in their own slot",
+              apply(current, g.slot_swaps(current)), want)
+    calls = []
+
+    class Page:
+        def evaluate(self, expr):
+            if "SwapControllerOrder" in expr:
+                calls.append(expr.split("(")[1].rstrip(")"))
+                return None
+            return steam
+
+        def close(self):
+            pass
+    real_page = g.steam_page
+    g.steam_page = lambda wait=2: Page()
+    try:
+        placed = g.order_controllers([pads[0], pads[1]])
+    finally:
+        g.steam_page = real_page
+    check("Steam's order changed so player 1's DualSense is player 1",
+          (placed, calls), ((2, 0), ["1,0"]))
+
+    if not broadway():
+        print("  (skipped the screens: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    shots = os.environ.get("CC_SHOTS")
+    real = (g.physical_pads, g.order_controllers, g.load_players)
+    g.physical_pads = lambda *a, **k: pads
+    ordered, started = [], []
+    g.order_controllers = lambda p: ordered.append(p) or (len(p), 0)
+    g.load_players = lambda cfg=None: ["Alex", "Sam", "Vic"]
+    st.p1_pad = pads[0]
+    st.pressing_pad = lambda: pads[1]
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def shoot(name):
+        seen[name] = texts(st.win)
+        if shots:
+            gw = st.win.get_window()
+            Gdk.pixbuf_get_from_window(gw, 0, 0, gw.get_width(), gw.get_height()).savev(
+                os.path.join(shots, name + ".png"), "png", [])
+    steps = [lambda: (st.win.show_all(), st.carry_on_page([{
+                 "player": "Alex", "game": game, "when": time.time() - 600,
+                 "device": "Steam Deck", "with": ["Sam"]}])),
+             lambda: shoot("carry"),
+             lambda: st.ask_coop(game, "Alex", lambda names: started.append(names)),
+             lambda: shoot("coop"),
+             lambda: (st.on_action("down"), st.on_action("a")),   # Sam joins
+             lambda: shoot("coop2"),
+             lambda: st.on_action("a"),                           # Start the game
+             lambda: None, lambda: Gtk.main_quit()]
+
+    def step():
+        steps.pop(0)()
+        return bool(steps)
+    # A step a second: the screens are drawn in time even on a busy PC.
+    GLib.timeout_add(1000, step)
+    GLib.timeout_add(30000, Gtk.main_quit)
+    Gtk.main()
+    g.physical_pads, g.order_controllers, g.load_players = real
+    check("the offer names the game, the player, where and when",
+          [t for t in seen.get("carry", []) if "Steam Deck" in t],
+          ["Alex  ·  10 minutes ago on Steam Deck  ·  with Sam"])
+    check("asked who else is playing", "Anyone else playing?" in seen.get("coop", []), True)
+    check("Play online: Dolphin opened with the player's name and a code to share",
+          g.netplay_command("/l/dolphin-emu.sh", "Sam=1"),
+          ["/l/dolphin-emu.sh", "-C", "Dolphin.NetPlay.Nickname=Sam1",
+           "-C", "Dolphin.NetPlay.TraversalChoice=traversal"])
+    check("Sam joined on their own controller, and the game starts with both",
+          (started, ordered), ([["Alex", "Sam"]], [[pads[0], pads[1]]]))
+
+
+def fake_nsp(path, inner, filler=b""):
+    """A tiny PFS0 container whose file list is `inner`."""
+    import struct
+    table = b"".join(n.encode() + b"\0" for n in inner)
+    offs, o = [], 0
+    for n in inner:
+        offs.append(o)
+        o += len(n) + 1
+    entries = b"".join(struct.pack("<QQII", 0, 0, off, 0) for off in offs)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "wb") as fh:
+        fh.write(b"PFS0" + struct.pack("<II", len(inner), len(table)) + b"\0" * 4 +
+                 entries + table + filler)
+
+
+def test_switch_updates_dlc():
+    print("Switch updates and DLC: found on the NAS, copied with the game, handed over")
+    sw = os.path.join(HOME, "swnas", "Switch")
+    fake_nsp(os.path.join(sw, "Smash [01006A800016E000][v0].nsp"), ["a.nca"], b"game")
+    fake_nsp(os.path.join(sw, "Wonder.nsp"), ["x.nca", "010015100b5140000000000000000010.tik"],
+             b"wonder")
+    fake_nsp(os.path.join(sw, "Galaxy.xci"), [], b"galaxy")
+    fake_nsp(os.path.join(sw, "Updates", "Smash [01006A800016E800][v1966080].nsp"), [], b"u13")
+    fake_nsp(os.path.join(sw, "Updates", "Smash [01006A800016E800][v65536].nsp"), [], b"u1")
+    fake_nsp(os.path.join(sw, "DLC", "Smash (NSP)(2 DLCs)", "Joker [01006A800016F002][v0].nsp"),
+             [], b"d1")
+    fake_nsp(os.path.join(sw, "DLC", "Smash (NSP)(2 DLCs)", "Hero [01006A800016F003][v0].nsp"),
+             [], b"d2")
+    fake_nsp(os.path.join(sw, "Updates", "Wonder update.nsp"),
+             ["010015100b5148000000000000000010.tik"], b"wu")
+    write(os.path.join(sw, "Updates", "Galaxy v3[UPD].nsp"), "")        # never finished
+    fake_nsp(os.path.join(sw, "Updates", "Galaxy v2 Update.nsp"), [], b"gu")
+    root = os.path.dirname(sw)
+
+    def game(name):
+        return {"id": g.game_id("Switch/" + name), "system": "switch",
+                "stem": os.path.splitext(name)[0], "title": name.split(" [")[0].split(".")[0],
+                "rel": "Switch/" + name, "folder": False, "files": [name], "launch": name,
+                "size": os.path.getsize(os.path.join(sw, name)), "root": root}
+    games = [game("Smash [01006A800016E000][v0].nsp"), game("Wonder.nsp"), game("Galaxy.xci")]
+    g.attach_switch_extras(games, root)
+    names = {x["title"]: [(e["kind"], os.path.basename(e["rel"])) for e in x.get("extras", [])]
+             for x in games}
+    check("by title id in the name: the newest update and every DLC",
+          names["Smash"], [("update", "Smash [01006A800016E800][v1966080].nsp"),
+                           ("dlc", "Hero [01006A800016F003][v0].nsp"),
+                           ("dlc", "Joker [01006A800016F002][v0].nsp")])
+    check("by the ticket inside, when the name has no id", names["Wonder"],
+          [("update", "Wonder update.nsp")])
+    check("no id anywhere: by the game's name; an empty file is left out",
+          names["Galaxy"], [("update", "Galaxy v2 Update.nsp")])
+    smash = games[0]
+    check("counted in the download size",
+          smash["size"], os.path.getsize(os.path.join(sw, smash["rel"].split("/", 1)[1])) +
+          sum(e["size"] for e in smash["extras"]))
+    g.copy_game(smash)
+    there = sorted(os.listdir(g.extras_dir(smash)))
+    check("copied beside the downloaded game, in the same step",
+          there, ["Hero [01006A800016F003][v0].nsp", "Joker [01006A800016F002][v0].nsp",
+                  "Smash [01006A800016E800][v1966080].nsp"])
+    check("the game itself too", g.is_installed(smash), True)
+    g.remove_local(smash)
+    check("and removed with it", os.path.exists(g.extras_dir(smash)), False)
+    local = os.path.join(g.cache_root(), "switch")
+    cfg = json.dumps({"game_dirs": [], "autoload_dirs": ["/mine"]})
+    out = json.loads(g.ryujinx_set(cfg, [local]))
+    check("Ryujinx: the folder in its autoload folders, beside the user's own",
+          out["autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
+    check("set twice, listed once", json.loads(g.ryujinx_set(json.dumps(out), [local]))[
+        "autoload_dirs"], ["/mine", os.path.join(local, "Updates and DLC")])
+    ini = "[UI]\nfoo=1\nPaths\\external_content_dirs\\1\\path=/mine\n" \
+          "Paths\\external_content_dirs\\size=1\n\n[Data%20Storage]\nuse_virtual_sd=true\n" \
+          "external_content_dirs\\1\\path=/old/place\nexternal_content_dirs\\size=1\n"
+    out = g.eden_set(ini, [local])
+    check("Eden: one of its external content folders ([UI] Paths), beside the user's own",
+          [ln for ln in out.splitlines() if ln.startswith("Paths\\external_content_dirs")],
+          ["Paths\\external_content_dirs\\1\\path=/mine",
+           f"Paths\\external_content_dirs\\2\\path={os.path.join(local, 'Updates and DLC')}",
+           "Paths\\external_content_dirs\\size=2"])
+    check("  the ones an older version put where Eden never looks: gone, the rest kept",
+          out.split("[Data%20Storage]\n", 1)[1], "use_virtual_sd=true\n")
+    check("and its game folders as before", "Paths\\gamedirs\\1\\path=" + local in out, True)
+
+
+def test_gtk_versions():
+    print("GTK 3 loads even with GTK 4 installed")
+    code = ("import importlib.machinery, importlib.util\n"
+            f"l = importlib.machinery.SourceFileLoader('g', {TARGET!r})\n"
+            "g = importlib.util.module_from_spec(importlib.util.spec_from_loader('g', l))\n"
+            "l.exec_module(g)\n"
+            "try:\n    g._gtk()\n    print('ok')\n"
+            "except ImportError as e:\n    print('ok' if 'display' in str(e) else e)\n"
+            "except ValueError as e:\n    print(e)\n")
+    env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY")}
+    out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True,
+                         env=env, timeout=60).stdout.strip().splitlines()
+    check("no Gdk 4 beside Gtk 3 (the Game Library closing as it opened)",
+          out[-1] if out else "", "ok")
+
+
+def test_library_screen_and_achievements():
+    print("the Library draws a long list a batch at a time, and says what is selected")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    first, batch = g.GRID_FIRST, g.GRID_BATCH
+    orig_config, orig = g.config, {k: getattr(g.ach, k) for k in (
+        "load_account", "profile", "recent_games", "game_progress", "image", "library_counts",
+        "status")}
+    g.GRID_FIRST, g.GRID_BATCH = 2, 2
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+    try:
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        seen["tabs off"] = [t[0] for t in st.tabs()]
+        g.config = lambda: {**orig_config(), "RETROACHIEVEMENTS": "on"}
+        g.ach.load_account = lambda: {"user": "Player1", "key": "k"}
+        g.ach.image = lambda url: ""
+        g.ach.library_counts = lambda acct, games: {}
+        g.ach.status = lambda: {"retroarch": True}
+        g.ach.profile = lambda acct: {"User": "Player1", "TotalPoints": 1500}
+        g.ach.recent_games = lambda acct: [{"GameID": 9, "Title": "Fake Quest",
+                                            "ConsoleName": "SNES", "NumPossibleAchievements": 10,
+                                            "NumAchieved": 3, "ScoreAchieved": 25,
+                                            "PossibleScore": 100}]
+        g.ach.game_progress = lambda acct, gid: {"Title": "Fake Quest", "ConsoleName": "SNES",
+                                                 "List": [
+            {"ID": 1, "Title": "First Steps", "Description": "Start", "Points": 5,
+             "BadgeName": "1", "DateEarned": "2026-12-19 10:00:00"},
+            {"ID": 2, "Title": "Boss Down", "Description": "Win", "Points": 20,
+             "BadgeName": "2"}]}
+        seen["tabs on"] = [t[0] for t in st.tabs()]
+        game = st.games[0]
+        st.ra_counts = {game["id"]: {"ra": 9, "got": 1, "total": 2, "icon": ""}}
+        st.open_game(game)
+        labels = []
+
+        def walk(w):
+            if isinstance(w, Gtk.Label):
+                labels.append(w.get_text())
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    walk(c)
+        walk(st.win)
+        seen["entry"] = ("Achievements" in labels, "1 of 2 unlocked" in labels)
+
+        def go():
+            st.win.show_all()
+            st.tab = 1
+            st.show_grid(keep=False)
+            seen["cards at once"] = len(st.flow.get_children())
+            seen["all"] = len(st.tabs()[1][1])
+            GLib.timeout_add(800, grid_done)
+            return False
+
+        def grid_done():
+            seen["cards later"] = len(st.flow.get_children())
+            seen["details"] = (st.detail_title.get_text(),
+                               st.card_title(st.flow.get_selected_children()[0].game))
+            st.tab = [t[0] for t in st.tabs()].index("Achievements")
+            st.show_grid(keep=False)
+            GLib.timeout_add(300, ach_wait)
+            return False
+
+        def ach_wait():
+            if getattr(st, "ach_games", None) is None:
+                return True
+            seen["games page"] = texts(st.win)
+            st.handlers["a"]()
+            GLib.timeout_add(300, game_wait)
+            return False
+
+        def game_wait():
+            words = texts(st.win)
+            if "Boss Down" not in words:
+                return True
+            seen["game page"] = words
+            st.handlers["b"]()
+            seen["back"] = st.tab_is("Achievements")
+            seen["finished"] = True
+            Gtk.main_quit()
+            return False
+        GLib.idle_add(go)
+        # Another test's leftover timer may stop the loop: go on until done.
+        deadline = time.time() + 30
+        while not seen.get("finished") and time.time() < deadline:
+            GLib.timeout_add(1000, Gtk.main_quit)
+            Gtk.main()
+    finally:
+        g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
+        for k, v in orig.items():
+            setattr(g.ach, k, v)
+    check("no Achievements tab while it's off, one when on, next to All games",
+          ("Achievements" in seen["tabs off"], seen["tabs on"].index("Achievements")),
+          (False, 2))
+    check("Achievements on each game's page, with its count", seen["entry"], (True, True))
+    check("a few cards at once, the rest soon after",
+          (seen.get("cards at once"), seen.get("cards later")),
+          (min(2, seen.get("all", 0)), seen.get("all")))
+    d = seen.get("details", ("", "x"))
+    check("the bar says which game is selected", d[0], d[1])
+    gp = seen.get("games page", [])
+    check("your games with their progress",
+          ("Fake Quest" in gp, any("3 of 10 achievements" in t for t in gp), "Player1" in gp),
+          (True, True, True))
+    gm = seen.get("game page", [])
+    check("a game's achievements, unlocked first, with the date",
+          (gm.index("First Steps") < gm.index("Boss Down") if "First Steps" in gm else None,
+           "Unlocked 2026-12-19" in gm, any("1 of 2 unlocked" in t for t in gm)),
+          (True, True, True))
+    check("Ⓑ back to the list", seen.get("back"), True)
+
+
+def test_device_player_and_fetch_ahead():
+    print("a device's own player, and each game kept on its newest save")
+    game = snes()
+    rom = os.path.join(game["root"], game["rel"])
+    if not os.path.exists(rom):
+        write(rom, "rom-sm\n")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    key = f"saves/{game['stem']}.srm"
+    play(game, "Fay", save="new", fake="fay-1")
+    _installed(game)
+    nas = os.path.join(g.save_files_dir("Fay", game, "retroarch"), key)
+
+    def deck_saves(text):
+        """Another device sends a newer save."""
+        write(nas, text)
+        rec = g.read_save("Fay", game)
+        rec.update(version=g.save_version(rec) + 1, base=g.save_version(rec), updated=0,
+                   hash=g.save_hash({key: nas}), **{"from": "Steam Deck"})
+        g.write_json(os.path.join(g.player_save_dir("Fay", game), "save.json"), rec)
+
+    orig_open = g._is_open
+    g._is_open = lambda k, p: False
+    try:
+        deck_saves("from-the-deck\n")
+        g._is_open = lambda k, p: True
+        check("not while its emulator is open", (quiet(g.fetch_ahead), read(srm)),
+              (([], ""), "fay-1\n"))
+        g._is_open = lambda k, p: False
+        code, out = quiet(g.fetch_ahead)
+        check("the newer save fetched to this device", (read(srm), game["title"] in out),
+              ("from-the-deck\n", True))
+        check("and only once", quiet(g.fetch_ahead)[1].strip(), "")
+        print("  a save changed here without reaching the NAS is never replaced")
+        with open(srm, "a") as fh:
+            fh.write("played-here\n")
+        deck_saves("from-the-deck-2\n")
+        quiet(g.fetch_ahead)
+        kept = g.save_conflicts("Fay", game)
+        check("this device's save kept, the NAS's left, nothing overwritten",
+              (read(srm), read(nas), len(kept)),
+              ("from-the-deck\nplayed-here\n", "from-the-deck-2\n", 1))
+        g.resolve_conflict("Fay", game, None)
+    finally:
+        g._is_open = orig_open
+
+    print("who plays on this device")
+    orig_config = g.config
+    try:
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay"}
+        check("a player who exists", g.device_player(), "Fay")
+        check("the Pocket follows it", g.pocket_player(), "Fay")
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay", "POCKET_PLAYER": "Vic"}
+        check("unless the Pocket has its own", g.pocket_player(), "Vic")
+        g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Nobody"}
+        check("a player who's gone means ask", g.device_player(), "")
+        code, out = quiet(g.cmd_players, argparse.Namespace(action="list", name=None,
+                                                            new=None, json=True))
+        check("players as JSON for Settings", "Fay" in json.loads(out), True)
+        if broadway():
+            GLib, Gdk, Gtk, _ = g._gtk()
+            _, Store, _ = g.ui_classes()
+            g.config = lambda: {**orig_config(), "DEVICE_PLAYER": "Fay"}
+            st = Store()
+            st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+            st.pressing_pad = lambda: None
+            got = []
+            st.ask_player(game, got.append, lambda: None)
+            first = list(got)
+            st.ask_player(game, got.append, lambda: None)   # Ⓑ on the next screen
+            check("its games start as that player; Ⓑ brings the list back",
+                  (first, got, st.list is not None), (["Fay"], ["Fay"], True))
+            st.win.destroy()
+    finally:
+        g.config = orig_config
+
+
+def test_save_watcher():
+    print("the save watcher: a save goes to the NAS once the game has written it")
+    game = snes("Super Metroid")
+    srm = os.path.join(RA_SAVES, game["stem"] + ".srm")
+    key = f"saves/{game['stem']}.srm"
+    play(game, "Gil", save="new", fake="gil-1")
+    _installed(game)
+    nas = os.path.join(g.save_files_dir("Gil", game, "retroarch"), key)
+    before = g.save_version(g.read_save("Gil", game))
+    memory = {}
+    t = 1000.0
+    quiet(g.watch_saves_once, memory, t)                 # first look: what's there now
+    write(srm, "gil-1\nsaved-in-game\n")
+    quiet(g.watch_saves_once, memory, t + 10)            # written: waits for it to settle
+    check("not while the game is still writing", read(nas), "gil-1\n")
+    code, out = quiet(g.watch_saves_once, memory, t + 10 + g.SAVE_SETTLE)
+    check("sent once it stopped changing, as a new version",
+          (read(nas), g.save_version(g.read_save("Gil", game)), game["title"] in str(code)),
+          ("gil-1\nsaved-in-game\n", before + 1, True))
+    quiet(g.watch_saves_once, memory, t + 200)
+    check("and only once", g.save_version(g.read_save("Gil", game)), before + 1)
+    print("  away from the NAS: kept here, marked to send")
+    orig = g.reachable
+    g.reachable = lambda path, *a, **k: False
+    try:
+        write(srm, "gil-1\nsaved-in-game\nautosave\n")
+        quiet(g.watch_saves_once, memory, t + 300)
+        quiet(g.watch_saves_once, memory, t + 300 + g.SAVE_SETTLE)
+    finally:
+        g.reachable = orig
+    rec = g.load_state()["games"][game["id"]]
+    check("waiting for the NAS, the NAS save untouched", (rec["pending"], read(nas)),
+          (True, "gil-1\nsaved-in-game\n"))
+    quiet(g.push_pending)
+    check("sent when it's back", read(nas), "gil-1\nsaved-in-game\nautosave\n")
+    print("  a file named after another game isn't taken for this one")
+    check("Super Metroid 2's save is not Super Metroid's",
+          sorted(g.save_files_of({"stem": "Super Metroid"}, {},
+                                 ["saves/Super Metroid.srm", "saves/Super Metroid 2.srm",
+                                  "states/Super Metroid.state1"])),
+          ["saves/Super Metroid.srm", "states/Super Metroid.state1"])
+
+
+def test_on_this_pc_sections_and_search():
+    print("On this PC: a section per console, and search")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    games = g.read_library()
+    systems = sorted({x["system"] for x in games})[:2]
+    pick = {x["id"] for sysn in systems for x in [y for y in games if y["system"] == sysn][:2]}
+    orig = g.is_installed
+    g.is_installed = lambda game, state=None, cfg=None: game["id"] in pick
+    seen = {}
+    try:
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        st.win.show_all()
+        st.tab = 0
+        st.show_grid(keep=False)
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        seen["sections"] = len(st.flows)
+        first = st.flows.index(st.flow)
+        for _ in range(3):
+            st.move(0, 1)
+        seen["moved on"] = st.flows.index(st.flow) > first
+        st.on_action("select")
+        seen["typing"] = st.entry is not None
+        target = st.card_title(next(x for x in games if x["id"] in pick))
+        st.entry.set_text(target)
+        end = time.time() + 0.6                 # the search box waits a moment after typing
+        while time.time() < end:
+            Gtk.main_iteration_do(False)
+            time.sleep(0.01)
+        seen["found"] = [st.card_title(c.game) for f in st.flows for c in f.get_children()]
+        st.on_action("a")                       # Enter / Ⓐ: back to the cards
+        seen["kept"] = (st.entry is None, st.query)
+        st.on_action("b")
+        seen["cleared"] = (st.query, len(st.flows))
+        st.win.destroy()
+    finally:
+        g.is_installed = orig
+    check("a section per console", seen["sections"], len(systems))
+    check("↓ moves on into the next console's section", seen["moved on"], True)
+    check("the View button opens the search", seen["typing"], True)
+    check("the list narrows to what's typed", target in seen["found"] and
+          all(g.norm(target) in g.norm(t) for t in seen["found"]), True)
+    check("Ⓐ goes back to the cards, the search kept", seen["kept"], (True, target))
+    check("Ⓑ clears it", seen["cleared"], ("", len(systems)))
+
+
+def test_without_emudeck():
+    print("emulators installed without EmuDeck")
+    home = os.path.join(HOME, "plain")
+    bins, flat = os.path.join(home, "bin"), os.path.join(home, "flatpak")
+    apps = os.path.join(home, "Applications")
+    write(os.path.join(bins, "dolphin-emu"), "#!/bin/sh\n", 0o755)
+    write(os.path.join(apps, "pcsx2-v2.2-linux-Qt.AppImage"), "#!/bin/sh\necho \"ran $*\"\n", 0o644)
+    os.makedirs(os.path.join(flat, "org.ppsspp.PPSSPP"))
+    conf, data = os.path.join(home, ".config"), os.path.join(home, ".local", "share")
+    roms = os.path.join(home, "Emulation", "roms")
+    os.makedirs(os.path.join(roms, "gc"))
+    write(os.path.join(conf, "dolphin-emu", "Dolphin.ini"),
+          "[General]\nISOPath0 = /run/media/mmcblk0p1/Emulation/roms/gc\n"
+          "ISOPath1 = /home/deck/Emulation/roms/wii\nISOPath2 = /mine\nISOPaths = 3\n")
+    write(os.path.join(conf, "PCSX2", "inis", "PCSX2.ini"), "[Folders]\nBios = bios\n[GameList]\n")
+    nas = os.path.join(home, "nas")
+    write(os.path.join(nas, "BIOS", "scph39001.bin"), "ps2")
+    write(os.path.join(conf, "cachy-console", "config"), f"EMUDECK=ask\nGAMES_LIBRARY={nas}\n")
+    env = {**os.environ, "HOME": home, "XDG_CONFIG_HOME": conf, "CACHY_EMULATOR_PATH": bins,
+           "CACHY_FLATPAK_APPS": flat, "XDG_STATE_HOME": os.path.join(home, "state")}
+    env.pop("XDG_DATA_HOME", None)
+    code = ("import importlib.machinery, importlib.util, json\n"
+            f"l = importlib.machinery.SourceFileLoader('g', {TARGET!r})\n"
+            "g = importlib.util.module_from_spec(importlib.util.spec_from_loader('g', l))\n"
+            "l.exec_module(g)\n"
+            "g.ctl.running = lambda emu: False\n"
+            "g.keep_emulators_set_up()\n"
+            "ps = g.load_parsers()\n"
+            "cmd = lambda s, rom: g.build_command(g.pick_parser(s, ps), rom)[0]\n"
+            "saves = {k: g.save_roots(k) for k in ('dolphin', 'ppsspp', 'pcsx2')}\n"
+            "print(json.dumps({'here': g.emulators_here(), 'gc': cmd('gc', '/g/a b.rvz'),\n"
+            "  'ps2': cmd('ps2', '/g/a b.iso'), 'psp': cmd('psp', '/g/x.iso'),\n"
+            "  'none': g.pick_parser('wiiu', ps), 'saves': saves,\n"
+            "  'scan': [(x['system'], x['title']) for x in g.scan_library("
+            f"{nas!r}, ps, g.alias_table({{}}, {{}}, ps))]}}))\n")
+    write(os.path.join(nas, "gamecube", "Melee (USA).rvz"), "x")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=env,
+                         timeout=60)
+    if res.returncode:
+        check("runs", res.stderr, "")
+        return
+    out = json.loads(res.stdout.strip().splitlines()[-1])
+    check("a package, an AppImage and a Flatpak are all found", sorted(out["here"]),
+          ["Dolphin", "PCSX2", "PPSSPP"])
+    ran = subprocess.run(out["ps2"], capture_output=True, text=True, env=env).stdout.strip()
+    check("an AppImage starts with the game, spaces and all, made runnable if it wasn't",
+          ran, "ran -batch -fullscreen -nogui /g/a b.iso")
+    check("a Flatpak is started as one", "exec flatpak run org.ppsspp.PPSSPP \"$@\"" in
+          read(out["psp"][0]), True)
+    check("a console with no emulator here has none", out["none"], None)
+    check("games are found without EmuDeck's templates", out["scan"], [["gc", "Melee"]])
+    check("saves are followed in each emulator's own folder",
+          (out["saves"]["dolphin"]["GC"], out["saves"]["pcsx2"]["saves"],
+           out["saves"]["ppsspp"]["saves"]),
+          (os.path.join(data, "dolphin-emu", "GC"), os.path.join(conf, "PCSX2", "memcards"),
+           os.path.join(home, ".var", "app", "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP",
+                        "SAVEDATA")))
+    local = os.path.join(home, "Emulation", "nas-games")
+    check("a Steam Deck's ROM folders become this PC's, or go; the user's own stays",
+          g.dolphin_folders(read(os.path.join(conf, "dolphin-emu", "Dolphin.ini"))),
+          [os.path.join(roms, "gc"), "/mine", os.path.join(local, "gc"),
+           os.path.join(local, "wii")])
+    check("a BIOS goes where the emulator's own settings look",
+          read(os.path.join(conf, "PCSX2", "bios", "scph39001.bin")), "ps2")
+
+
+for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_eden_first_and_online, test_controller_settings, test_scan, test_keep_mode_and_saves,
+             test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
+             test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
+             test_gamepad, test_players, test_nas_shares, test_several_folders,
+             test_esde, test_pocket, test_save_forms,
+             test_pocket_every_way, test_saves_layout,
+             test_emulator_folders, test_more_emulator_lists,
+             test_gtk_versions, test_open_emulator, test_found_saves,
+             test_system_files, test_nas_setup, test_emudeck_question,
+             test_save_versions, test_room_and_tidy, test_download_queue, test_rom_ids,
+             test_save_screens, test_health, test_second_device, test_tidy_library,
+             test_full_nas_never_harms_a_save, test_carry_on_and_coop,
+             test_switch_updates_dlc, test_saves_on_several_drives,
+             test_nothing_to_send, test_controllers_matched, test_cut_off_files,
+             test_real_save_folders, test_library_screen_and_achievements,
+             test_device_player_and_fetch_ahead, test_save_watcher,
+             test_on_this_pc_sections_and_search):
+    try:
+        test()
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        FAILURES.append(f"{test.__name__}: {exc}")
+
+shutil.rmtree(HOME, ignore_errors=True)
+if FAILURES:
+    print(f"\n{len(FAILURES)} failure(s):")
+    for f in FAILURES:
+        print("  -", f)
+    sys.exit(1)
+print("\nAll games tests passed.")

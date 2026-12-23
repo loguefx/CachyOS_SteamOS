@@ -1,0 +1,13 @@
+[Unit]
+Description=Every few hours: is there a newer emulator? (updates at most once a day)
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+
+[Timer]
+OnBootSec=10min
+OnUnitActiveSec=6h
+# A PC that was off at its time catches up when it is on again.
+Persistent=true
+RandomizedDelaySec=10min
+
+[Install]
+WantedBy=timers.target

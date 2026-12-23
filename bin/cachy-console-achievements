@@ -1,0 +1,890 @@
+#!/usr/bin/env python3
+"""RetroAchievements for Cachy Console.
+
+Sign in once inside RetroArch (Settings > Achievements); Cachy Console takes that
+sign-in to Dolphin, PCSX2 and PPSSPP and turns achievements on in each. The
+emulators earn the achievements themselves, as RetroAchievements asks.
+
+What Cachy Console shows (your games, their achievements, the popup when one
+unlocks) comes from RetroAchievements' Web API, with your username and Web API
+key (retroachievements.org > Settings > Keys). Read only: it can't earn or change
+anything.
+
+    cachy-console-achievements setup USER KEY   the account for the menu and popups
+    cachy-console-achievements status           what is signed in, emulator by emulator
+    cachy-console-achievements sync             the RetroArch sign-in to the others
+    cachy-console-achievements recent           your recently played games
+    cachy-console-achievements watch --pid N    popups while process N runs
+    cachy-console-achievements popup TITLE ...  show one popup (for trying it out)
+"""
+
+import argparse
+import calendar
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+NAME = "cachy-console"
+HERE = os.path.dirname(os.path.realpath(__file__))
+HOME = os.path.expanduser("~")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CACHE_HOME = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+ACCOUNT = os.path.join(CONFIG_HOME, NAME, "retroachievements.json")
+IMAGES = os.path.join(CACHE_HOME, NAME, "retroachievements")
+SEEN = os.path.join(CACHE_HOME, NAME, "retroachievements-seen.json")
+
+API = "https://retroachievements.org/API/"
+MEDIA = "https://media.retroachievements.org"
+SITE = "https://retroachievements.org"
+# RetroAchievements asks every client to say what it is; nothing about the user.
+USER_AGENT = "CachyConsole/1.0"
+POLL_EVERY = 15             # seconds between looks for new unlocks while a game runs
+
+FLATPAK = os.path.join(HOME, ".var", "app")
+RETROARCH_CFG = os.path.join(FLATPAK, "org.libretro.RetroArch", "config", "retroarch",
+                             "retroarch.cfg")
+DOLPHIN_INI = os.path.join(FLATPAK, "org.DolphinEmu.dolphin-emu", "config", "dolphin-emu",
+                           "RetroAchievements.ini")
+PCSX2_INI = os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini")
+DUCKSTATION_INI = os.path.join(HOME, ".local", "share", "duckstation", "settings.ini")
+PPSSPP_SYSTEM = os.path.join(FLATPAK, "org.ppsspp.PPSSPP", "config", "ppsspp", "PSP", "SYSTEM")
+
+
+def say(msg):
+    print(msg, flush=True)
+
+
+def _load(module, filename):
+    path = os.path.join(HERE, filename)
+    loader = importlib.machinery.SourceFileLoader(module, path)
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(module, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+_CTL = None
+
+
+def ctl():
+    global _CTL
+    if _CTL is None:
+        _CTL = _load("cc_controllers_ra", f"{NAME}-controllers")
+    return _CTL
+
+
+# ---- the account ---------------------------------------------------------------------
+
+class RAError(Exception):
+    pass
+
+
+def load_account():
+    try:
+        with open(ACCOUNT) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    if isinstance(data, dict) and data.get("user") and data.get("key"):
+        return data
+    return None
+
+
+def save_account(user, key, profile=None):
+    os.makedirs(os.path.dirname(ACCOUNT), exist_ok=True)
+    data = {"user": user, "key": key}
+    if profile:
+        data["pic"] = profile.get("UserPic", "")
+    tmp = ACCOUNT + ".tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w") as fh:
+        json.dump(data, fh)
+    os.replace(tmp, ACCOUNT)
+    return data
+
+
+def forget_account():
+    try:
+        os.unlink(ACCOUNT)
+    except OSError:
+        pass
+
+
+def api(name, acct, timeout=15, **params):
+    """One Web API call; the key goes in the query, as the API wants, and only
+    to retroachievements.org."""
+    query = urllib.parse.urlencode({**params, "y": acct["key"]})
+    req = urllib.request.Request(f"{API}API_{name}.php?{query}",
+                                 headers={"User-Agent": USER_AGENT})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            data = json.load(resp)
+    except urllib.error.HTTPError as exc:
+        if exc.code in (401, 403):
+            raise RAError("RetroAchievements didn't accept the username and Web API key")
+        raise RAError(f"RetroAchievements answered {exc.code}")
+    except (OSError, ValueError) as exc:
+        raise RAError(f"RetroAchievements couldn't be reached ({exc})")
+    if isinstance(data, dict) and data.get("Error"):
+        raise RAError(str(data["Error"]))
+    return data
+
+
+def check_account(user, key):
+    profile = api("GetUserProfile", {"key": key}, u=user)
+    if not isinstance(profile, dict) or not profile.get("User"):
+        raise RAError("RetroAchievements doesn't know that user")
+    return profile
+
+
+def profile(acct):
+    return api("GetUserProfile", acct, u=acct["user"])
+
+
+def recent_games(acct, count=50):
+    data = api("GetUserRecentlyPlayedGames", acct, u=acct["user"], c=count)
+    return data if isinstance(data, list) else []
+
+
+def game_progress(acct, game_id):
+    data = api("GetGameInfoAndUserProgress", acct, u=acct["user"], g=game_id)
+    if not isinstance(data, dict):
+        return None
+    achs = list((data.get("Achievements") or {}).values())
+    achs.sort(key=lambda a: (int(a.get("DisplayOrder") or 0), int(a.get("ID") or 0)))
+    data["List"] = achs
+    return data
+
+
+def recent_unlocks(acct, minutes=10):
+    data = api("GetUserRecentAchievements", acct, u=acct["user"], m=minutes)
+    return data if isinstance(data, list) else []
+
+
+def media_url(path):
+    if not path:
+        return ""
+    return path if path.startswith("http") else MEDIA + "/" + path.lstrip("/")
+
+
+def badge_url(badge, locked=False):
+    return f"{MEDIA}/Badge/{badge}{'_lock' if locked else ''}.png"
+
+
+def image(url):
+    """A picture from RetroAchievements, fetched once and kept: its local path,
+    or "" when it can't be had."""
+    if not url:
+        return ""
+    name = re.sub(r"[^A-Za-z0-9_.-]", "_", url.split("retroachievements.org", 1)[-1])
+    path = os.path.join(IMAGES, name)
+    if os.path.isfile(path) and os.path.getsize(path):
+        return path
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = resp.read()
+    except OSError:
+        return ""
+    os.makedirs(IMAGES, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "wb") as fh:
+        fh.write(data)
+    os.replace(tmp, path)
+    return path
+
+
+# ---- counts for the games on this PC -----------------------------------------------
+
+# Library console -> the words RetroAchievements' console names use for it
+# ("SNES/Super Famicom", "Mega Drive"...), matched whole, part by part.
+RA_SYSTEMS = {
+    "nes": ("NES", "Famicom"), "snes": ("SNES", "Super Nintendo", "Super Famicom"),
+    "n64": ("Nintendo 64",), "gb": ("Game Boy",), "gbc": ("Game Boy Color",),
+    "gba": ("Game Boy Advance",), "nds": ("Nintendo DS",), "n3ds": ("Nintendo 3DS",),
+    "gc": ("GameCube",), "wii": ("Wii",), "wiiu": ("Wii U",), "psx": ("PlayStation",),
+    "ps2": ("PlayStation 2",), "psp": ("PlayStation Portable", "PSP"),
+    "genesis": ("Mega Drive", "Genesis"), "mastersystem": ("Master System",),
+    "gamegear": ("Game Gear",), "segacd": ("Sega CD", "Mega CD"), "sega32x": ("32X",),
+    "saturn": ("Saturn",), "dreamcast": ("Dreamcast",), "mame": ("Arcade",),
+    "fbneo": ("Arcade",),
+}
+# Cartridges RetroAchievements knows by the MD5 of the file (a copier or
+# iNES header left out); everything else is matched by title.
+MD5_SYSTEMS = ("nes", "snes", "n64", "gb", "gbc", "gba", "genesis", "mastersystem",
+               "gamegear")
+COUNT_CACHE = os.path.join(CACHE_HOME, NAME, "retroachievements-lists")
+DAY = 86400
+
+
+def _norm(text):
+    return re.sub(r"[^a-z0-9]", "", (text or "").lower())
+
+
+def cached(name, max_age, fetch):
+    """fetch() kept on disk for max_age seconds; the old copy when it fails."""
+    path = os.path.join(COUNT_CACHE, name)
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+        if time.time() - data.get("when", 0) < max_age:
+            return data["value"]
+    except (OSError, ValueError, KeyError):
+        data = None
+    try:
+        value = fetch()
+    except RAError:
+        if data:
+            return data.get("value")
+        raise
+    os.makedirs(COUNT_CACHE, exist_ok=True)
+    tmp = path + ".tmp"
+    with open(tmp, "w") as fh:
+        json.dump({"when": time.time(), "value": value}, fh)
+    os.replace(tmp, path)
+    return value
+
+
+def console_id(acct, system):
+    words = {_norm(w) for w in RA_SYSTEMS.get(system, ())}
+    if not words:
+        return None
+    for c in cached("consoles.json", 30 * DAY, lambda: api("GetConsoleIDs", acct, g=1)) or []:
+        parts = {_norm(p) for p in str(c.get("Name", "")).split("/")}
+        if parts & words:
+            return c.get("ID")
+    return None
+
+
+def title_key(title):
+    """A title as both sides can agree on: no (USA) or [!], no ~Hack~ tags,
+    no "The", no punctuation."""
+    t = re.sub(r"\([^)]*\)|\[[^\]]*\]", " ", title or "")
+    t = re.sub(r"^~[^~]*~", " ", t.strip())
+    t = re.sub(r"\bthe\b", " ", t.lower())
+    return _norm(t)
+
+
+def rom_md5(system, path):
+    """The fingerprint RetroAchievements gives a cartridge, or None."""
+    import hashlib
+    if system not in MD5_SYSTEMS or not path or not os.path.isfile(path):
+        return None
+    try:
+        if os.path.getsize(path) > 64 * 1024 * 1024:
+            return None
+        with open(path, "rb") as fh:
+            data = fh.read()
+    except OSError:
+        return None
+    if system == "nes" and data[:4] == b"NES\x1a":
+        data = data[16:]
+    elif system == "snes" and len(data) % 1024 == 512:
+        data = data[512:]
+    elif system == "n64" and data[:4] != b"\x80\x37\x12\x40":
+        return None                     # only the big-endian .z64 is hashed as it is
+    return hashlib.md5(data).hexdigest()
+
+
+def progress_by_game(acct):
+    """{RetroAchievements game id: (unlocked, total)} for every game you played."""
+    def fetch():
+        out, offset = [], 0
+        while True:
+            page = api("GetUserCompletionProgress", acct, u=acct["user"], c=500, o=offset)
+            rows = page.get("Results", []) if isinstance(page, dict) else []
+            out += [[r.get("GameID"), max(int(r.get("NumAwarded") or 0),
+                                          int(r.get("NumAwardedHardcore") or 0)),
+                     int(r.get("MaxPossible") or 0)] for r in rows]
+            offset += len(rows)
+            if not rows or offset >= int(page.get("Total") or 0):
+                return out
+    rows = cached(f"progress-{_norm(acct['user'])}.json", 10 * 60, fetch) or []
+    return {gid: (got, total) for gid, got, total in rows}
+
+
+def library_counts(acct, games):
+    """For the games on this PC ([{"id", "system", "title", "path"}]):
+    {game id: {"ra": RA game id, "got": unlocked, "total": achievements}}.
+    Games RetroAchievements has no achievements for are left out."""
+    progress = progress_by_game(acct)
+    out = {}
+    by_system = {}
+    for g in games:
+        by_system.setdefault(g["system"], []).append(g)
+    for system, items in by_system.items():
+        cid = console_id(acct, system)
+        if not cid:
+            continue
+        listing = cached(f"games-{cid}.json", 7 * DAY,
+                         lambda cid=cid: api("GetGameList", acct, i=cid, f=1, h=1)) or []
+        by_hash, by_title = {}, {}
+        for r in listing:
+            for h in r.get("Hashes") or []:
+                by_hash[str(h).lower()] = r
+            by_title.setdefault(title_key(r.get("Title")), r)
+        for g in items:
+            r = by_hash.get(rom_md5(system, g.get("path")) or "") or \
+                by_title.get(title_key(g["title"]))
+            if not r:
+                continue
+            got, total = progress.get(r.get("ID"), (0, 0))
+            out[g["id"]] = {"ra": r.get("ID"), "got": got,
+                            "total": total or int(r.get("NumAchievements") or 0),
+                            "icon": r.get("ImageIcon") or ""}
+    return out
+
+
+# ---- emulators: the RetroArch sign-in taken to the others ------------------------------
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _write(path, text, private=False):
+    tmp = path + ".cc-tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600 if private else 0o644)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    if not private:
+        try:
+            os.chmod(tmp, os.stat(path).st_mode & 0o777)
+        except OSError:
+            pass
+    os.replace(tmp, path)
+
+
+def set_flat(text, values):
+    """retroarch.cfg style: key = "value" lines."""
+    for key, value in values.items():
+        line = f'{key} = "{value}"'
+        pat = re.compile(rf"^{re.escape(key)}\s*=.*$", re.M)
+        text = pat.sub(lambda m: line, text, count=1) if pat.search(text) else \
+            text + ("" if text.endswith("\n") or not text else "\n") + line + "\n"
+    return text
+
+
+def set_ini(text, section, values, sep=" = "):
+    """Keys in one [section] of an ini, kept where they are; missing ones go
+    at the end of the section, a missing section at the end of the file."""
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if ln.strip() == f"[{section}]"), None)
+    if start is None:
+        if lines and not lines[-1].endswith("\n"):
+            lines[-1] += "\n"
+        lines += ["\n" if lines else "", f"[{section}]\n"]
+        start = len(lines) - 1
+    end = next((i for i in range(start + 1, len(lines)) if lines[i].lstrip().startswith("[")),
+               len(lines))
+    left = dict(values)
+    for i in range(start + 1, end):
+        m = re.match(r"^\s*([^=;#\s][^=]*?)\s*=", lines[i])
+        if m and m.group(1) in left:
+            lines[i] = f"{m.group(1)}{sep}{left.pop(m.group(1))}\n"
+    at = end
+    while at > start + 1 and not lines[at - 1].strip():
+        at -= 1
+    lines[at:at] = [f"{k}{sep}{v}\n" for k, v in left.items()]
+    return "".join(lines)
+
+
+def ini_value(text, section, key):
+    body = re.search(rf"^\[{re.escape(section)}\]\s*$(.*?)(?=^\[|\Z)", text or "", re.M | re.S)
+    if not body:
+        return None
+    m = re.search(rf"^[ \t]*{re.escape(key)}[ \t]*=[ \t]*([^\n]*?)[ \t]*$", body.group(1),
+                  re.M)
+    return m.group(1) if m else None
+
+
+def retroarch_login(path=None):
+    """(username, token) RetroArch signed in with, or None."""
+    text = _read(path or RETROARCH_CFG) or ""
+    user = re.search(r'^cheevos_username\s*=\s*"([^"]*)"', text, re.M)
+    token = re.search(r'^cheevos_token\s*=\s*"([^"]*)"', text, re.M)
+    if user and token and user.group(1).strip() and token.group(1).strip():
+        return user.group(1).strip(), token.group(1).strip()
+    return None
+
+
+def _running(key):
+    try:
+        emu = ctl().EMULATORS.get(key)
+        return bool(emu) and ctl().running(emu)
+    except Exception:  # noqa: BLE001 -- unknown means go ahead
+        return False
+
+
+def sync_emulators(log=say, paths=None):
+    """RetroArch's sign-in to Dolphin, PCSX2 and PPSSPP; achievements on in
+    each, and the emulators' own unlock popups off where they can be (Cachy
+    Console shows its own). Returns {emulator: what happened}."""
+    p = {"retroarch": RETROARCH_CFG, "dolphin": DOLPHIN_INI, "pcsx2": PCSX2_INI,
+         "duckstation": DUCKSTATION_INI, "ppsspp": PPSSPP_SYSTEM, **(paths or {})}
+    out = {}
+    login = retroarch_login(p["retroarch"])
+    if not login:
+        out["retroarch"] = "not signed in"
+        return out
+    user, token = login
+    stamp = str(int(time.time()))
+
+    def edit(key, path, change, private=False):
+        text = _read(path)
+        if text is None:
+            out[key] = "not installed"
+            return
+        if _running(key):
+            out[key] = "open: done next time"
+            return
+        new = change(text)
+        if new != text:
+            _write(path, new, private)
+        out[key] = "signed in"
+
+    edit("retroarch", p["retroarch"],
+         lambda t: set_flat(t, {"cheevos_enable": "true", "cheevos_visibility_unlock": "false"}))
+    if os.path.isdir(os.path.dirname(p["dolphin"])):
+        if not os.path.exists(p["dolphin"]):
+            _write(p["dolphin"], "[Achievements]\n")
+        edit("dolphin", p["dolphin"], lambda t: set_ini(t, "Achievements", {
+            "Enabled": "True", "Username": user, "ApiToken": token,
+            **({} if ini_value(t, "Achievements", "HardcoreEnabled") else
+               {"HardcoreEnabled": "False"})}), private=True)
+    else:
+        out["dolphin"] = "not installed"
+    # PCSX2 moves a token found here into its own secrets file the first time.
+    edit("pcsx2", p["pcsx2"], lambda t: set_ini(t, "Achievements", {
+        "Enabled": "true", "Notifications": "false", "Username": user, "Token": token,
+        "LoginTimestamp": stamp}))
+    ppsspp_ini = os.path.join(p["ppsspp"], "ppsspp.ini")
+    if os.path.isfile(ppsspp_ini) and not _running("ppsspp"):
+        edit("ppsspp", ppsspp_ini, lambda t: set_ini(t, "Achievements", {
+            "AchievementsEnable": "True", "AchievementsUserName": user}))
+        secret = os.path.join(p["ppsspp"], "ppsspp_retroachievements.dat")
+        if (_read(secret) or "") != token:
+            _write(secret, token, private=True)
+    elif os.path.isfile(ppsspp_ini):
+        out["ppsspp"] = "open: done next time"
+    else:
+        out["ppsspp"] = "not installed"
+    # DuckStation keeps its token encrypted: it signs in itself, once; then
+    # achievements are on and its popup is left to Cachy Console's.
+    duck = _read(p["duckstation"])
+    if duck is None:
+        out["duckstation"] = "not installed"
+    elif (ini_value(duck, "Cheevos", "Username") or "").strip():
+        edit("duckstation", p["duckstation"], lambda t: set_ini(t, "Cheevos", {
+            "Enabled": "true", "Notifications": "false"}))
+    else:
+        out["duckstation"] = "sign in once in DuckStation"
+    for key, what in out.items():
+        log(f"{key}: {what}")
+    return out
+
+
+def give_back_popups(paths=None):
+    """RetroAchievements switched off in Cachy Console: the emulators' own
+    unlock popups back on, as they were before. Sign-ins are left alone."""
+    p = {"retroarch": RETROARCH_CFG, "pcsx2": PCSX2_INI, "duckstation": DUCKSTATION_INI,
+         **(paths or {})}
+    changes = (("retroarch", lambda t: set_flat(t, {"cheevos_visibility_unlock": "true"})
+                if "cheevos_visibility_unlock" in t else t),
+               ("pcsx2", lambda t: set_ini(t, "Achievements", {"Notifications": "true"})
+                if ini_value(t, "Achievements", "Notifications") else t),
+               ("duckstation", lambda t: set_ini(t, "Cheevos", {"Notifications": "true"})
+                if ini_value(t, "Cheevos", "Notifications") else t))
+    for key, change in changes:
+        text = _read(p[key])
+        if text is None or _running(key):
+            continue
+        new = change(text)
+        if new != text:
+            _write(p[key], new)
+
+
+def status(paths=None):
+    """{emulator: signed in?} without changing anything."""
+    p = {"retroarch": RETROARCH_CFG, "dolphin": DOLPHIN_INI, "pcsx2": PCSX2_INI,
+         "duckstation": DUCKSTATION_INI, "ppsspp": PPSSPP_SYSTEM, **(paths or {})}
+    out = {"retroarch": bool(retroarch_login(p["retroarch"]))}
+    d = _read(p["dolphin"])
+    out["dolphin"] = None if d is None else bool(
+        (ini_value(d, "Achievements", "Username") or "").strip() and
+        (ini_value(d, "Achievements", "Enabled") or "").lower() == "true")
+    x = _read(p["pcsx2"])
+    out["pcsx2"] = None if x is None else bool(
+        (ini_value(x, "Achievements", "Username") or "").strip() and
+        (ini_value(x, "Achievements", "Enabled") or "").lower() == "true")
+    s = _read(os.path.join(p["ppsspp"], "ppsspp.ini"))
+    out["ppsspp"] = None if s is None else bool(
+        (ini_value(s, "Achievements", "AchievementsUserName") or "").strip() and
+        (_read(os.path.join(p["ppsspp"], "ppsspp_retroachievements.dat")) or "").strip())
+    k = _read(p["duckstation"])
+    out["duckstation"] = None if k is None else bool(
+        (ini_value(k, "Cheevos", "Username") or "").strip())
+    return out
+
+
+# ---- the popup -----------------------------------------------------------------------
+
+def console_display():
+    """The X display console mode's Steam is on (gamescope's first Xwayland:
+    what is drawn there with GAMESCOPE_EXTERNAL_OVERLAY goes over the game), or
+    None on the desktop."""
+    try:
+        pids = [p for p in os.listdir("/proc") if p.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/comm") as fh:
+                if fh.read().strip() != "steam":
+                    continue
+            with open(f"/proc/{pid}/environ", "rb") as fh:
+                env = dict(kv.split(b"=", 1) for kv in fh.read().split(b"\0") if b"=" in kv)
+        except OSError:
+            continue
+        if b"GAMESCOPE_WAYLAND_DISPLAY" in env and env.get(b"DISPLAY"):
+            return env[b"DISPLAY"].decode()
+    return None
+
+
+def mark_overlay(display_name, xid):
+    """Tell gamescope this window goes over the game and never takes input."""
+    from Xlib import X, Xatom, display as xdisplay
+    d = xdisplay.Display(display_name)
+    try:
+        w = d.create_resource_object("window", xid)
+        for name in ("GAMESCOPE_EXTERNAL_OVERLAY", "GAMESCOPE_NO_FOCUS"):
+            w.change_property(d.intern_atom(name), Xatom.CARDINAL, 32, [1], X.PropModeReplace)
+        d.flush()
+    finally:
+        d.close()
+
+
+POPUP_CSS = b"""
+window.cc-overlay { background-color: transparent; }
+.cc-toast { background-color: rgba(23, 26, 33, 0.96); border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.10); padding: 14px 20px 14px 14px; }
+.cc-toast-kicker { color: #8fb8ff; font-size: 13px; font-weight: 700; letter-spacing: 1px; }
+.cc-toast-title { color: #ffffff; font-size: 20px; font-weight: 700; }
+.cc-toast-desc { color: #c4c9d4; font-size: 14px; }
+.cc-toast-points { color: #ffd25a; font-size: 14px; font-weight: 700; }
+.cc-toast-badge { border-radius: 8px; }
+"""
+
+
+class Popups:
+    """Achievement popups, one after another, top right, over whatever is on
+    screen. In console mode drawn as a gamescope overlay; on the desktop, a
+    small window that keeps itself above the others."""
+
+    SHOW_FOR = 6000
+
+    def __init__(self, display_name=None):
+        if display_name:
+            # gamescope's Xwayland, before GTK picks a display of its own.
+            os.environ.update(GDK_BACKEND="x11", DISPLAY=display_name)
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import GLib, Gdk, Gtk
+        self.GLib, self.Gdk, self.Gtk = GLib, Gdk, Gtk
+        self.display_name = display_name
+        self.display = (Gdk.Display.open(display_name) if display_name else
+                        Gdk.Display.get_default())
+        if self.display is None:
+            raise RAError("no display for popups")
+        css = Gtk.CssProvider()
+        css.load_from_data(POPUP_CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.display.get_default_screen(), css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.queue, self.showing = [], False
+
+    def card(self, ach):
+        Gtk = self.Gtk
+        from gi.repository import GdkPixbuf
+        box = Gtk.Box(spacing=16)
+        box.get_style_context().add_class("cc-toast")
+        box.set_size_request(480, -1)
+        pic = ach.get("badge_path") or ""
+        if pic:
+            try:
+                img = Gtk.Image.new_from_pixbuf(
+                    GdkPixbuf.Pixbuf.new_from_file_at_scale(pic, 72, 72, True))
+                img.get_style_context().add_class("cc-toast-badge")
+                box.pack_start(img, False, False, 0)
+            except Exception:  # noqa: BLE001 -- a popup without its badge still says it
+                pass
+        text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        for words, cls in (("ACHIEVEMENT UNLOCKED", "cc-toast-kicker"),
+                           (ach.get("Title", ""), "cc-toast-title"),
+                           (ach.get("Description", ""), "cc-toast-desc"),
+                           (f"{ach.get('Points', 0)} points" +
+                            (f"  ·  {ach['GameTitle']}" if ach.get("GameTitle") else ""),
+                            "cc-toast-points")):
+            if not words:
+                continue
+            lab = Gtk.Label(label=words, xalign=0)
+            lab.set_line_wrap(True)
+            lab.set_max_width_chars(40)
+            lab.set_width_chars(30)
+            lab.get_style_context().add_class(cls)
+            text.pack_start(lab, False, False, 0)
+        box.pack_start(text, True, True, 0)
+        return box
+
+    def window_for(self, ach):
+        Gtk, Gdk = self.Gtk, self.Gdk
+        screen = self.display.get_default_screen()
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_screen(screen)
+        visual = screen.get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        win.set_app_paintable(True)
+        win.set_decorated(False)
+        win.set_accept_focus(False)
+        win.set_skip_taskbar_hint(True)
+        win.get_style_context().add_class("cc-overlay")
+        card = self.card(ach)
+        if self.display_name:
+            # Over the game: a window the size of the screen, see-through but
+            # for the card, at the top right.
+            geo = self.display.get_monitor(0).get_geometry() if self.display.get_n_monitors() \
+                else Gdk.Rectangle()
+            win.set_default_size(max(geo.width, 640), max(geo.height, 360))
+            card.set_halign(Gtk.Align.END)
+            card.set_valign(Gtk.Align.START)
+            card.set_margin_top(40)
+            card.set_margin_end(40)
+            win.add(card)
+            win.realize()
+            try:
+                from gi.repository import GdkX11
+                mark_overlay(self.display_name, GdkX11.X11Window.get_xid(win.get_window()))
+            except Exception as exc:  # noqa: BLE001
+                say(f"popup: couldn't put it over the game ({exc})")
+        else:
+            win.set_keep_above(True)
+            win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+            win.add(card)
+            geo = self.display.get_monitor(0).get_geometry() if self.display.get_n_monitors() \
+                else None
+            if geo:
+                win.move(geo.x + geo.width - 560, geo.y + 40)
+        return win
+
+    def show(self, ach):
+        self.queue.append(ach)
+        if not self.showing:
+            self.next()
+
+    def next(self):
+        if not self.queue:
+            self.showing = False
+            return False
+        self.showing = True
+        ach = self.queue.pop(0)
+        win = self.window_for(ach)
+        win.show_all()
+        play_sound()
+
+        def done():
+            win.destroy()
+            self.GLib.timeout_add(400, self.next)
+            return False
+        self.GLib.timeout_add(self.SHOW_FOR, done)
+        return False
+
+
+def play_sound():
+    for cmd in (["canberra-gtk-play", "-i", "complete"],
+                ["paplay", "/usr/share/sounds/freedesktop/stereo/complete.oga"]):
+        try:
+            subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, start_new_session=True)
+            return
+        except OSError:
+            continue
+
+
+def new_unlocks(found, seen, since):
+    """Unlocks not shown yet, oldest first; `seen` grows."""
+    out = []
+    for a in sorted(found, key=lambda a: a.get("Date") or ""):
+        aid = a.get("AchievementID")
+        if aid is None or aid in seen:
+            continue
+        seen.add(aid)
+        try:
+            # The Web API's dates are UTC.
+            when = calendar.timegm(time.strptime(a.get("Date", ""), "%Y-%m-%d %H:%M:%S"))
+        except (ValueError, OverflowError):
+            when = since
+        if when + 120 >= since:
+            out.append(a)
+    return out
+
+
+def alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def cmd_watch(args):
+    """While the game's process runs, look for new unlocks and pop them up."""
+    acct = load_account()
+    if not acct:
+        return 0
+    display_name = args.display or console_display()
+    try:
+        popups = Popups(display_name)
+    except Exception as exc:  # noqa: BLE001
+        say(f"no popups: {exc}")
+        return 1
+    GLib = popups.GLib
+    started = time.time()
+    seen = set()
+    try:
+        for a in recent_unlocks(acct, minutes=30):
+            if a.get("AchievementID") is not None:
+                seen.add(a["AchievementID"])       # earlier ones are not news
+    except RAError as exc:
+        say(f"popups: {exc}")
+
+    def look():
+        while args.pid is None or alive(args.pid):
+            time.sleep(args.every)
+            try:
+                found = recent_unlocks(acct, minutes=10)
+            except RAError:
+                continue
+            for a in new_unlocks(found, seen, started):
+                a["badge_path"] = image(media_url(a.get("BadgeURL")) or
+                                        badge_url(a.get("BadgeName", "")))
+                GLib.idle_add(lambda a=a: popups.show(a) and False)
+        GLib.timeout_add(popups.SHOW_FOR + 1000, lambda: popups.Gtk.main_quit() or False)
+    threading.Thread(target=look, daemon=True).start()
+    popups.Gtk.main()
+    return 0
+
+
+def cmd_popup(args):
+    display_name = args.display or console_display()
+    popups = Popups(display_name)
+    badge = image(badge_url(args.badge)) if args.badge else ""
+    popups.show({"Title": args.title, "Description": args.description, "Points": args.points,
+                 "GameTitle": args.game, "badge_path": badge})
+    popups.GLib.timeout_add(popups.SHOW_FOR + 1500, lambda: popups.Gtk.main_quit() or False)
+    popups.Gtk.main()
+    return 0
+
+
+def start_watch(pid, log=say):
+    """Popups for a game that just started (process `pid`), in the background."""
+    if not load_account():
+        return None
+    try:
+        return subprocess.Popen([sys.executable, os.path.realpath(__file__), "watch", "--pid",
+                                 str(pid)], stdin=subprocess.DEVNULL,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                start_new_session=True)
+    except OSError as exc:
+        log(f"achievement popups not started: {exc}")
+        return None
+
+
+# ---- command line --------------------------------------------------------------------
+
+def cmd_setup(args):
+    try:
+        prof = check_account(args.user, args.key)
+    except RAError as exc:
+        say(str(exc))
+        return 1
+    save_account(prof.get("User") or args.user, args.key, prof)
+    say(f"Signed in as {prof.get('User')} ({prof.get('TotalPoints', 0)} points).")
+    sync_emulators()
+    return 0
+
+
+def cmd_status(_args):
+    acct = load_account()
+    say(f"Menu and popups: {'account ' + acct['user'] if acct else 'not set up (setup USER KEY)'}")
+    names = {"retroarch": "RetroArch", "dolphin": "Dolphin", "pcsx2": "PCSX2",
+             "ppsspp": "PPSSPP", "duckstation": "DuckStation"}
+    for key, ok in status().items():
+        say(f"  {names[key]}: " + ("not installed" if ok is None else
+                                    "signed in" if ok else "not signed in"))
+    return 0
+
+
+def cmd_sync(_args):
+    out = sync_emulators()
+    return 0 if out.get("retroarch") != "not signed in" else 1
+
+
+def cmd_recent(_args):
+    acct = load_account()
+    if not acct:
+        say("Not set up: cachy-console-achievements setup USER KEY")
+        return 1
+    try:
+        games = recent_games(acct)
+    except RAError as exc:
+        say(str(exc))
+        return 1
+    for g in games:
+        say(f"{g.get('Title')} ({g.get('ConsoleName')}): "
+            f"{g.get('NumAchieved', 0)}/{g.get('NumPossibleAchievements', 0)}")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=f"{NAME}-achievements", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd", required=True)
+    p = sub.add_parser("setup")
+    p.add_argument("user")
+    p.add_argument("key")
+    p.set_defaults(func=cmd_setup)
+    sub.add_parser("status").set_defaults(func=cmd_status)
+    sub.add_parser("sync").set_defaults(func=cmd_sync)
+    sub.add_parser("recent").set_defaults(func=cmd_recent)
+    p = sub.add_parser("watch")
+    p.add_argument("--pid", type=int)
+    p.add_argument("--every", type=float, default=POLL_EVERY)
+    p.add_argument("--display")
+    p.set_defaults(func=cmd_watch)
+    p = sub.add_parser("popup")
+    p.add_argument("title")
+    p.add_argument("--description", default="")
+    p.add_argument("--points", type=int, default=10)
+    p.add_argument("--game", default="")
+    p.add_argument("--badge", default="")
+    p.add_argument("--display")
+    p.set_defaults(func=cmd_popup)
+    args = ap.parse_args(argv)
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

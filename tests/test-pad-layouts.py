@@ -102,6 +102,15 @@ check("and writes back to the same thing", cd.read_text_vdf(cd.write_text_vdf(tr
 print("\ngiving Discord the mouse layout")
 
 with tempfile.TemporaryDirectory() as tmp:
+    root, pads = steam(tmp, ((3214031495, "Discord"), (4266670867, "EmulationStationDE")))
+    report = cd.set_mouse_layouts(root, ["Discord", "EmulationStationDE:gamepad"])
+    check("ES-DE keeps a gamepad, with the trackpad as a pointer",
+          layouts(pads, "configset_controller_triton.vdf"),
+          {"discord": {"template": "controller_neptune_webbrowser.vdf"},
+           "emulationstationde": {"template": "controller_neptune_gamepad+mouse.vdf"}})
+    check("reported as such", any("gamepad with trackpad mouse" in r for r in report), True)
+
+with tempfile.TemporaryDirectory() as tmp:
     root, pads = steam(tmp)
     report = cd.set_mouse_layouts(root, ["Discord"])
     check("the Steam Controller's own file gets Discord's layout",
@@ -163,7 +172,13 @@ print("\nthe setting")
 
 with tempfile.TemporaryDirectory() as tmp:
     cd.CONFIG_PATH = os.path.join(tmp, "config")
-    check("unset means Discord and Spotify", cd.mouse_apps(), ["Discord", "Spotify"])
+    check("unset means Discord, Spotify and ES-DE", cd.mouse_apps(),
+          ["Discord", "Spotify", "EmulationStationDE:gamepad"])
+    check("a name with :gamepad", cd.layout_item("EmulationStationDE:gamepad"),
+          ("EmulationStationDE", cd.GAMEPAD_MOUSE_TEMPLATE))
+    check("a plain name", cd.layout_item("Discord"), ("Discord", cd.MOUSE_TEMPLATE))
+    check("a colon that is not a layout stays in the name", cd.layout_item("Re:Zero"),
+          ("Re:Zero", cd.MOUSE_TEMPLATE))
     with open(cd.CONFIG_PATH, "w") as fh:
         fh.write("MOUSE_LAYOUT_APPS=\n")
     check("empty turns it off", cd.mouse_apps(), [])

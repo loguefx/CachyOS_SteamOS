@@ -399,6 +399,9 @@ check("a second Xwayland holds the game, so opening Discord is not a focus loss"
       "2")
 check("and Steam is told to put games there",
       "STEAM_MULTIPLE_XWAYLANDS=1" in argv, True)
+check("file dialogs stay in the program's window, not the desktop's portal",
+      all(v in argv for v in ("QT_NO_XDG_DESKTOP_PORTAL=1", "GTK_USE_PORTAL=0",
+                              "GDK_DEBUG=no-portals")), True)
 w.clean()
 
 print()
@@ -453,6 +456,69 @@ w = World("DISPLAY=HDMI-A-1\nINSTRUMENTS=off\n")
 shutil.copy(REAL_PADS, os.path.join(w.bin, "cachy-console-pads"))
 check("and off leaves Proton's own default alone",
       [a for a in w.argv() if a.startswith("PROTON_ENABLE_HIDRAW=")], [])
+w.clean()
+
+print()
+print("EmuDeck in the gap between the two clients")
+EMUDECK = '#!/bin/bash\necho "emudeck $*" >> "$CACHY_TEST_STATE/sequence"\n'
+def emudeck_installed(world):
+    os.makedirs(os.path.join(world.config_home, "EmuDeck"), exist_ok=True)
+    open(os.path.join(world.config_home, "EmuDeck", "settings.sh"), "w").close()
+
+
+w = World("DISPLAY=HDMI-A-1\nEMUDECK=on\n", desktop_steam=True)
+emudeck_installed(w)
+path = os.path.join(w.bin, "cachy-console-emudeck")
+with open(path, "w") as fh:
+    fh.write(EMUDECK)
+os.chmod(path, 0o755)
+w.started()
+order = w.read("sequence")
+def at(entry):
+    return order.index(entry) if entry in order else None
+check("said yes to and installed: saves and new ROMs are brought in "
+      "with Steam closed: after the desktop "
+      "client quits, before the session's starts",
+      (at("emudeck before-session") is not None
+       and at("steam -shutdown") < at("emudeck before-session")
+       < at("steam -steamos3 -gamepadui")), True)
+w.clean()
+for config, installed, label in (
+        ("EMUDECK=off\n", True, "with EMUDECK off it is never run"),
+        ("EMUDECK=ask\n", True, "nor while EmuDeck is not answered for yet"),
+        ("", False, "and without EmuDeck installed it is never run")):
+    w = World("DISPLAY=HDMI-A-1\n" + config, desktop_steam=True)
+    if installed:
+        emudeck_installed(w)
+    path = os.path.join(w.bin, "cachy-console-emudeck")
+    with open(path, "w") as fh:
+        fh.write(EMUDECK)
+    os.chmod(path, 0o755)
+    w.started()
+    check(label, [e for e in w.read("sequence") if e.startswith("emudeck")], [])
+    w.clean()
+
+GAMES = '#!/bin/bash\necho "games $*" >> "$CACHY_TEST_STATE/sequence"\n'
+w = World("DISPLAY=HDMI-A-1\nGAMES_LIBRARY=/mnt/nas/Game_Roms\n", desktop_steam=True)
+path = os.path.join(w.bin, "cachy-console-games")
+with open(path, "w") as fh:
+    fh.write(GAMES)
+os.chmod(path, 0o755)
+w.started()
+order = w.read("sequence")
+check("the NAS library's Steam tiles are written with Steam closed",
+      (at("games before-session") is not None
+       and at("steam -shutdown") < at("games before-session")
+       < at("steam -steamos3 -gamepadui")), True)
+w.clean()
+w = World("DISPLAY=HDMI-A-1\n", desktop_steam=True)
+path = os.path.join(w.bin, "cachy-console-games")
+with open(path, "w") as fh:
+    fh.write(GAMES)
+os.chmod(path, 0o755)
+w.started()
+check("and with no GAMES_LIBRARY it is never run",
+      [e for e in w.read("sequence") if e.startswith("games ")], [])
 w.clean()
 
 print()

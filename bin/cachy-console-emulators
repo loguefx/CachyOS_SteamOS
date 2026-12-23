@@ -1,0 +1,831 @@
+#!/usr/bin/env python3
+"""cachy-console-emulators: EmuDeck's emulators kept up to date, without asking.
+
+Once a day (a systemd timer) each emulator EmuDeck installed is compared with
+its newest release, from the same place EmuDeck itself downloads it, and
+updated when there is a newer one:
+
+  Eden          git.eden-emu.dev eden-emu/eden         ~/Applications/Eden.AppImage
+  DuckStation   github stenzek/duckstation             DuckStation.AppImage
+  PCSX2         github PCSX2/pcsx2                     pcsx2-Qt.AppImage
+  Cemu          github cemu-project/Cemu               Cemu.AppImage
+  Azahar        github azahar-emu/azahar               azahar.AppImage
+  ShadPS4       github shadps4-emu/shadps4-qtlauncher  Shadps4-qt.AppImage
+  Flatpaks      flatpak update (Dolphin, PPSSPP, RetroArch, melonDS, ...)
+
+RPCS3 and Vita3K are left on the builds EmuDeck pins for them.
+
+Eden is the Switch emulator. EmuDeck no longer installs it by itself, so
+`eden` installs it (and the daily run does, when EmuDeck is in use and it is
+missing): the AppImage, EmuDeck's eden.sh launcher (which is what Steam ROM
+Manager's Switch entry and Cachy Console start), then the Switch keys,
+firmware and game folders Cachy Console puts in place for it. Eden's own
+folders are used as they are (~/.config/eden, ~/.local/share/eden). Ryujinx,
+when it is there, is left alone: no longer updated or set up.
+
+An update never happens while that emulator is running. The new version is
+downloaded beside the old one and checked (size, and the release's sha256
+when it gives one) before it is swapped in, and the version it replaces is
+kept (<name>.bak) so `rollback` can put it back. A download that fails
+leaves the emulator exactly as it was.
+
+Because Cachy Console keeps them up to date, each emulator's own "a new
+version is available" prompt is switched off (Eden, DuckStation, PCSX2,
+Cemu, Azahar, ShadPS4): an update offered in the middle of console mode, which
+restarts the emulator, is how a game "crashes" back to the library.
+
+Eden is also pointed at the NAS's Switch update and DLC folders (its
+external content folders), so game updates and DLC put on the NAS are used
+by themselves, without installing them.
+
+    cachy-console-emulators status [--json]   installed, newest, and what would change
+    cachy-console-emulators update [--only KEY] [--force]
+    cachy-console-emulators rollback KEY      the version before the last update, back
+    cachy-console-emulators quiet             switch off the emulators' own update prompts
+    cachy-console-emulators eden              install Eden and set it up, if missing
+    cachy-console-emulators switch-content    Eden: NAS Switch updates and DLC
+    cachy-console-emulators daily             what the timer runs (EMULATOR_UPDATES)
+"""
+
+import argparse
+import fcntl
+import hashlib
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+CONFIG_HOME = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+DATA_HOME = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
+                         NAME)
+STATE = os.path.join(STATE_DIR, "emulators.json")
+LOCK = os.path.join(STATE_DIR, "emulators.lock")
+APPS = os.environ.get("CACHY_EMULATORS_DIR") or os.path.join(HOME, "Applications")
+DAILY = 20 * 3600          # "once a day", a little early so a fixed time doesn't drift
+UA = {"User-Agent": NAME, "Accept": "application/json"}
+
+FLATPAKS = ("org.DolphinEmu.dolphin-emu", "org.ppsspp.PPSSPP", "org.libretro.RetroArch",
+            "net.kuribo64.melonDS", "io.github.shiiion.primehack", "app.xemu.xemu",
+            "org.scummvm.ScummVM", "net.rpcs3.RPCS3", "org.duckstation.DuckStation",
+            "net.pcsx2.PCSX2", "info.cemu.Cemu", "io.github.ryubing.Ryujinx")
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def warn(msg):
+    print(f"{NAME}-emulators: {msg}", file=sys.stderr, flush=True)
+
+
+# ---- the emulators -----------------------------------------------------------
+
+class Emu:
+    def __init__(self, key, name, path, kind, source, pick):
+        self.key, self.name, self.kind = key, name, kind
+        self.rel = path               # under APPS
+        self.source = source          # ("github", repo) | ("forgejo", api base)
+        self.pick = pick              # asset name -> bool
+
+    @property
+    def path(self):
+        return os.path.join(APPS, self.rel)
+
+    def installed(self):
+        return os.path.exists(self.path)
+
+
+EDEN_ASSET = re.compile(r"^Eden-Linux-v[0-9][0-9.]*-amd64-clang-pgo\.AppImage$")
+
+EMULATORS = [
+    Emu("eden", "Eden", "Eden.AppImage", "appimage",
+        ("forgejo", "https://git.eden-emu.dev/api/v1/repos/eden-emu/eden"),
+        lambda n: bool(EDEN_ASSET.match(n))),
+    Emu("duckstation", "DuckStation", "DuckStation.AppImage", "appimage",
+        ("github", "stenzek/duckstation"),
+        lambda n: n.endswith("AppImage") and "x64." in n),
+    Emu("pcsx2", "PCSX2", "pcsx2-Qt.AppImage", "appimage",
+        ("github", "PCSX2/pcsx2"), lambda n: n.endswith("Qt.AppImage")),
+    Emu("cemu", "Cemu", "Cemu.AppImage", "appimage",
+        ("github", "cemu-project/Cemu"), lambda n: n.endswith(".AppImage")),
+    Emu("azahar", "Azahar", "azahar.AppImage", "appimage",
+        ("github", "azahar-emu/azahar"), lambda n: n.endswith("AppImage")),
+    Emu("shadps4", "ShadPS4", "Shadps4-qt.AppImage", "zip",
+        ("github", "shadps4-emu/shadps4-qtlauncher"),
+        lambda n: "linux-qt" in n and n.endswith(".zip")),
+]
+BY_KEY = {e.key: e for e in EMULATORS}
+
+
+# ---- state ---------------------------------------------------------------------
+
+def read_json(path, default):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data, indent=1):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.tmp-{os.getpid()}"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=indent)
+        fh.write("\n")
+    os.replace(tmp, path)
+
+
+def load_state():
+    st = read_json(STATE, {})
+    st.setdefault("emulators", {})
+    return st
+
+
+def read_config():
+    out = {}
+    try:
+        with open(os.path.join(CONFIG_HOME, NAME, "config")) as fh:
+            for line in fh:
+                line = line.split("#", 1)[0].strip()
+                if "=" in line:
+                    k, _, v = line.partition("=")
+                    out[k.strip()] = v.strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return out
+
+
+def is_on(value, default):
+    if value is None or str(value).strip() == "":
+        return default
+    return str(value).strip().lower() in ("on", "yes", "1", "true")
+
+
+# ---- releases ------------------------------------------------------------------
+
+def fetch_json(url):
+    req = urllib.request.Request(url, headers=UA)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        raise OSError(f"{url}: answered {e.code}") from e
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"{url}: {getattr(e, 'reason', e)}") from e
+
+
+def latest(emu):
+    """{"tag", "name", "url", "size", "sha256" or None} of the newest release
+    asset EmuDeck would install, the same way EmuDeck finds it: the first
+    matching file of the newest release that has one."""
+    kind, where = emu.source
+    if kind == "forgejo":
+        releases = [fetch_json(f"{where}/releases/latest")]
+    else:
+        releases = fetch_json(f"https://api.github.com/repos/{where}/releases?per_page=15")
+    for rel in releases:
+        for a in rel.get("assets", []):
+            if emu.pick(a.get("name", "")):
+                digest = a.get("digest") or ""
+                sha = digest[7:] if digest.startswith("sha256:") else None
+                size = int(a.get("size") or 0)
+                # What says "a new build": the file itself, since a rolling
+                # release ("preview", "continuous") keeps its tag.
+                ident = sha or f"{a.get('id', '')}:{size}:{a.get('updated_at') or a.get('created_at') or ''}"
+                return {"tag": rel.get("tag_name") or "", "name": a["name"], "id": ident,
+                        "url": a["browser_download_url"], "size": size, "sha256": sha}
+    raise OSError(f"no {emu.name} download found in its releases")
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def download(asset, dest):
+    """The asset to `dest`, checked: its size, and its sha256 when the release
+    gives one. Anything wrong leaves no file behind."""
+    req = urllib.request.Request(asset["url"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(dest, "wb") as out:
+            shutil.copyfileobj(resp, out, 1 << 20)
+        if asset["size"] and os.path.getsize(dest) != asset["size"]:
+            raise OSError(f"{asset['name']} arrived incomplete")
+        if asset.get("sha256") and _sha256(dest) != asset["sha256"]:
+            raise OSError(f"{asset['name']} did not match the release's checksum")
+    except BaseException:
+        try:
+            os.unlink(dest)
+        except OSError:
+            pass
+        raise
+
+
+# ---- running? ------------------------------------------------------------------
+
+def running(path):
+    """Whether any of this user's processes runs from `path` (an AppImage, or a
+    file inside a folder)."""
+    real = os.path.realpath(path)
+    uid = os.getuid()
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            if os.stat(f"/proc/{pid}").st_uid != uid:
+                continue
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                argv = [a.decode(errors="replace") for a in fh.read().split(b"\0")[:2] if a]
+            exe = os.readlink(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        for p in [exe, *argv]:
+            if not p or not os.path.isabs(p):
+                continue
+            for q in {p, os.path.realpath(p)}:
+                if q == real or q.startswith(real + os.sep):
+                    return True
+    return False
+
+
+def flatpak_running():
+    try:
+        out = subprocess.run(["flatpak", "ps", "--columns=application"], capture_output=True,
+                             text=True, timeout=20).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return set()
+    return {line.strip() for line in out.splitlines() if line.strip()}
+
+
+# ---- what is installed now ---------------------------------------------------------
+
+def current(emu, st, asset):
+    """(tag, build id) installed, when it can be told without a download, else
+    ("", ""). The first time an emulator is seen: an AppImage whose size is
+    exactly the newest's is that build (EmuDeck just installed it)."""
+    rec = st["emulators"].get(emu.key) or {}
+    if rec.get("id"):
+        return rec.get("tag", ""), rec["id"]
+    if asset and emu.kind == "appimage" and os.path.isfile(emu.path) and asset["size"] and \
+            os.path.getsize(emu.path) == asset["size"] and \
+            (not asset.get("sha256") or _sha256(emu.path) == asset["sha256"]):
+        return asset["tag"], asset["id"]
+    return "", ""
+
+
+# ---- installing ------------------------------------------------------------------
+
+def _elf(path):
+    try:
+        with open(path, "rb") as fh:
+            return fh.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def _swap_in(new, path):
+    """`new` takes `path`'s place; what was there is kept as <path>.bak."""
+    bak = path + ".bak"
+    if os.path.lexists(bak):
+        if os.path.isdir(bak) and not os.path.islink(bak):
+            shutil.rmtree(bak)
+        else:
+            os.unlink(bak)
+    if os.path.lexists(path):
+        os.rename(path, bak)
+    try:
+        os.rename(new, path)
+    except OSError:
+        if os.path.lexists(bak) and not os.path.lexists(path):
+            os.rename(bak, path)            # never leave it with no emulator at all
+        raise
+
+
+def install(emu, asset):
+    """Downloads, checks and swaps in one emulator's newest version."""
+    os.makedirs(APPS, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{emu.key}-update-", dir=APPS)
+    try:
+        dl = os.path.join(work, asset["name"])
+        download(asset, dl)
+        if emu.kind == "appimage":
+            new = dl
+        elif emu.kind == "zip":
+            import zipfile
+            with zipfile.ZipFile(dl) as z:
+                names = [n for n in z.namelist()
+                         if n.lower().endswith(".appimage") and ".." not in n and not n.startswith("/")]
+                if not names:
+                    raise OSError(f"no AppImage inside {asset['name']}")
+                z.extract(names[0], work)
+            new = os.path.join(work, names[0])
+        if not _elf(new):
+            raise OSError(f"{asset['name']} is not a program")
+        os.chmod(new, 0o755)
+        if running(emu.path):
+            raise RuntimeError(f"{emu.name} was started meanwhile; it is updated next time")
+        _swap_in(new, emu.path)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def update(only=None, force=False, log=say):
+    """Updates every emulator that has a newer release; {key: what happened}."""
+    os.makedirs(STATE_DIR, exist_ok=True)
+    with open(LOCK, "w") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            log("Already updating emulators; leaving it to that run.")
+            return {}
+        st = load_state()
+        out = {}
+        for emu in EMULATORS:
+            if only and emu.key not in only:
+                continue
+            if not emu.installed():
+                continue
+            try:
+                asset = latest(emu)
+            except OSError as exc:
+                out[emu.key] = f"not checked: {exc}"
+                continue
+            have, have_id = current(emu, st, asset)
+            rec = st["emulators"].get(emu.key, {})
+            if rec.get("held") and asset["id"] == rec.get("bad_id") and not force:
+                out[emu.key] = f"kept on {have}: {asset['tag']} was rolled back"
+                continue
+            if have_id == asset["id"] and not force:
+                st["emulators"][emu.key] = {**rec, "tag": have, "id": have_id,
+                                            "checked": time.time()}
+                out[emu.key] = f"up to date ({have})"
+                continue
+            if running(emu.path):
+                out[emu.key] = f"{asset['tag']} waits: {emu.name} is running"
+                continue
+            try:
+                log(f"Updating {emu.name} {have or '(unknown version)'} -> {asset['tag']}...")
+                install(emu, asset)
+            except (OSError, RuntimeError) as exc:
+                out[emu.key] = f"not updated: {exc}"
+                continue
+            st["emulators"][emu.key] = {"tag": asset["tag"], "id": asset["id"],
+                                        "previous": have, "previous_id": have_id,
+                                        "updated": time.time(), "checked": time.time()}
+            out[emu.key] = f"updated {have or '?'} -> {asset['tag']}"
+        out.update(update_flatpaks(only))
+        st["last_run"] = time.time()
+        write_json(STATE, st)
+        return out
+
+
+def update_flatpaks(only=None):
+    if only and "flatpak" not in only:
+        return {}
+    if not shutil.which("flatpak"):
+        return {}
+    try:
+        have = subprocess.run(["flatpak", "list", "--user", "--app", "--columns=application"],
+                              capture_output=True, text=True, timeout=60).stdout.split()
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    busy = flatpak_running()
+    ids = [a for a in FLATPAKS if a in have and a not in busy]
+    if not ids:
+        return {}
+    try:
+        r = subprocess.run(["flatpak", "update", "--user", "-y", "--noninteractive", *ids],
+                           capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return {"flatpak": f"not updated: {exc}"}
+    waiting = [a for a in FLATPAKS if a in have and a in busy]
+    msg = "flatpaks up to date" if r.returncode == 0 else f"flatpak update failed: {r.stderr.strip()[-200:]}"
+    if waiting:
+        msg += f" ({', '.join(waiting)} running: next time)"
+    return {"flatpak": msg}
+
+
+def rollback(key):
+    emu = BY_KEY[key]
+    bak = emu.path + ".bak"
+    if not os.path.lexists(bak):
+        raise OSError(f"no earlier {emu.name} kept")
+    if running(emu.path):
+        raise RuntimeError(f"{emu.name} is running: close it first")
+    tmp = emu.path + ".rollback"
+    os.rename(emu.path, tmp)
+    os.rename(bak, emu.path)
+    os.rename(tmp, bak)
+    st = load_state()
+    rec = st["emulators"].get(key, {})
+    rec["bad_id"] = rec.get("id", "")
+    rec["tag"], rec["previous"] = rec.get("previous", ""), rec.get("tag", "")
+    rec["id"], rec["previous_id"] = rec.get("previous_id", ""), rec.get("id", "")
+    rec["held"] = True          # not updated again until a newer build than the bad one
+    st["emulators"][key] = rec
+    write_json(STATE, st)
+
+
+# ---- the emulators' own update prompts, off ------------------------------------------
+
+def set_ini(path, section, key, value, sep=" = "):
+    """One key in an INI file, the rest of the file as it was. False when the
+    file isn't there (the emulator was never opened: it has no prompt yet)."""
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return False
+    out, inside, done = [], False, False
+    for line in lines:
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if inside and not done:
+                out.append(f"{key}{sep}{value}")
+                done = True
+            inside = s[1:-1] == section
+        elif inside and re.match(rf"^{re.escape(key)}\s*=", s):
+            if not done:
+                out.append(f"{key}{sep}{value}")
+                done = True
+            continue
+        out.append(line)
+    if not done:
+        if not inside:
+            if out and out[-1].strip():
+                out.append("")
+            out.append(f"[{section}]")
+        out.append(f"{key}{sep}{value}")
+    new = "\n".join(out) + "\n"
+    if new != "\n".join(lines) + "\n":
+        tmp = path + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(new)
+        os.replace(tmp, path)
+    return True
+
+
+def _sub_file(path, pattern, repl):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+    except OSError:
+        return False
+    new = re.sub(pattern, repl, text, flags=re.M)
+    if new != text:
+        tmp = path + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(new)
+        os.replace(tmp, path)
+    return True
+
+
+def eden_config():
+    return os.path.join(CONFIG_HOME, "eden", "qt-config.ini")
+
+
+def quiet(log=say):
+    """Each emulator's own update prompt off, where it is not running (its
+    settings are written back as it closes). Returns the emulators changed."""
+    done = []
+    pairs = (
+        ("eden", eden_config(),
+         lambda p: set_ini(p, "UI", "check_for_updates\\default", "false", sep="=") and
+         set_ini(p, "UI", "check_for_updates", "false", sep="=")),
+        ("duckstation", os.path.join(DATA_HOME, "duckstation", "settings.ini"),
+         lambda p: set_ini(p, "AutoUpdater", "CheckAtStartup", "false")),
+        ("pcsx2", os.path.join(CONFIG_HOME, "PCSX2", "inis", "PCSX2.ini"),
+         lambda p: set_ini(p, "AutoUpdater", "CheckAtStartup", "false")),
+        ("cemu", os.path.join(CONFIG_HOME, "Cemu", "settings.xml"),
+         lambda p: _sub_file(p, r"<check_update>true</check_update>",
+                             "<check_update>false</check_update>")),
+        ("azahar", os.path.join(CONFIG_HOME, "azahar-emu", "qt-config.ini"),
+         lambda p: _sub_file(p, r"^((?:Updater\\)?check_for_update_on_start)(=true|\\default=true)$",
+                             lambda m: m.group(1) + ("=false" if m.group(2) == "=true"
+                                                     else "\\default=false"))),
+        ("shadps4", os.path.join(DATA_HOME, "shadPS4", "config.toml"),
+         lambda p: _sub_file(p, r"^autoUpdate[ \t]*=[ \t]*true[ \t]*$", "autoUpdate = false")),
+    )
+    for key, path, fix in pairs:
+        emu = BY_KEY[key]
+        if not os.path.isfile(path) or running(emu.path):
+            continue
+        before = _mtime(path)
+        if fix(path) and _mtime(path) != before:
+            done.append(emu.name)
+    if done:
+        log("Their own update prompts are off (Cachy Console updates them): " + ", ".join(done))
+    return done
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
+# ---- Switch updates and DLC from the NAS, for Eden -----------------------------------
+
+def nas_switch_folders():
+    """Folders on the NAS with Switch game updates or DLC in them: under each
+    games share's Switch folder, any folder whose name says update or DLC (and
+    the folders inside those, which is where a game's DLC set usually sits)."""
+    games = _load_games_tool()
+    out = []
+    for root in games.library_roots():
+        if not games.reachable(root):
+            continue
+        for top, dirs, _files in os.walk(root):
+            depth = 0 if top == root else os.path.relpath(top, root).count(os.sep) + 1
+            dirs[:] = [d for d in dirs if not d.startswith(".")]
+            if depth >= 3:
+                dirs[:] = []
+            for d in dirs:
+                if games.system_of_folder(d) == "switch":
+                    out += _update_folders(os.path.join(top, d))
+            dirs[:] = [d for d in dirs if games.system_of_folder(d) != "switch"]
+    return sorted(set(out))
+
+
+UPD_WORDS = re.compile(r"update|upd\b|dlc|add-?on|patch", re.I)
+
+
+def _update_folders(switch_dir):
+    out = []
+    for top, dirs, _files in os.walk(switch_dir):
+        rel = os.path.relpath(top, switch_dir)
+        depth = 0 if rel == "." else rel.count(os.sep) + 1
+        dirs[:] = sorted(d for d in dirs if not d.startswith("."))
+        if depth >= 3:
+            dirs[:] = []
+        if depth and UPD_WORDS.search(rel):
+            out.append(top)
+    return out
+
+
+_GAMES = None
+
+
+def _load_games_tool():
+    global _GAMES
+    if _GAMES is None:
+        import importlib.machinery
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), f"{NAME}-games")
+        loader = importlib.machinery.SourceFileLoader("cc_games", path)
+        m = importlib.util.module_from_spec(importlib.util.spec_from_loader("cc_games", loader))
+        loader.exec_module(m)
+        _GAMES = m
+    return _GAMES
+
+
+def switch_content(folders=None, log=say):
+    """Eden's external content folders: the NAS's Switch update and DLC folders
+    added (folders someone added by hand are kept). Eden applies what is in
+    them to games without installing anything. Not while Eden runs."""
+    cfg = eden_config()
+    if not os.path.isfile(cfg) or running(BY_KEY["eden"].path):
+        return []
+    folders = nas_switch_folders() if folders is None else folders
+    if not folders:
+        return []
+    try:
+        with open(cfg, encoding="utf-8", errors="surrogateescape") as fh:
+            text = fh.read()
+    except OSError:
+        return []
+    g = _load_games_tool()
+    have = g.eden_content_dirs(text)
+    new = [f for f in folders if f not in have]
+    if new:
+        tmp = cfg + ".cc-tmp"
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(g.set_eden_content_dirs(text, have + new))
+        os.replace(tmp, cfg)
+        log("Eden now uses Switch updates and DLC from: " + ", ".join(new))
+    return new
+
+
+# ---- Eden, installed and set up ------------------------------------------------------
+
+EMUDECK_BACKEND = os.path.join(CONFIG_HOME, "EmuDeck", "backend")
+
+
+def emudeck_launchers():
+    """EmuDeck's launchers folder (<Emulation>/tools/launchers), or ""."""
+    try:
+        return _load_games_tool().emudeck.emudeck_paths().get("launchers") or ""
+    except Exception:  # noqa: BLE001 -- no EmuDeck settings: nothing to put it in
+        return ""
+
+
+def setup_eden(log=say, fetch=True):
+    """Eden as the Switch emulator: the AppImage when missing, EmuDeck's eden.sh
+    launcher, its folders, its update prompt off, then the keys, firmware and
+    game folders Cachy Console gives it. Returns what was done; never touches
+    a running Eden."""
+    emu = BY_KEY["eden"]
+    done = []
+    launchers = emudeck_launchers()
+    template = os.path.join(EMUDECK_BACKEND, "tools", "launchers", "eden.sh")
+    if not launchers or not os.path.isfile(template):
+        log("Eden is set up with EmuDeck: EmuDeck is not installed here.")
+        return done
+    if running(emu.path):
+        log("Eden is open: it is set up next time.")
+        return done
+    if not emu.installed() and fetch:
+        asset = latest(emu)
+        log(f"Installing Eden {asset['tag']}...")
+        install(emu, asset)
+        st = load_state()
+        st["emulators"]["eden"] = {"tag": asset["tag"], "id": asset["id"],
+                                   "updated": time.time(), "checked": time.time()}
+        write_json(STATE, st)
+        done.append(f"Eden {asset['tag']} installed")
+    if not emu.installed():
+        return done
+    launcher = os.path.join(launchers, "eden.sh")
+    if not os.path.isfile(launcher):
+        os.makedirs(launchers, exist_ok=True)
+        shutil.copy2(template, launcher + ".cc-tmp")
+        os.chmod(launcher + ".cc-tmp", 0o755)
+        os.replace(launcher + ".cc-tmp", launcher)
+        done.append("its launcher added")
+    for d in (os.path.join(CONFIG_HOME, "eden"), os.path.join(DATA_HOME, "eden", "keys")):
+        os.makedirs(d, exist_ok=True)
+    cfg = eden_config()
+    if not os.path.isfile(cfg):
+        # Eden fills in the rest the first time it opens; Cachy Console's game
+        # folders need the file there now.
+        with open(cfg, "w") as fh:
+            fh.write("[UI]\ncheck_for_updates\\default=false\ncheck_for_updates=false\n")
+    desktop = os.path.join(DATA_HOME, "applications", "eden.desktop")
+    if not os.path.isfile(desktop):
+        os.makedirs(os.path.dirname(desktop), exist_ok=True)
+        with open(desktop, "w") as fh:
+            fh.write("[Desktop Entry]\nType=Application\nName=Eden\n"
+                     "Comment=Nintendo Switch games\nCategories=Game;Emulator;\n"
+                     f"Exec={launcher}\nIcon=applications-games\nTerminal=false\n")
+    quiet(log=lambda _m: None)
+    g = _load_games_tool()
+    try:
+        # Eden starts with only the keyboard: the controllers connected now,
+        # Cachy Console's primary one as player 1. Set again each time a game
+        # starts from the Game Library, with the controllers connected then.
+        if g.match_pads("eden", log=lambda _m: None):
+            done.append("controller buttons set")
+    except Exception:  # noqa: BLE001 -- buttons are set again when a game starts
+        pass
+    try:
+        cfgs = g.config()
+        if g.library_roots(cfgs):
+            if g.sync_system_files(cfgs):
+                done.append("Switch keys and firmware put in place")
+        g.sync_emulator_folders()
+    except Exception as exc:  # noqa: BLE001 -- the NAS away: next run does it
+        log(f"Eden's keys and game folders wait for the NAS: {exc}")
+    try:
+        switch_content(log=lambda _m: None)
+    except Exception:  # noqa: BLE001
+        pass
+    if done:
+        log("Eden: " + ", ".join(done) + ".")
+    return done
+
+
+# ---- commands ------------------------------------------------------------------------
+
+def cmd_status(args):
+    st = load_state()
+    rows = []
+    for emu in EMULATORS:
+        if not emu.installed():
+            continue
+        try:
+            asset = latest(emu)
+        except OSError as exc:
+            asset, err = None, str(exc)
+        else:
+            err = ""
+        have, have_id = current(emu, st, asset)
+        rows.append({"key": emu.key, "name": emu.name, "installed": have,
+                     "latest": asset["tag"] if asset else "", "error": err,
+                     "newer": bool(asset and have_id != asset["id"]),
+                     "running": running(emu.path),
+                     "rollback": os.path.lexists(emu.path + ".bak")})
+    if args.json:
+        print(json.dumps({"emulators": rows, "last_run": st.get("last_run", 0)}, indent=1))
+        return 0
+    for r in rows:
+        state = r["error"] or ("update waiting" if r["newer"] else "up to date")
+        say(f"  {r['name']:12} {r['installed'] or '?':>16} -> {r['latest'] or '?':16} {state}"
+            + ("  (running)" if r["running"] else ""))
+    return 0
+
+
+def cmd_update(args):
+    res = update(only=set(args.only) if args.only else None, force=args.force)
+    for k, v in res.items():
+        say(f"  {BY_KEY[k].name if k in BY_KEY else k}: {v}")
+    quiet()
+    return 1 if any(v.startswith(("not updated", "flatpak update failed")) for v in res.values()) else 0
+
+
+def cmd_rollback(args):
+    try:
+        rollback(args.key)
+    except (OSError, RuntimeError, KeyError) as exc:
+        warn(str(exc))
+        return 1
+    say(f"{BY_KEY[args.key].name} is back to the version before its last update.")
+    return 0
+
+
+def cmd_quiet(_args):
+    quiet()
+    return 0
+
+
+def cmd_switch_content(_args):
+    switch_content()
+    return 0
+
+
+def cmd_eden(_args):
+    try:
+        done = setup_eden()
+    except (OSError, RuntimeError) as exc:
+        warn(f"Eden was not installed: {exc}")
+        return 1
+    if not done:
+        say("Eden is already installed and set up.")
+    return 0
+
+
+def cmd_daily(args):
+    """The timer's run: only with EmuDeck in use and EMULATOR_UPDATES on, and
+    only once a day however often it is called."""
+    cfg = read_config()
+    if not is_on(cfg.get("EMUDECK"), True) or not is_on(cfg.get("EMULATOR_UPDATES"), True):
+        return 0
+    if not os.path.isfile(os.path.join(CONFIG_HOME, "EmuDeck", "settings.sh")):
+        return 0
+    try:
+        if not BY_KEY["eden"].installed():
+            setup_eden()
+        switch_content()
+    except Exception as exc:  # noqa: BLE001 -- the NAS away is no reason to skip updates
+        warn(f"Eden not set up: {exc}")
+    st = load_state()
+    if not args.force and time.time() - st.get("last_run", 0) < DAILY:
+        quiet()
+        return 0
+    for k, v in update().items():
+        say(f"  {BY_KEY[k].name if k in BY_KEY else k}: {v}")
+    quiet()
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=f"{NAME}-emulators", description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("status")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_status)
+    p = sub.add_parser("update")
+    p.add_argument("--only", action="append", choices=[*BY_KEY, "flatpak"])
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_update)
+    p = sub.add_parser("rollback")
+    p.add_argument("key", choices=list(BY_KEY))
+    p.set_defaults(func=cmd_rollback)
+    sub.add_parser("quiet").set_defaults(func=cmd_quiet)
+    sub.add_parser("switch-content").set_defaults(func=cmd_switch_content)
+    sub.add_parser("eden").set_defaults(func=cmd_eden)
+    p = sub.add_parser("daily")
+    p.add_argument("--force", action="store_true")
+    p.set_defaults(func=cmd_daily)
+    args = ap.parse_args(argv)
+    if not args.cmd:
+        args = ap.parse_args(["status"])
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

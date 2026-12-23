@@ -1,0 +1,12 @@
+[Unit]
+Description=EmuDeck's emulators kept up to date (never one that is running)
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/cachy-console-emulators daily
+# In the background of whatever is going on: a game never waits on a download.
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=45min

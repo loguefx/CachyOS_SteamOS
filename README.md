@@ -71,6 +71,9 @@ on-screen keyboard chord above.
 - **HDR in console mode only** — pick *On in console mode only* and the TV
   switches to HDR when console mode starts and back to SDR when you leave;
   your desktop never stays in HDR
+- **Your NAS games, playable from the couch** — a Game Library that downloads
+  them, starts the right emulator and keeps each player's saves on the NAS. It
+  works with EmuDeck, or with emulators you installed yourself
 - **Your display's real settings** — whatever resolution and refresh rate that
   screen is set to is what console mode runs at. 1080p60, 1440p165, 4K120: no
   configuration, and nothing to update when you change it
@@ -159,10 +162,14 @@ bash <(curl -fsSL https://raw.githubusercontent.com/loguefx/CachyOS_SteamOS/main
 
 That will:
 
-1. `sudo pacman -S --needed git steam gamescope sdl2 libpulse xorg-xprop tk`
+1. `sudo pacman -S --needed git steam gamescope sdl2 libpulse xorg-xprop tk python-gobject gtk3 python-pillow cifs-utils libnotify rsync`
 2. Clone this repo to `~/CachyOS_SteamOS` (or update it if it is already there)
-3. Run `./install.sh`, which copies the commands into `~/.local/bin`, enables
-   two user services, and walks you through choosing a display
+3. Run `./install.sh`, which checks for anything still missing (and offers to
+   install it), copies the commands into `~/.local/bin`, enables the user
+   services, and walks you through choosing a display
+4. If you have any emulators, add the Game Library and set them up: each lists
+   the games you download to this PC (`~/Emulation/nas-games/<console>`) and
+   gets its keys, BIOS and firmware from your NAS. With EmuDeck it asks first
 
 Root is used for pacman, and once more if you let it grant gamescope realtime
 scheduling. If you already have `paru` or `yay`, it will offer **libextest**
@@ -178,12 +185,26 @@ CACHY_CONSOLE_SRC=~/src/CachyOS_SteamOS bash <(curl -fsSL https://raw.githubuser
 ### Step by step
 
 ```bash
-sudo pacman -S --needed steam gamescope sdl2 libpulse xorg-xprop tk
+sudo pacman -S --needed steam gamescope sdl2 libpulse xorg-xprop tk \
+    python-gobject gtk3 python-pillow cifs-utils libnotify rsync
 # optional, AUR:  paru -S libextest-git
 git clone https://github.com/loguefx/CachyOS_SteamOS.git
 cd CachyOS_SteamOS
 ./install.sh
 ```
+
+### On a Steam Deck (games and saves only)
+
+```bash
+git clone https://github.com/loguefx/CachyOS_SteamOS.git
+cd CachyOS_SteamOS
+./install.sh            # on SteamOS this is --games-only: nothing needs sudo
+cachy-console-games setup
+```
+
+The Game Library and every player's saves, shared with your other devices
+through the NAS; Steam's Game Mode stays as it is. See
+[docs/using.md](docs/using.md#on-a-steam-deck-or-another-device).
 
 ## Using it
 

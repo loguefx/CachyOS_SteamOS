@@ -765,6 +765,31 @@ def _watch(kind, wait, interval, hider):
             return 0
 
 
+def cmd_swap(a, b):
+    """Players a and b (1 for player one) trade controllers. Every game and
+    emulator then sees them in the new order."""
+    if a < 1 or b < 1 or a == b:
+        say("give two different player numbers, 1 for player one")
+        return 2
+    page = connect(2)
+    if page is None:
+        say("the Steam client's DevTools port is not answering")
+        return 1
+    try:
+        slots = {c.get("slot") for c in controllers(page)}
+        if a - 1 not in slots and b - 1 not in slots:
+            say(f"no controller is player {a} or player {b}")
+            return 1
+        page.evaluate(f"SteamClient.Input.SwapControllerOrder({a - 1},{b - 1})")
+        say(f"player {a} and player {b} swapped")
+    except (OSError, CDPError, ValueError) as exc:
+        say(f"not swapped: {exc}")
+        return 1
+    finally:
+        page.close()
+    return 0
+
+
 def console_running():
     """A gamescope is up, so the Steam answering is the session's."""
     for pid in os.listdir("/proc"):
@@ -835,7 +860,13 @@ def main():
     i.add_argument("--hidraw", action="store_true",
                    help="only the PROTON_ENABLE_HIDRAW value")
     sub.add_parser("party", help="instruments and pads connected, as JSON, for party-check")
+    s = sub.add_parser("swap", help="swap two players' controllers in Steam's order")
+    s.add_argument("a", type=int, help="player number, 1 for player one")
+    s.add_argument("b", type=int)
     args = ap.parse_args()
+
+    if args.cmd == "swap":
+        return cmd_swap(args.a, args.b)
 
     if args.cmd == "party":
         print(json.dumps(party_scan()))

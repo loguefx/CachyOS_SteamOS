@@ -312,6 +312,21 @@ timed_out = run([BPM] * 30, up_after=999, lifetime=None, polls=30,
 check("gamescope never appearing times out and retries",
       (set(timed_out), len(timed_out) >= 2), ({"start"}, True))
 
+# A session that never comes up says why, in the launcher's own words, on the
+# desk: three silent 90-second waits on a screen the launcher could not see
+# looked exactly like the Steam button doing nothing.
+FakeSession.last_error = lambda self: "saved display HDMI-1 is off or unplugged; not using another screen (connected: none)"
+silent = run_session([BPM] * 30, up_after=999, lifetime=None, polls=30, max_starts=99)
+check("a start that never comes up is announced with the launcher's reason",
+      ("Console mode did not start",
+       "saved display HDMI-1 is off or unplugged; not using another screen (connected: none)")
+      in silent.announced, True)
+throttled = run_session([BPM] * 60, up_after=999, lifetime=None, polls=60, max_starts=2)
+said = " ".join(body for _, body in throttled.announced)
+check("and when it stops retrying it says what the last one said, not to change a Steam setting first",
+      ("connected: none" in said, "not starting another for now" in said), (True, True))
+del FakeSession.last_error
+
 print()
 print("loop protection:")
 
@@ -992,6 +1007,66 @@ wu = pw.WakeUnlock(loginctl=login, enabled=True)
 wu.tick(0.0, in_session=False)
 check("outside console mode nothing is remembered or unlocked",
       (wu.was_unlocked, wu.woke(10.0)), (None, False))
+
+def test_woke_screen():
+    s = types.SimpleNamespace()
+    check("a session that didn't wake the screen", pw.session_woke_screen(s), False)
+    s._woke_at = _time.monotonic()
+    check("one that just did: console audio is put on the screen across the first minute",
+          pw.session_woke_screen(s), True)
+    s._woke_at = _time.monotonic() - 3600
+    check("an hour ago doesn't count", pw.session_woke_screen(s), False)
+
+
+test_woke_screen()
+
+
+print()
+print("games that remember their input mode")
+
+
+def closed_on_desktop(script):
+    """App ids the watcher reported closed while idle, over one poll per entry."""
+    seen = []
+    closed = pw.ClosedGames(seen.append)
+    session = FakeSession()
+    clock = {"t": 0.0, "polls": 0}
+    stopping = {"now": False}
+
+    def sleep(secs):
+        clock["t"] += 1.0          # every poll is a scan poll
+        clock["polls"] += 1
+        if clock["polls"] >= len(script):
+            stopping["now"] = True
+
+    args = types.SimpleNamespace(interval=0.2, engage_polls=99,
+                                 start_timeout=10, max_starts=3, start_window=300.0)
+    xprop = FakeXprop(script)
+    real_sleep = sleep
+
+    def stepping(secs):
+        real_sleep(secs)
+        xprop.i += 1
+
+    pw.run_loop(xprop, session, re.compile("big.?picture", re.I), args, stopping,
+                stepping, lambda: clock["t"], announce=lambda *_: None, closed=closed)
+    return seen
+
+
+check("a game closing on the desktop is reported once, by app id",
+      closed_on_desktop([[GAME, OTHER], [GAME, OTHER], [OTHER], [OTHER]]), ["1623730"])
+check("nothing is reported while it stays open",
+      closed_on_desktop([[GAME], [GAME], [GAME]]), [])
+
+calls = []
+pw.reset_input_mode("2694490", config={"GAME_FIXES": "on"},
+                    popen=lambda argv, **kw: calls.append(argv[1:]))
+check("the compat helper is asked to put keyboard mode back once the game is gone",
+      calls, [["input-mode", "desktop", "2694490", "--quiet", "--wait", "120"]])
+calls.clear()
+pw.reset_input_mode("2694490", config={"GAME_FIXES": "off"},
+                    popen=lambda argv, **kw: calls.append(argv))
+check("and not with GAME_FIXES off", calls, [])
 
 print()
 if FAILURES:

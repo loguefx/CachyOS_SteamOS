@@ -26,6 +26,9 @@ Everything it adds is recorded, and `remove` takes exactly that back out.
     cachy-console-compat apply APPID...    apply the fix for these games
     cachy-console-compat apply --all       every installed game with a fix
     cachy-console-compat remove APPID...   take a fix back out
+    cachy-console-compat input-mode console|desktop [APPID...] [--wait S]
+                                           gamepad or keyboard mode, for games
+                                           that remember the last one used
 """
 
 import argparse
@@ -121,6 +124,30 @@ FIXES = {
         ],
         "settings": ["scripts/EaglePatchAC2.ini"],
         "dll_overrides": {"dinput8": "native,builtin"},
+    },
+}
+
+# appid -> a game that saves the input it was last played with and starts in it
+# next time, whatever is plugged in. Path of Exile 2 played with a controller
+# once comes up on the desktop with controller prompts and the controller HUD,
+# no pad in sight. Console mode puts these games in gamepad mode before a session
+# and gives back the keyboard mode the player picked afterwards; the watcher does
+# the same when one closes on the desktop. Only the one line changes, and only
+# while the game is closed, because it rewrites the file when it exits.
+#   config:    the game's settings file, inside the Wine prefix
+#   key:       the line that holds the mode
+#   gamepad:   its value for a controller
+#   kbm_from:  the line that remembers the keyboard mode the player last chose;
+#              with none saved yet the desktop line is left alone, since the
+#              game has more than one keyboard mode and guessing would be wrong
+INPUT_MODES = {
+    "2694490": {
+        "name": "Path of Exile 2",
+        "config": "drive_c/users/steamuser/Documents/My Games/Path of Exile 2/"
+                  "poe2_production_Config.ini",
+        "key": "user_input_mode",
+        "gamepad": "gamepad",
+        "kbm_from": "last_selected_KBM_input_mode",
     },
 }
 
@@ -615,6 +642,124 @@ def remove(appid, fix):
     return game
 
 
+# ---- input mode -------------------------------------------------------------
+
+CONSOLE, DESKTOP = "console", "desktop"
+
+
+def _ini_line_re(key):
+    return re.compile(r"^(\s*" + re.escape(key) + r"\s*=)([^\r\n]*)(\r?\n?)$")
+
+
+def ini_value(lines, key):
+    """The first `key=value` value in the lines, or None."""
+    pattern = _ini_line_re(key)
+    for line in lines:
+        m = pattern.match(line)
+        if m:
+            return m.group(2).strip()
+    return None
+
+
+def input_mode_path(appid, entry):
+    """The game's settings file, or None when the game or the file is not there
+    yet (a game never started has nothing to change)."""
+    found = find_game(appid)
+    if not found or not found[1]:
+        return None
+    path = os.path.join(found[1], entry["config"])
+    return path if os.path.isfile(path) else None
+
+
+def read_input_mode(appid, entry):
+    path = input_mode_path(appid, entry)
+    if not path:
+        return None
+    with open(path, "rb") as fh:
+        text = fh.read().decode("utf-8-sig", errors="replace")
+    return ini_value(text.splitlines(keepends=True), entry["key"])
+
+
+def wanted_mode(lines, entry, where):
+    if where == CONSOLE:
+        return entry["gamepad"]
+    kbm = ini_value(lines, entry["kbm_from"])
+    if not kbm or kbm == entry["gamepad"]:
+        return None
+    return kbm
+
+
+def set_input_mode(appid, entry, where, wait=0.0, sleep=time.sleep,
+                   mono=time.monotonic):
+    """Put the game's saved input mode to the one for `where`. Returns a short
+    line saying what happened; raises FixError when it could not be done."""
+    path = input_mode_path(appid, entry)
+    if not path:
+        return "not played yet; nothing to change"
+    pfx = find_game(appid)[1]
+    deadline = mono() + wait
+    while game_running(appid, pfx):
+        if mono() >= deadline:
+            raise FixError("still running, so its input mode is left as it is")
+        sleep(1.0)
+    with open(path, "rb") as fh:
+        raw = fh.read()
+    bom = raw.startswith(b"\xef\xbb\xbf")
+    text = raw.decode("utf-8-sig")
+    lines = text.splitlines(keepends=True)
+    want = wanted_mode(lines, entry, where)
+    if want is None:
+        return "no keyboard mode saved yet, so its input mode is left as it is"
+    pattern = _ini_line_re(entry["key"])
+    for i, line in enumerate(lines):
+        m = pattern.match(line)
+        if m:
+            if m.group(2).strip() == want:
+                return f"input mode already {want}"
+            lines[i] = m.group(1) + want + m.group(3)
+            break
+    else:
+        return f"no {entry['key']} line yet, so nothing is changed"
+    data = ("".join(lines)).encode("utf-8")
+    if bom:
+        data = b"\xef\xbb\xbf" + data
+    mode = os.stat(path).st_mode & 0o7777
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".cachy-console-")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+    return f"input mode now {want}"
+
+
+def cmd_input_mode(args):
+    targets = args.appid or list(INPUT_MODES)
+    failed = 0
+    for appid in targets:
+        entry = INPUT_MODES.get(appid)
+        if not entry:
+            # The watcher asks for every game that closes; most have no entry.
+            if args.appid and not args.quiet:
+                say(f"app {appid} does not need its input mode set")
+            continue
+        try:
+            said = set_input_mode(appid, entry, args.where, wait=args.wait)
+        except (FixError, OSError, UnicodeDecodeError) as exc:
+            say(f"{entry['name']}: {exc}")
+            failed += 1
+            continue
+        if not args.quiet or said.startswith("input mode now "):
+            say(f"{entry['name']}: {said} (for {args.where})")
+    return 1 if failed else 0
+
+
 # ---- main -------------------------------------------------------------------
 
 def cmd_list(args):
@@ -629,6 +774,20 @@ def cmd_list(args):
         print(f"{appid:>8}  {fix['name']}: {state}" + (f" ({detail})" if detail else ""))
         if args.verbose:
             print(f"          {fix['patch']} -- {fix['why']}")
+    if not args.pending:
+        # Nothing to apply for these: they are set around every session.
+        for appid, entry in INPUT_MODES.items():
+            if not args.all and not find_game(appid):
+                continue
+            shown += 1
+            try:
+                now = read_input_mode(appid, entry)
+            except OSError:
+                now = None
+            print(f"{appid:>8}  {entry['name']}: input mode follows console mode"
+                  + (f" (saved now: {now})" if now else ""))
+            if args.verbose:
+                print("          gamepad in console mode, your keyboard mode on the desktop")
     if not shown and not args.pending:
         print("No installed game needs a fix this knows of.")
     return 0
@@ -700,6 +859,15 @@ def main(argv=None):
     p = sub.add_parser("remove")
     p.add_argument("appid", nargs="+")
     p.set_defaults(func=cmd_remove)
+    p = sub.add_parser("input-mode",
+                       help="set the input mode games remember to console or desktop")
+    p.add_argument("where", choices=[CONSOLE, DESKTOP])
+    p.add_argument("appid", nargs="*", help="default: every game that needs it")
+    p.add_argument("--wait", type=float, default=0.0,
+                   help="seconds to wait for a running game to close first")
+    p.add_argument("-q", "--quiet", action="store_true",
+                   help="say only what changed")
+    p.set_defaults(func=cmd_input_mode)
     args = parser.parse_args(argv)
     if not args.cmd:
         args = parser.parse_args(["list", "-v"] + (argv or []))

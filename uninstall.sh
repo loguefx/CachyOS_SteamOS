@@ -19,13 +19,21 @@ PURGE=0
 say() { printf '%s\n' "$*"; }
 
 say "== services =="
-for unit in cachy-console-watch cachy-console-audio; do
+for unit in cachy-console-watch cachy-console-audio cachy-console-pocket cachy-console-saves; do
     if [[ -e "$UNIT_DIR/$unit.service" ]]; then
         # Stopping the audio daemon properly matters: it unmutes anything it
         # muted on the way out.
         systemctl --user disable --now "$unit.service" 2>/dev/null || true
         rm -f "$UNIT_DIR/$unit.service"
         say "  removed $unit.service"
+    fi
+done
+for unit in cachy-console-games-sync.timer cachy-console-games-sync.service \
+            cachy-console-emulators.timer cachy-console-emulators.service; do
+    if [[ -e "$UNIT_DIR/$unit" ]]; then
+        systemctl --user disable --now "$unit" 2>/dev/null || true
+        rm -f "$UNIT_DIR/$unit"
+        say "  removed $unit"
     fi
 done
 systemctl --user daemon-reload 2>/dev/null || true
@@ -36,7 +44,9 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
-            cachy-console-tray cachy-console-guide; do
+            cachy-console-tray cachy-console-guide cachy-console-emudeck \
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     if [[ -e "$BIN_DIR/$tool" ]]; then
         rm -f "$BIN_DIR/$tool"
         say "  removed $tool"
@@ -46,7 +56,7 @@ rm -f "$BIN_DIR/projector-exit"
 rm -rf "$HOME/.local/lib/cachy-console"
 
 rm -f "$APP_DIR/cachy-console.desktop" "$APP_DIR/cachy-console-settings.desktop" \
-      "$APP_DIR/cachy-console-exit.desktop"
+      "$APP_DIR/cachy-console-exit.desktop" "$APP_DIR/cachy-console-games.desktop"
 rm -f "${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps/cachy-console.svg"
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/autostart/cachy-console-session-env.desktop"
 

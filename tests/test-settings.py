@@ -72,6 +72,10 @@ values = settings.load_all()
 check("an empty config reads as every default",
       values, {s.key: s.default for s in settings.all_settings()})
 
+check("EmuDeck not answered yet stays \"ask\", shown as off",
+      (values["EMUDECK"], settings.switch_on(values["EMUDECK"])), ("ask", False))
+write("EMUDECK=on\n")
+check("answered: on or off as usual", settings.load_all()["EMUDECK"], "on")
 write("HDR=ON\nBACKEND=x11\nVRR=no\nDECKY=off\nMOUSE_LAYOUT_APPS=\nAUDIO_FOCUS=\n")
 values = settings.load_all()
 check("choices are read case-insensitively", values["HDR"], "on")
@@ -132,6 +136,61 @@ shown = {s.key for s in settings.all_settings()} | {
     "PRIMARY_ONLY", "FPS_LIMIT", "UPSCALE_FILTER", "PERF_OVERLAY"}
 check("and every setting cachy-console knows is somewhere in the window",
       sorted(known - shown), [])
+
+print()
+print("the Home Assistant access token is never lost")
+import shutil
+import stat
+import subprocess
+TOKEN = "eyJhbGciOiJIUzI1NiJ9.abc-DEF_123.xyz"
+with open(config_path, "w") as fh:
+    fh.write("# my notes\nDISPLAY=HDMI-A-1\nAUDIO_NEVER_MUTE=discord  # keep\n")
+os.chmod(config_path, 0o644)
+said = settings.save_ha_token(" " + TOKEN + " \n")
+text = open(config_path).read()
+check("Save token writes it, trimmed, and says it is kept through updates",
+      (f"SCREEN_HA_TOKEN={TOKEN}\n" in text, "kept through updates" in said), (True, True))
+check("and leaves every other line, comments included, as it was",
+      text.startswith("# my notes\nDISPLAY=HDMI-A-1\nAUDIO_NEVER_MUTE=discord  # keep\n"), True)
+check("the file is then readable only by you",
+      stat.S_IMODE(os.stat(config_path).st_mode), 0o600)
+check("and it reads back into the window", settings.load_all()["SCREEN_HA_TOKEN"], TOKEN)
+
+values = settings.load_all()
+values["VRR"] = "off"
+settings.save_all(values)
+check("saving other settings keeps it, and keeps the file private",
+      (settings.load_all()["SCREEN_HA_TOKEN"], stat.S_IMODE(os.stat(config_path).st_mode)),
+      (TOKEN, 0o600))
+
+before = open(config_path).read()
+real_replace = settings.ccd.os.replace
+def broken(*a):
+    raise OSError("disk full")
+settings.ccd.os.replace = broken
+try:
+    settings.ccd.update_config({"VRR": "on"})
+except OSError:
+    pass
+settings.ccd.os.replace = real_replace
+check("a write that fails part-way leaves the old file whole, and no scraps",
+      (open(config_path).read() == before,
+       [f for f in os.listdir(os.path.dirname(config_path)) if ".tmp-" in f]), (True, []))
+
+# A new version: the package's files are installed over the old ones. The
+# config is the user's and is never part of that.
+pkg = tempfile.mkdtemp(prefix="cachy-pkg-")
+# (subprocess.run is the test's fake systemctl here, so Popen it is.)
+proc = subprocess.Popen(["bash", os.path.join(BIN, "..", "packaging", "install-files.sh")],
+                        env=dict(os.environ, DESTDIR=pkg, PREFIX="/usr", HOME=config_home),
+                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+check("installing a new version leaves the config, token and all, untouched",
+      (proc.wait(timeout=120), open(config_path).read() == before), (0, True))
+shutil.rmtree(pkg, ignore_errors=True)
+installers = "".join(open(os.path.join(BIN, "..", f)).read()
+                     for f in ("install.sh", "get.sh", "packaging/install-files.sh"))
+check("and no installer writes or removes the config file",
+      re.findall(r"(?:>|rm\b|install\b|cp\b)[^\n]*cachy-console/config\b", installers), [])
 
 print()
 if FAILURES:

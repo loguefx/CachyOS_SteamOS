@@ -97,6 +97,11 @@ def connected_pads():
     return [names.get(k, k) for k in dict.fromkeys(kinds)], kinds
 
 
+def emudeck_installed():
+    home = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return os.path.isfile(os.path.join(home, "EmuDeck", "settings.sh"))
+
+
 def build():
     """The assistant, ready to show; run() shows it, the tests walk it."""
     import gi
@@ -162,7 +167,6 @@ def build():
         for child in tv_list.get_children():
             tv_list.remove(child)
         rows, saved = cs.snapshot()
-        group = None
         # What was picked before a Refresh, else the saved TV, else -- a TV is
         # usually on HDMI -- the first HDMI screen.
         pick = answers["display"] or saved or next(
@@ -170,10 +174,14 @@ def build():
              if r["connected"] and "HDMI" in r["connector"].upper()), "")
         answers["display"] = answers["model"] = ""
         a.set_page_complete(tv, False)
+        # Led by a button never shown, so that with nothing to suggest nothing
+        # looks picked and Next waits for a choice. GTK otherwise shows the
+        # first screen as chosen, and Apply saved it -- the desk monitor, with
+        # the TV asleep and missing from the list.
+        group = Gtk.RadioButton()
         for r in rows:
             label = f"{r['connector']}  —  {r['model']}  ({r['mode']})"
             radio = Gtk.RadioButton.new_with_label_from_widget(group, label)
-            group = group or radio
 
             def chosen(button, r=r):
                 if button.get_active():
@@ -184,13 +192,9 @@ def build():
                 radio.set_active(True)
                 chosen(radio)
             tv_list.pack_start(radio, False, False, 0)
-        # GTK shows a group's first button as chosen without saying so; make
-        # that true, or Next stays grey with something visibly picked.
         if rows and not answers["display"]:
-            first = tv_list.get_children()[0]
-            first.set_active(True)
-            answers["display"], answers["model"] = rows[0]["connector"], rows[0]["model"]
-            a.set_page_complete(tv, True)
+            text(tv_list, "Pick the TV or projector. If it is not listed, turn it on "
+                          "and press Refresh.")
         if not rows:
             text(tv_list, "No screens found. Turn the TV on, then press Refresh.")
         tv_list.show_all()
@@ -328,9 +332,21 @@ def build():
     hdr_initial = {"value": None}
     hdr = Gtk.CheckButton(label="Use HDR in console mode (the desktop stays SDR)")
     hdr_note = text(extras, "")
-    for widget in (steam_button, tiles, tray, hdr):
+    widgets = [steam_button, tiles, tray, hdr]
+    # EmuDeck found: asked, not assumed. Its emulators are only changed on yes.
+    emudeck = Gtk.CheckButton(
+        label="Use EmuDeck with Cachy Console: its emulators in console mode, each "
+              "reading the games you download to this PC")
+    emudeck.set_active(cs.is_active(config.get("EMUDECK", "on")))
+    emudeck.set_visible(emudeck_installed())
+    emudeck.set_no_show_all(not emudeck_installed())
+    widgets.append(emudeck)
+    for widget in widgets:
         extras.pack_start(widget, False, False, 0)
     extras.reorder_child(hdr_note, -1)
+    text(extras, "Have a NAS with your games? Connect it afterwards in the Cachy Console "
+                 "window (Emulators → Connect a NAS share) to download games and keep "
+                 "your saves there.", dim=True)
     text(extras, "Press Apply to save. Nothing is started yet.", dim=True)
 
     # -- 6. Done --
@@ -371,12 +387,15 @@ def build():
                    "TRAY_ICON": "on" if tray.get_active() else "off"}
         if answers["audio"]:
             updates["AUDIO_DEVICE"] = answers["audio"]
+        if emudeck_installed():
+            updates["EMUDECK"] = "on" if emudeck.get_active() else "off"
         # Only when the box was changed: "auto" someone chose stays "auto".
         if hdr.get_visible() and hdr.get_active() != hdr_initial["value"]:
             updates["HDR"] = "on" if hdr.get_active() else "off"
         ccd.update_config(updates)
         a.applied = True
-        argv = [os.path.join(HERE, "cachy-console"), "first-run", "--terminal"]
+        argv = [os.path.join(HERE, "cachy-console"), "first-run", "--terminal",
+                "--no-emulators"]
         if not tiles.get_active():
             argv.append("--no-tiles")
         done_title.set_markup("<b>Finishing setup…</b>")
@@ -390,6 +409,13 @@ def build():
                 res = subprocess.run(argv, stdin=subprocess.DEVNULL,
                                      capture_output=True, text=True, timeout=120)
                 result = (res.returncode, (res.stdout + res.stderr).strip())
+                # The emulators here (EmuDeck's if that was ticked) pointed at this
+                # PC's games folders, with their keys, BIOS and firmware. Left to
+                # finish by itself: Switch firmware from a NAS takes a while.
+                subprocess.Popen([os.path.join(HERE, "cachy-console-games"),
+                                  "emulators-setup"], stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                 start_new_session=True)
             except (OSError, subprocess.TimeoutExpired) as e:
                 result = (1, f"cachy-console first-run did not finish: {e}")
             GLib.idle_add(finished, *result)

@@ -1,0 +1,12 @@
+[Unit]
+Description=Every few minutes: saves waiting for the NAS are sent
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+# A device that slept through its turn (a handheld in a bag) catches up on waking.
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -20,7 +20,9 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-app cachy-console-art cachy-console-settings \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
-            cachy-console-tray cachy-console-guide; do
+            cachy-console-tray cachy-console-guide cachy-console-emudeck \
+            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-emulators; do
     install_bin "$tool"
 done
 
@@ -30,17 +32,19 @@ exec "$(dirname -- "$(readlink -f -- "$0" || echo "$0")")/cachy-console-exit" "$
 EOF
 chmod 755 "$ROOT/bin/projector-exit"
 
-for unit in cachy-console-watch cachy-console-audio; do
-    install -Dm644 "$SRC/systemd/$unit.service" \
-        "$DESTDIR/usr/lib/systemd/user/$unit.service"
-    sed -i 's|%h/.local/bin|/usr/bin|g' \
-        "$DESTDIR/usr/lib/systemd/user/$unit.service"
+# Every unit there is: one added to systemd/ is in the package too.
+for unit in "$SRC"/systemd/*.service "$SRC"/systemd/*.timer; do
+    unit="${unit##*/}"
+    install -Dm644 "$SRC/systemd/$unit" "$DESTDIR/usr/lib/systemd/user/$unit"
+    sed -i 's|%h/.local/bin|/usr/bin|g' "$DESTDIR/usr/lib/systemd/user/$unit"
 done
 
 install -Dm644 "$SRC/share/applications/cachy-console.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console.desktop"
 install -Dm644 "$SRC/share/applications/cachy-console-settings.desktop" \
     "$DESTDIR/usr/share/applications/cachy-console-settings.desktop"
+install -Dm644 "$SRC/share/applications/cachy-console-games.desktop" \
+    "$DESTDIR/usr/share/applications/cachy-console-games.desktop"
 install -Dm755 "$SRC/share/session-bin/mangoapp" \
     "$ROOT/lib/cachy-console/session-bin/mangoapp"
 install -Dm644 "$SRC/share/root/60-cachy-console-cec.rules" \

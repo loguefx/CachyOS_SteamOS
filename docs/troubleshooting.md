@@ -2,7 +2,7 @@
 
 [← Back to the README](../README.md)
 
-Start with `cachy-console status`: it checks the things most likely to be wrong and says how to fix them. If that does not explain it, `cachy-console report` (or **Save a bug report** in the Cachy Console window) saves everything an issue needs into one file, with passwords left out.
+Start with `cachy-console status`: it checks the things most likely to be wrong and says how to fix them. For games, saves and the NAS, the Game Library's **Check** tab (or `cachy-console games health`) does the same: whether the NAS is connected and has room, whether saves can be written there, saves still waiting to be sent, saves changed in two places, space on this PC, emulators missing for games you have, and keys or BIOS still needed. A problem with a fix has it as the choice (Ⓐ); `cachy-console games send` sends waiting saves now. If that does not explain it, `cachy-console report` (or **Save a bug report** in the Cachy Console window, or **Make a bug report** on the Game Library's Check tab) saves everything an issue needs into one file, with passwords left out.
 
 **A controller I plugged in does nothing (a PS5 controller works as a headset
 but not as a gamepad).** A system update probably installed a new kernel and
@@ -41,6 +41,16 @@ Two other things that look identical from the couch: the display being turned of
 *during* a session, after which the desktop moves the window to a screen that is
 still there and gamescope neither notices nor minds; and Big Picture opening on
 the desktop rather than in console mode at all, which is the next entry.
+
+**The Steam button does nothing, or console mode never opens on the TV.**
+Run `cachy-console status` and look at **service environment**. If it says
+**BROKEN**, the background services were handed a Wayland address that no longer
+exists, so every session saw no screens; it prints the one command that fixes
+it. Console mode now repairs this by itself each time it starts, and a start
+that fails puts the reason in a desk notification. The last two attempts are in
+`/run/user/1000/cachy-console-session.log` and `.log.1`. Also check the
+projector is really on: an Optoma in Eco standby disappears from HDMI entirely,
+so `cachy-console displays` lists it as off.
 
 **The saved screen was off, and Big Picture stayed on the desktop.** This is
 deliberate — console mode will not quietly use a different screen — and it is
@@ -209,6 +219,25 @@ game must have been started once, so it has a Wine prefix for the DLL override.
 | Assassin's Creed: Director's Cut (`15100`) | [EaglePatchAC1](https://github.com/Sergeanur/EaglePatch) 1.1 with Ultimate ASI Loader 4.68 | Pad and keyboard/mouse work together, any XInput controller, hot-plug. `scripts/EaglePatchAC1.ini` in the game folder holds its options (`PS3Controls`, `SkipIntroVideos`); your edits there are kept |
 | Assassin's Creed II (`33230`) | [EaglePatchAC2](https://github.com/Sergeanur/EaglePatch) 1.1 with Ultimate ASI Loader 4.68 | The same controller fixes, plus the patch's own extras (longer draw distance, sharper shadows, the UPlay bonus items), each switchable in `scripts/EaglePatchAC2.ini`. Only for the digital UPlay or retail 1.01 build, which is what the patch supports |
 
+**A game shows controller prompts on the desktop.** Some games start in
+whatever input they were last played with, controller or not. Path of Exile 2
+played once with a controller comes back on the desktop with button prompts
+and the controller HUD, and no pad plugged in. With `GAME_FIXES=on`, console
+mode puts these games in gamepad mode before a session and gives back the
+keyboard mode you chose (WASD or click to move) after it, and the watcher does
+the same when one closes on the desktop. Only that one line in the game's
+settings file changes, and only while the game is closed, since it rewrites the
+file as it exits. By hand:
+
+```bash
+cachy-console compat input-mode desktop 2694490   # keyboard mode now (game closed)
+cachy-console compat input-mode console 2694490   # gamepad mode
+```
+
+| Game | File | Line |
+| --- | --- | --- |
+| Path of Exile 2 (`2694490`) | `My Games/Path of Exile 2/poe2_production_Config.ini` in its Wine prefix | `user_input_mode`, set from `last_selected_KBM_input_mode` on the desktop |
+
 To tell a game problem from a session one: with the game running,
 `DISPLAY=:2 xprop -root GAMESCOPE_FOCUSED_APP` should name the game's app id
 (not `769`, Big Picture), and Steam's `logs/controller.txt` should show
@@ -223,6 +252,12 @@ time; if it does not, the shortcut is not named Discord (add its name to
 logs the one it used in `~/.local/share/Steam/logs/controller_ui.txt`:
 `Local Selection Path ... controller_neptune_webbrowser.vdf` is the mouse layout,
 `Last Resort Path ... gamepad_fps` the gamepad one.
+
+**The trackpad does nothing in ES-DE or an emulator.** ES-DE's tile gets
+"Gamepad with Mouse Trackpad" (`EmulationStationDE:gamepad` in
+`MOUSE_LAYOUT_APPS`) the next time console mode starts; the right trackpad then
+moves a pointer in the emulators ES-DE starts. ES-DE itself is driven with the
+buttons: it has no pointer support of its own.
 
 **No cursor at all from the trackpad.** Check the controller first, because a
 Steam Controller switches itself off after a few minutes and nothing on screen
@@ -264,3 +299,32 @@ in an Eco standby cannot be seen by the PC at all; set its standby to Active
 or Network. To wake the PC with a controller, its USB receiver has to be
 allowed to: `cat /sys/bus/usb/devices/*/power/wakeup` lists which are.
 
+
+## A controller does nothing in Dolphin, Ryujinx, Cemu, Eden or Azahar
+
+These emulators remember a controller by its name or id. Through Steam Input
+every controller (Steam Controller, DualSense, DualShock 4, Xbox) is a "Steam
+Virtual Gamepad"; EmuDeck's settings name a Steam Deck's controller; a pad set
+up on the desktop has its own name. A remembered controller that isn't there
+means no buttons at all. Each time a game starts from the Game Library, the
+controllers are listed the way the emulator will see them, and a player whose
+controller isn't among them gets the one in their place (player 1 the first,
+and so on). Button choices stay as they are, and so does a controller that is
+connected. The game's log says "Controllers set to the ones connected" when
+this happened. PCSX2, DuckStation, RetroArch, PPSSPP and RPCS3 go by place (or
+by Steam's own virtual pads) and need none of this.
+
+## A game crashes as it starts, or "can't launch the game path"
+
+Usually the game's file on the NAS was cut off while being copied (a NAS that
+filled up part way does this). `cachy-console-games check-files` lists every such
+file; copy those games to the NAS again. Cemu's log says "Failed to read hashed
+FST block" for a cut-off Wii U image.
+
+## A save never reaches the NAS
+
+Each emulator's saves are looked for where its own settings say (Cemu's
+mlc_path, RetroArch's savefile_directory, PCSX2's and DuckStation's memory card
+folders, Azahar's SD card, RPCS3's dev_hdd0), and where EmuDeck's links point
+otherwise. If an emulator was set to keep saves somewhere else, `cachy-console-games
+status` shows the folders it watches.

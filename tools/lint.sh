@@ -17,7 +17,7 @@ scripts_with() {
     local pattern="$1" f
     for f in bin/* share/root/* tools/* tests/* *.sh packaging/*.sh; do
         [[ -f "$f" ]] || continue
-        head -n1 -- "$f" | grep -qE "$pattern" && printf '%s\n' "$f"
+        grep -qE "$pattern" <<<"$(head -n1 -- "$f")" && printf '%s\n' "$f"
     done
     return 0
 }

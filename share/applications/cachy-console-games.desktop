@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.5
+Name=Game Library
+GenericName=NAS game library
+Comment=Download games from your NAS and play them, with each player's saves kept on the NAS
+Exec=cachy-console-games store
+TryExec=cachy-console-games
+Icon=cachy-console
+Terminal=false
+Categories=Game;
+Keywords=cachy;nas;emulator;emudeck;saves;roms;library;
+StartupNotify=true
