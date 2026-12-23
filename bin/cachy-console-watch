@@ -883,6 +883,7 @@ class Session:
                                  capture_output=True, text=True, timeout=360)
         except (OSError, subprocess.TimeoutExpired):
             log(f"waking {self.display} took too long")
+            self.undo_wake()
             return False
         detail = (res.stdout + res.stderr).strip()
         if detail:
@@ -895,7 +896,21 @@ class Session:
                 break
         # No TV after all. Big Picture stays closed: the desk is where the
         # player is, and the press is done with. Pressing again tries again.
+        self.undo_wake()
         return False
+
+    def undo_wake(self):
+        """Put back what a wake that failed half way did (a smart plug switched
+        on for a projector that never showed up, say). Nothing else ever would:
+        only the end of a session puts the screen back, and none started."""
+        try:
+            res = subprocess.run([self.helper, "screen-sleep"], capture_output=True,
+                                 text=True, timeout=30)
+        except (OSError, subprocess.TimeoutExpired):
+            return
+        detail = (res.stdout + res.stderr).strip()
+        if detail and detail != "nothing to put back":
+            log(detail)
 
     def wake_screen(self):
         """Wake the TV again after the PC slept in console mode.
@@ -1681,13 +1696,16 @@ def main():
     signal.signal(signal.SIGTERM, on_signal)
     signal.signal(signal.SIGHUP, on_signal)
 
-    # A session that died with HDR=on can have left the desktop in HDR, and
-    # KWin keeps that across a reboot. Login is the first chance to undo it.
+    # A session that never got to clean up -- the PC restarted in console
+    # mode, most often -- leaves its changes on the desktop: HDR (which KWin
+    # keeps across a reboot), Steam's PlayStation controller setting, games'
+    # input modes. Login is the first chance to put them back; `heal` does only
+    # what a session's leftover files say, and nothing while one is up. What it
+    # says goes in this service's journal.
     console = find_console()
     if console and not args.dry_run:
         try:
-            subprocess.Popen([console, "restore-hdr"], stdin=subprocess.DEVNULL,
-                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+            subprocess.Popen([console, "heal"], stdin=subprocess.DEVNULL,
                              start_new_session=True)
         except OSError as exc:
             log(f"could not run {console}: {exc}")

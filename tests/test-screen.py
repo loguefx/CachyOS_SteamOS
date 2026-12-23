@@ -962,6 +962,7 @@ case "$1" in
                      echo "cachy-console-display: The PC cannot see $2 while it is in standby." >&2
                      exit 2
                  fi ;;
+    screen-sleep) echo "screen-sleep" >> "$CACHY_TEST_LOG" ;;
 esac
 """)
 configure("")
@@ -981,6 +982,8 @@ check("one that cannot be woken keeps the reason, for the notification",
       session.wake_error, "The PC cannot see HDMI-A-1 while it is in standby.")
 check("and Big Picture is not opened again on the desk (it looped every minute)",
       steam_asked[-1:], ["close"])
+check("and what the failed wake did (a plug switched on) is put back at once",
+      log().count("screen-sleep"), 1)
 second = session.connected()
 check("one that cannot be woken is tried once, not on every poll",
       (first, second, log().count("screen-wake HDMI-A-1")), (False, False, 2))
