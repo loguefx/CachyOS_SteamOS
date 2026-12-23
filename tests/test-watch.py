@@ -1020,6 +1020,54 @@ def test_woke_screen():
 
 test_woke_screen()
 
+
+print()
+print("games that remember their input mode")
+
+
+def closed_on_desktop(script):
+    """App ids the watcher reported closed while idle, over one poll per entry."""
+    seen = []
+    closed = pw.ClosedGames(seen.append)
+    session = FakeSession()
+    clock = {"t": 0.0, "polls": 0}
+    stopping = {"now": False}
+
+    def sleep(secs):
+        clock["t"] += 1.0          # every poll is a scan poll
+        clock["polls"] += 1
+        if clock["polls"] >= len(script):
+            stopping["now"] = True
+
+    args = types.SimpleNamespace(interval=0.2, engage_polls=99,
+                                 start_timeout=10, max_starts=3, start_window=300.0)
+    xprop = FakeXprop(script)
+    real_sleep = sleep
+
+    def stepping(secs):
+        real_sleep(secs)
+        xprop.i += 1
+
+    pw.run_loop(xprop, session, re.compile("big.?picture", re.I), args, stopping,
+                stepping, lambda: clock["t"], announce=lambda *_: None, closed=closed)
+    return seen
+
+
+check("a game closing on the desktop is reported once, by app id",
+      closed_on_desktop([[GAME, OTHER], [GAME, OTHER], [OTHER], [OTHER]]), ["1623730"])
+check("nothing is reported while it stays open",
+      closed_on_desktop([[GAME], [GAME], [GAME]]), [])
+
+calls = []
+pw.reset_input_mode("2694490", config={"GAME_FIXES": "on"},
+                    popen=lambda argv, **kw: calls.append(argv[1:]))
+check("the compat helper is asked to put keyboard mode back once the game is gone",
+      calls, [["input-mode", "desktop", "2694490", "--quiet", "--wait", "120"]])
+calls.clear()
+pw.reset_input_mode("2694490", config={"GAME_FIXES": "off"},
+                    popen=lambda argv, **kw: calls.append(argv))
+check("and not with GAME_FIXES off", calls, [])
+
 print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")

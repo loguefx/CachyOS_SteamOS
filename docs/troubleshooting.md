@@ -219,6 +219,25 @@ game must have been started once, so it has a Wine prefix for the DLL override.
 | Assassin's Creed: Director's Cut (`15100`) | [EaglePatchAC1](https://github.com/Sergeanur/EaglePatch) 1.1 with Ultimate ASI Loader 4.68 | Pad and keyboard/mouse work together, any XInput controller, hot-plug. `scripts/EaglePatchAC1.ini` in the game folder holds its options (`PS3Controls`, `SkipIntroVideos`); your edits there are kept |
 | Assassin's Creed II (`33230`) | [EaglePatchAC2](https://github.com/Sergeanur/EaglePatch) 1.1 with Ultimate ASI Loader 4.68 | The same controller fixes, plus the patch's own extras (longer draw distance, sharper shadows, the UPlay bonus items), each switchable in `scripts/EaglePatchAC2.ini`. Only for the digital UPlay or retail 1.01 build, which is what the patch supports |
 
+**A game shows controller prompts on the desktop.** Some games start in
+whatever input they were last played with, controller or not. Path of Exile 2
+played once with a controller comes back on the desktop with button prompts
+and the controller HUD, and no pad plugged in. With `GAME_FIXES=on`, console
+mode puts these games in gamepad mode before a session and gives back the
+keyboard mode you chose (WASD or click to move) after it, and the watcher does
+the same when one closes on the desktop. Only that one line in the game's
+settings file changes, and only while the game is closed, since it rewrites the
+file as it exits. By hand:
+
+```bash
+cachy-console compat input-mode desktop 2694490   # keyboard mode now (game closed)
+cachy-console compat input-mode console 2694490   # gamepad mode
+```
+
+| Game | File | Line |
+| --- | --- | --- |
+| Path of Exile 2 (`2694490`) | `My Games/Path of Exile 2/poe2_production_Config.ini` in its Wine prefix | `user_input_mode`, set from `last_selected_KBM_input_mode` on the desktop |
+
 To tell a game problem from a session one: with the game running,
 `DISPLAY=:2 xprop -root GAMESCOPE_FOCUSED_APP` should name the game's app id
 (not `769`, Big Picture), and Steam's `logs/controller.txt` should show

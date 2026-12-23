@@ -757,6 +757,7 @@ def restart_desktop_steam():
     global _RELAUNCH_LOCK
     restore_player_one()
     finish_emudeck()
+    finish_game_fixes()
     restore_leftover_hdr()
     if not is_on(CFG["RESTART_STEAM"]) or not have("steam"):
         return
@@ -1542,6 +1543,26 @@ def start_game_fixes():
     helper = sibling(f"{NAME}-compat")
     if helper:
         spawn([helper, "apply", "--all"], stdin=DEVNULL, stdout=sys.stderr)
+        # Games that start in whatever input they were last played with (Path
+        # of Exile 2) are put in gamepad mode. Waited on, briefly: it is one line
+        # in one file, and it has to be in place before a game can start.
+        try:
+            run([helper, "input-mode", "console", "--quiet"], stdin=DEVNULL,
+                stdout=sys.stderr, timeout=15)
+        except subprocess.TimeoutExpired:
+            warn("could not put games in gamepad mode in time; going on")
+
+
+# And back to the keyboard mode the player chose, once the session is over.
+# Detached, and waiting for a game still closing as gamescope goes, because it
+# writes its settings as it exits and would put gamepad back.
+def finish_game_fixes():
+    if not is_on(CFG["GAME_FIXES"]):
+        return
+    helper = sibling(f"{NAME}-compat")
+    if helper:
+        spawn([helper, "input-mode", "desktop", "--quiet", "--wait", "120"],
+              stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL, start_new_session=True)
 
 
 # ---- EmuDeck ---------------------------------------------------------------
@@ -2489,7 +2510,9 @@ TRAY_ICON={TRAY_ICON}
 # games whose own input code ignores a controller console mode hands them
 # (Assassin's Creed: EaglePatch). Only the exact game builds each patch was made
 # for, from downloads checked against a pinned hash, and never over a file
-# something else put there. See them with: cachy-console compat
+# something else put there. Also puts games that start in their last-used
+# input (Path of Exile 2) in gamepad mode for a session and back in your
+# keyboard mode on the desktop. See them with: cachy-console compat
 GAME_FIXES={GAME_FIXES}
 
 # EmuDeck's emulators in console mode (cachy-console emudeck status). On, new

@@ -252,7 +252,8 @@ ALL_SETTINGS = (
         Setting("INSTRUMENTS", "bool", "Games can read guitars and drums directly", "on",
                 hint="PS3, Wii, PS4/PS5 and Santroller instruments, in every game."),
         Setting("GAME_FIXES", "bool", "Apply known per-game controller fixes", "on",
-                hint="See them with: cachy-console compat"),
+                hint="Also keeps games like Path of Exile 2 in keyboard mode on the desktop. "
+                     "See them with: cachy-console compat"),
         Setting("SHARE_DESK", "bool", "Keep the desk's mouse and keyboard at the desk (KDE)",
                 "on"),
         Setting("GRAB_CURSOR", "bool", "Session draws its own cursor", "on",

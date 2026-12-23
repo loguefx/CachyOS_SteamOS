@@ -65,7 +65,7 @@ running, in which case that waits until you leave it.
 | `RETROACHIEVEMENTS` | `off` | The Game Library's Achievements tab and a popup over the game when one unlocks; the account is set on the Achievements tab of the settings window (kept in `~/.config/cachy-console/retroachievements.json`, readable only by you) |
 | `POCKET_SYNC` | `on` | An Analogue Pocket's microSD card going in syncs its saves (GB, GBC, GBA, NES, SNES, Master System, Game Gear) with the NAS, the newer winning |
 | `POCKET_PLAYER` | empty | Whose saves the Pocket has; empty follows `DEVICE_PLAYER`, else the only player, else the last who played |
-| `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch). See them with `cachy-console compat` |
+| `GAME_FIXES` | `on` | Apply known per-game controller fixes when console mode starts, for installed games whose own input code ignores the controller (Assassin's Creed: EaglePatch), and put games that remember their last input (Path of Exile 2) in gamepad mode for console mode and back in your keyboard mode on the desktop. See them with `cachy-console compat` |
 | `PERF_OVERLAY` | `auto` | Start the performance overlay (mangoapp, from `mangohud`) hidden, so its level slider in Quick Access → Performance works. `off` leaves it out |
 | `FPS_LIMIT` | `off` | Frame limit every game starts with, e.g. `40`. Quick Access → Performance changes it per game. Also in Cachy Console |
 | `UPSCALE_FILTER` | `auto` | Filter for games rendering below the TV's resolution: `fsr`, `nis`, `pixel`, `nearest`, or `auto` for gamescope's linear. Also in Cachy Console |

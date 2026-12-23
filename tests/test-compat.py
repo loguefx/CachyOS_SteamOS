@@ -397,6 +397,77 @@ else:
     print("  (skipped: Assassin's Creed is not installed here, so the reader is not checked against it)")
 
 print()
+print("input mode")
+
+POE_INI = ("\ufeff[LOGIN]\r\ngateway_auto_select=false\r\n[GENERAL]\r\n"
+           "last_selected_KBM_input_mode=wasd\r\nauto_input_method_switching=true\r\n"
+           "user_input_mode=gamepad\r\n[CACHED_DATA]\r\ncurrent_act_environment=1\r\n")
+
+
+def poe_world(ini=POE_INI):
+    w = World()
+    w.mod.INPUT_MODES = {"4242": {
+        "name": "Test Game", "config": "drive_c/My Games/Config.ini",
+        "key": "user_input_mode", "gamepad": "gamepad",
+        "kbm_from": "last_selected_KBM_input_mode"}}
+    w.ini = os.path.join(w.pfx, "drive_c", "My Games", "Config.ini")
+    if ini is not None:
+        os.makedirs(os.path.dirname(w.ini))
+        with open(w.ini, "wb") as fh:
+            fh.write(ini.encode("utf-8"))
+    return w
+
+
+def ini_bytes(w):
+    with open(w.ini, "rb") as fh:
+        return fh.read()
+
+
+w = poe_world()
+check("desktop: back to the keyboard mode the player chose",
+      (w.mod.main(["input-mode", "desktop", "4242"]), w.mod.read_input_mode("4242", w.mod.INPUT_MODES["4242"])),
+      (0, "wasd"))
+check("only that line changes; BOM, line endings and the rest are kept",
+      ini_bytes(w), POE_INI.replace("user_input_mode=gamepad", "user_input_mode=wasd").encode("utf-8"))
+check("console: gamepad", (w.mod.main(["input-mode", "console"]),
+                           b"user_input_mode=gamepad\r\n" in ini_bytes(w)), (0, True))
+before = ini_bytes(w)
+check("setting what is already there writes nothing",
+      (w.mod.main(["input-mode", "console", "4242"]), ini_bytes(w)), (0, before))
+w.clean()
+
+w = poe_world()
+w.fake_process(77, cmdline=b"reaper\0SteamLaunch\0AppId=4242\0--\0game")
+check("never while the game runs: it saves as it exits and would undo it",
+      (w.mod.main(["input-mode", "desktop", "4242"]), ini_bytes(w)), (1, POE_INI.encode()))
+ticks = {"t": 0.0}
+
+
+def gone_after_two(_secs):
+    ticks["t"] += 1.0
+    if ticks["t"] >= 2:
+        shutil.rmtree(os.path.join(w.proc, "77"))
+
+
+check("with a wait, it goes in once the game has closed",
+      w.mod.set_input_mode("4242", w.mod.INPUT_MODES["4242"], "desktop", wait=10,
+                           sleep=gone_after_two, mono=lambda: ticks["t"]), "input mode now wasd")
+w.clean()
+
+w = poe_world(POE_INI.replace("last_selected_KBM_input_mode=wasd\r\n", ""))
+check("with no keyboard mode saved yet, the desktop line is left alone",
+      (w.mod.main(["input-mode", "desktop", "4242"]), ini_bytes(w)),
+      (0, POE_INI.replace("last_selected_KBM_input_mode=wasd\r\n", "").encode()))
+w.clean()
+
+w = poe_world(ini=None)
+check("a game never started has no file and nothing happens",
+      (w.mod.main(["input-mode", "console", "4242"]), os.path.exists(w.ini)), (0, False))
+check("a game with no entry is skipped quietly (the watcher asks for every game)",
+      w.mod.main(["input-mode", "desktop", "999", "--quiet"]), 0)
+w.clean()
+
+print()
 print("the real table")
 w = World()
 real = w.load()
@@ -415,6 +486,9 @@ for appid, fix in real.FIXES.items():
     dests = [x for d in fix["downloads"] for x in d["files"].values()]
     check(f"{appid}: files stay inside the game folder",
           all(not os.path.isabs(x) and ".." not in x.split("/") for x in dests), True)
+for appid, entry in real.INPUT_MODES.items():
+    check(f"{appid}: input-mode file stays inside the prefix",
+          not os.path.isabs(entry["config"]) and ".." not in entry["config"].split("/"), True)
 
 print()
 if FAILURES:

@@ -1472,6 +1472,45 @@ def running_games(xprop):
     return [(appid, name or f"App {appid}") for appid, name in games.items()]
 
 
+class ClosedGames:
+    """Which Steam games closed on the desktop since the last look, by their
+    windows. Some games start in whatever input they were last played with, and
+    one played with a controller on the desktop comes back with controller
+    prompts next time; the compat helper puts their keyboard mode back once the
+    game has gone (it waits for that, since the game saves as it exits)."""
+
+    def __init__(self, on_closed):
+        self.open = set()
+        self.on_closed = on_closed
+
+    def tick(self, games):
+        now = {appid for appid, _ in games}
+        for appid in sorted(self.open - now):
+            self.on_closed(appid)
+        self.open = now
+
+    def forget(self):
+        # A session took over: games closing now close inside it, and the
+        # session's own end puts the keyboard mode back.
+        self.open = set()
+
+
+def reset_input_mode(appid, config=None, popen=subprocess.Popen):
+    config = read_config() if config is None else config
+    if config.get("GAME_FIXES", "on").lower() in ("off", "no", "0", "false"):
+        return
+    here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cachy-console-compat")
+    helper = here if os.access(here, os.X_OK) else shutil.which("cachy-console-compat")
+    if not helper:
+        return
+    try:
+        popen([helper, "input-mode", "desktop", appid, "--quiet", "--wait", "120"],
+              stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+              stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        log(f"could not run {helper}: {exc}")
+
+
 def discover(xprop, bpm_re, interval):
     log("discover mode: no display changes will be made.")
     log("Press the Steam button / open Big Picture and watch the output.")
@@ -1670,7 +1709,8 @@ def main():
         run_loop(xprop, session, bpm_re, args, stopping, time.sleep, guide=guide,
                  flush_shortcuts=maybe_flush_shortcuts,
                  kernel=KernelModules(busy=lambda: bool(running_games(xprop))),
-                 unlock=WakeUnlock())
+                 unlock=WakeUnlock(),
+                 closed=ClosedGames(reset_input_mode))
     finally:
         guide.close()
     log("stopped.")
@@ -1682,7 +1722,7 @@ IDLE, STARTING, GAME = "idle", "starting", "game"
 
 def run_loop(xprop, session, bpm_re, args, stopping, sleep,
              now=time.monotonic, announce=notify, guide=None,
-             flush_shortcuts=None, kernel=None, unlock=None):
+             flush_shortcuts=None, kernel=None, unlock=None, closed=None):
     """The state machine, kept separate so it can be driven by fakes in tests."""
     state = IDLE
     engage_streak = 0
@@ -1798,9 +1838,13 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                 next_scan = now() + 1.0
                 if flush_shortcuts:
                     flush_shortcuts()
+                if closed:
+                    closed.tick(running_games(xprop))
             if scan and session.running():
                 # Started by hand from a terminal, or left over from a restart.
                 log("tracking a gamescope session we did not start.")
+                if closed:
+                    closed.forget()
                 state = GAME
             else:
                 kinds = present_kinds(xprop, bpm_re)
@@ -1920,6 +1964,8 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                         f" on {session.display}.")
                     starts.append(now())
                     if session.start():
+                        if closed:
+                            closed.forget()
                         state = STARTING
                         deadline = now() + args.start_timeout
                         if session_woke_screen(session):
