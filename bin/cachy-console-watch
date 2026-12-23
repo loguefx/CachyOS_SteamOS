@@ -791,12 +791,15 @@ class WakeUnlock:
         return None
 
 
-def leave_big_picture(reopen=False):
-    """Ask the desktop Steam client to leave Big Picture (or, reopen, go back
-    into it). Does not wait."""
+def leave_big_picture():
+    """Ask the desktop Steam client to leave Big Picture. Does not wait.
+
+    There is deliberately no way to open it again from here. It used to be put
+    back on the desk after a TV that could not be woken; the open Big Picture
+    then read as the next request, so it was closed and reopened every minute
+    for as long as the TV stayed off -- over a running game, too."""
     try:
-        url = "steam://open/bigpicture" if reopen else "steam://close/bigpicture"
-        subprocess.Popen(["steam", url], stdin=subprocess.DEVNULL,
+        subprocess.Popen(["steam", "steam://close/bigpicture"], stdin=subprocess.DEVNULL,
                          stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                          start_new_session=True)
     except OSError as exc:
@@ -880,7 +883,6 @@ class Session:
                                  capture_output=True, text=True, timeout=360)
         except (OSError, subprocess.TimeoutExpired):
             log(f"waking {self.display} took too long")
-            leave_big_picture(reopen=True)
             return False
         detail = (res.stdout + res.stderr).strip()
         if detail:
@@ -891,9 +893,8 @@ class Session:
             if line.startswith("cachy-console-display: ") and "PJLink:" not in line:
                 self.wake_error = line[len("cachy-console-display: "):]
                 break
-        # No TV after all: Big Picture goes back where the button put it, as
-        # the message about it says.
-        leave_big_picture(reopen=True)
+        # No TV after all. Big Picture stays closed: the desk is where the
+        # player is, and the press is done with. Pressing again tries again.
         return False
 
     def wake_screen(self):
@@ -1926,7 +1927,8 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
                         if why:
                             stand_down(
                                 "wake-failed",
-                                f"{why} Big Picture is staying on the desktop.",
+                                f"{why} Staying on the desktop; press the Steam button "
+                                f"twice to try again.",
                                 headline=f"Could not turn on {session.display}")
                         else:
                             stand_down(

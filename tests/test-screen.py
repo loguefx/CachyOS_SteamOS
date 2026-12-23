@@ -947,8 +947,7 @@ notes = []
 ccw.notify = lambda summary, body: notes.append(summary)
 # Never the real Steam client from a test.
 steam_asked = []
-ccw.leave_big_picture = lambda reopen=False: steam_asked.append(
-    "open" if reopen else "close")
+ccw.leave_big_picture = lambda: steam_asked.append("close")
 ccw.log = lambda *a, **k: None
 
 # A helper whose `has` is the TV being on, and whose screen-wake switches it on.
@@ -980,8 +979,8 @@ session = ccw.Session("cachy-console", helper, "HDMI-A-1")
 first = session.connected()
 check("one that cannot be woken keeps the reason, for the notification",
       session.wake_error, "The PC cannot see HDMI-A-1 while it is in standby.")
-check("and Big Picture goes back on the desktop, as the message says",
-      steam_asked[-2:], ["close", "open"])
+check("and Big Picture is not opened again on the desk (it looped every minute)",
+      steam_asked[-1:], ["close"])
 second = session.connected()
 check("one that cannot be woken is tried once, not on every poll",
       (first, second, log().count("screen-wake HDMI-A-1")), (False, False, 2))
