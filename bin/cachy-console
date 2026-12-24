@@ -2043,10 +2043,39 @@ function target() {
         if (screens[i].name === OUTPUT) return screens[i];
     return null;
 }
+// Console mode is only ever on the saved screen. When that screen goes away
+// -- the TV switched off or asleep, or its HDMI not coming back after a GPU
+// reset -- KWin moves its windows to a screen that is left, and Big Picture
+// went fullscreen over the desk's main monitor. Hidden instead, and brought
+// back onto the TV, fullscreen, the moment it is there again.
+let hidden = false;
 function place(w) {
     if (busy || !ours(w)) return;
     const o = target();
-    if (!o) return;
+    if (!o) {
+        if (!w.minimized) {
+            busy = true;
+            try {
+                if (!hidden)
+                    print("cachy-console: " + OUTPUT + " is gone; console mode hidden until it is back");
+                hidden = true;
+                w.minimized = true;
+            } finally {
+                busy = false;
+            }
+        }
+        return;
+    }
+    if (w.minimized && hidden) {
+        busy = true;
+        try {
+            w.minimized = false;
+        } finally {
+            busy = false;
+        }
+        hidden = false;
+        print("cachy-console: " + OUTPUT + " is back; console mode is on it again");
+    }
     if (w.output === o && w.fullScreen) return;
     busy = true;
     try {
@@ -2070,6 +2099,8 @@ function watch(w) {
     w.outputChanged.connect(function () { place(w); });
     w.fullScreenChanged.connect(function () { place(w); });
     w.frameGeometryChanged.connect(function () { place(w); });
+    // Opened again from the taskbar while the TV is gone: hidden again.
+    w.minimizedChanged.connect(function () { place(w); });
 }
 workspace.windowAdded.connect(watch);
 workspace.screensChanged.connect(function () { workspace.windowList().forEach(place); });
