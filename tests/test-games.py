@@ -2306,6 +2306,101 @@ def test_cut_off_files():
     check("an hour later it's incomplete", "incomplete" in g.game_problem(copying, d), True)
 
 
+def test_players_plugged():
+    print("players: each emulator has the players playing, in Cachy Console's order")
+    vpad = lambda crc: {"name": "Steam Virtual Gamepad",
+                        "guid": f"0300{crc}de280000ff11000001000000"}
+    sony = {"name": "DualSense", "guid": "030012344c050000e60c000011810000"}
+    xbox = {"name": "Xbox", "guid": "030012345e040000130b000017050000"}
+    # A pad that is connected but isn't this player's (the primary is another).
+    d = os.path.join(HOME, "plugtest", "dolphin")
+    os.makedirs(d, exist_ok=True)
+    write(os.path.join(d, "GCPadNew.ini"), "[GCPad1]\nDevice = SDL/0/Xbox\n"
+          "[GCPad2]\nDevice = SDL/0/DualSense\n")
+    write(os.path.join(d, "WiimoteNew.ini"), "[Wiimote1]\nDevice = SDL/0/Xbox\n")
+    g.fix_dolphin_pads(d, g.primary_first([xbox, sony], "playstation"))
+    check("Dolphin: PRIMARY_CONTROLLER=playstation is player 1 though the Xbox one is there",
+          re.findall(r"^Device = (.*)$", read(os.path.join(d, "GCPadNew.ini")), re.M),
+          ["SDL/0/DualSense", "SDL/0/Xbox"])
+    az = os.path.join(HOME, "plugtest", "azahar.ini")
+    write(az, "[Controls]\nprofiles\\1\\button_a=\"button:1,engine:sdl,"
+          f"guid:{xbox['guid']},port:0\"\n")
+    g.fix_qt_pads(az, g.primary_first([xbox, sony], "playstation"), False)
+    check("Azahar: the primary controller, though another connected one was set",
+          f"guid:{sony['guid']}" in read(az), True)
+
+    # Dolphin: the seats of the players playing plugged in, the rest out, and back after.
+    write(os.path.join(d, "GCPadNew.ini"), "".join(
+        f"[GCPad{i}]\nDevice = SDL/{i - 1}/Steam Virtual Gamepad\n" for i in range(1, 5)))
+    write(os.path.join(d, "WiimoteNew.ini"),
+          "[Wiimote1]\nDevice = SDL/0/Steam Virtual Gamepad\nSource = 1\n"
+          "[Wiimote2]\nDevice = SDL/1/Steam Virtual Gamepad\n"
+          "[Wiimote3]\nDevice = SDL/2/Steam Virtual Gamepad\nSource = 2\n"
+          "[BalanceBoard]\nSource = 0\n")
+    core = "[Core]\nSIDevice0 = 6\nSIDevice1 = 0\nSIDevice2 = 0\nSIDevice3 = 6\n[DSP]\nx = 1\n"
+    write(os.path.join(d, "Dolphin.ini"), core)
+    wii_before = read(os.path.join(d, "WiimoteNew.ini"))
+    state = os.path.join(HOME, "plugtest", "plugged.json")
+    real = g.ctl.DOLPHIN
+    g.ctl.DOLPHIN = d
+    try:
+        g.plug_players("dolphin", 2, state, log=lambda m: None)
+        text, wii = read(os.path.join(d, "Dolphin.ini")), read(os.path.join(d, "WiimoteNew.ini"))
+        check("Dolphin, 2 playing: GameCube seats 1-2 plugged in, 3-4 out",
+              re.findall(r"^SIDevice\d = (\d+)$", text, re.M), ["6", "6", "0", "0"])
+        check("  Wii Remote 2 plugged in; a real Wii Remote (3) left as it is",
+              (g._ini_get(wii, "Wiimote2", "Source"), g._ini_get(wii, "Wiimote3", "Source")),
+              ("1", "2"))
+        check("  the rest of Dolphin's settings kept", text.endswith("[DSP]\nx = 1\n"), True)
+        g.unplug_players(state, log=lambda m: None)
+        check("Dolphin: after the game, everything as it was",
+              (read(os.path.join(d, "Dolphin.ini")), read(os.path.join(d, "WiimoteNew.ini")),
+               os.path.exists(state)), (core, wii_before, False))
+        g.plug_players("dolphin", 1, state, log=lambda m: None)
+        _ = g._swap_file(os.path.join(d, "Dolphin.ini"),
+                         lambda t: t.replace("SIDevice3 = 0", "SIDevice3 = 12"))
+        g.plug_players("dolphin", 1, state, log=lambda m: None)   # last game never finished
+        g.unplug_players(state, log=lambda m: None)
+        check("  a game that never finished is put right; a seat changed in Dolphin kept",
+              re.findall(r"^SIDevice\d = (\d+)$", read(os.path.join(d, "Dolphin.ini")), re.M),
+              ["6", "0", "0", "12"])
+        check("  no controller found: nothing changed",
+              g.plug_players("dolphin", 0, state, log=lambda m: None), [])
+    finally:
+        g.ctl.DOLPHIN = real
+
+    # Eden: player_N_connected follows the players playing.
+    conf = os.path.join(HOME, "plugtest", "conf")
+    eden = os.path.join(conf, "eden", "qt-config.ini")
+    sdl = "engine:sdl,port:{},guid:03000000de280000ff11000001000000,button:1"
+    eden_text = ("[Controls]\n"
+                 f'player_0_button_a="{sdl.format(0)}"\nplayer_0_connected\\default=true\n'
+                 "player_0_connected=true\n"
+                 f'player_1_button_a="{sdl.format(1)}"\nplayer_1_connected\\default=false\n'
+                 "player_1_connected=true\n"
+                 'player_2_button_a="engine:keyboard,code:67"\nplayer_2_connected=false\n'
+                 "[UI]\nx=1\n")
+    write(eden, eden_text)
+    real = g.ctl.CONFIG_HOME
+    g.ctl.CONFIG_HOME = conf
+    try:
+        g.plug_players("eden", 1, state, log=lambda m: None)
+        text = read(eden)
+        check("Eden, 1 playing: player 2 unplugged for the game, player 1 stays",
+              (g._ini_get(text, "Controls", "player_0_connected"),
+               g._ini_get(text, "Controls", "player_1_connected"),
+               g._ini_get(text, "Controls", "player_1_connected\\default")),
+              ("true", "false", "false"))
+        g.unplug_players(state, log=lambda m: None)
+        check("Eden: after the game, as it was", read(eden), eden_text)
+        g.plug_players("eden", 3, state, log=lambda m: None)
+        check("Eden: a player SDL couldn't map (keyboard) is not plugged in by us",
+              g._ini_get(read(eden), "Controls", "player_2_connected"), "false")
+        g.unplug_players(state, log=lambda m: None)
+    finally:
+        g.ctl.CONFIG_HOME = real
+
+
 def test_controllers_matched():
     print("controllers: an emulator set for a controller that isn't there gets the one that is")
     vpad = lambda crc: {"name": "Steam Virtual Gamepad",
@@ -3225,7 +3320,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

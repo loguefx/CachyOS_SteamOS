@@ -3669,8 +3669,8 @@ def fix_dolphin_pads(folder, pads):
             player = int(m.group(1)) - 1
             body = m.group(2)
             dev = re.search(r"^Device = (.*)$", body, re.M)
-            if not dev or not dev.group(1).startswith("SDL/") or dev.group(1) in devices or \
-                    player >= len(devices):
+            if not dev or not dev.group(1).startswith("SDL/") or player >= len(devices) or \
+                    dev.group(1) == devices[player]:
                 return m.group(0)
             return f"[{prefix}{m.group(1)}]" + body[:dev.start(1)] + devices[player] + \
                 body[dev.end(1):]
@@ -3693,7 +3693,7 @@ def fix_ryujinx_pads(path, pads):
             if not m or not str(entry.get("backend", "")).startswith("GamepadSDL"):
                 continue
             player = int(m.group(1)) - 1
-            if entry.get("id") in ids or player >= len(ids):
+            if player >= len(ids) or entry.get("id") == ids[player]:
                 continue
             entry["id"] = ids[player]
             entry["name"] = f"{pads[player]['name']} ({ids[player].split('-', 1)[0]})"
@@ -3776,6 +3776,129 @@ def put_back_cemu_players(folder, held=None, log=say):
             shutil.move(src, dst)
 
 
+PLUGGED_STATE = os.path.join(STATE_DIR, "plugged-players.json")
+GC_STANDARD, WIIMOTE_EMULATED = "6", "1"
+
+
+def _ini_get(text, section, key):
+    span = _ini_section(text, section)
+    if not span:
+        return None
+    m = re.search(rf"^{re.escape(key)}[ \t]*=[ \t]*(.*?)[ \t]*$", text[span[0]:span[1]], re.M)
+    return m.group(1) if m else None
+
+
+def _ini_put(text, section, key, value, spaced, qt_default=False):
+    """key set to value (None = taken out) in one section; Qt's key\\default
+    line goes with it where the emulator writes one."""
+    sep = " = " if spaced else "="
+    dflt = key + "\\default"
+    if value is None:
+        names, lines = {key, dflt}, []
+    elif qt_default and _ini_get(text, section, dflt) is None:
+        names, lines = {key}, [f"{dflt}=false", f"{key}{sep}{value}"]
+    else:
+        names, lines = {key}, [f"{key}{sep}{value}"]
+    return _replace_lines(text, section,
+                          lambda ln: re.split(r"[ \t]*=", ln, 1)[0] in names, lines)
+
+
+def plug_plan(emu, players):
+    """[(file, section, key, value, spaced, qt_default)]: what plugs in exactly
+    the players playing. Only seats that have a controller mapped (Dolphin) or
+    are Eden's controllers are touched; a real Wii Remote, a GameCube adapter or
+    any other choice of the player's own is left as it is."""
+    plan = []
+    if emu in ("dolphin", "primehack"):
+        folder = ctl.DOLPHIN if emu == "dolphin" else ctl.PRIMEHACK
+        try:
+            gc = open(os.path.join(folder, "GCPadNew.ini"), encoding="utf-8").read()
+            wii = open(os.path.join(folder, "WiimoteNew.ini"), encoding="utf-8").read()
+            core = open(os.path.join(folder, "Dolphin.ini"), encoding="utf-8").read()
+        except OSError:
+            return []
+        for n in range(4):
+            on = n < players
+            if (_ini_get(gc, f"GCPad{n + 1}", "Device") or "").startswith("SDL/"):
+                have = _ini_get(core, "Core", f"SIDevice{n}") or (GC_STANDARD if n == 0 else "0")
+                if on and have == "0":
+                    plan.append(("Dolphin.ini", "Core", f"SIDevice{n}", GC_STANDARD, True, False))
+                elif not on and have == GC_STANDARD:
+                    plan.append(("Dolphin.ini", "Core", f"SIDevice{n}", "0", True, False))
+            if (_ini_get(wii, f"Wiimote{n + 1}", "Device") or "").startswith("SDL/"):
+                have = _ini_get(wii, f"Wiimote{n + 1}", "Source") or \
+                    (WIIMOTE_EMULATED if n == 0 else "0")
+                if on and have == "0":
+                    plan.append(("WiimoteNew.ini", f"Wiimote{n + 1}", "Source",
+                                 WIIMOTE_EMULATED, True, False))
+                elif not on and have == WIIMOTE_EMULATED:
+                    plan.append(("WiimoteNew.ini", f"Wiimote{n + 1}", "Source", "0", True, False))
+        return [(os.path.join(folder, f), *rest) for f, *rest in plan]
+    if emu == "eden":
+        path = os.path.join(ctl.CONFIG_HOME, "eden", "qt-config.ini")
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            return []
+        for n in range(8):
+            key = f"player_{n}_connected"
+            want = "true" if n < players else "false"
+            have = _ini_get(text, "Controls", key)
+            if n < players and "engine:sdl" not in (_ini_get(text, "Controls",
+                                                              f"player_{n}_button_a") or ""):
+                continue        # a player SDL couldn't map: left as it is
+            if (have or "false") != want:
+                plan.append((path, "Controls", key, want, False, True))
+    return plan
+
+
+def plug_players(emu, players, state=None, log=say):
+    """Before a game: exactly the players playing plugged in. What was there
+    before is noted (in a file, so a game that never finished is put right at
+    the next one) and put back by unplug_players."""
+    state = state or PLUGGED_STATE
+    unplug_players(state, log)
+    if players < 1:
+        return []
+    done = []
+    for path, section, key, value, spaced, qt in plug_plan(emu, players):
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            continue
+        before = _ini_get(text, section, key)
+        done.append({"path": path, "section": section, "key": key, "before": before,
+                     "set": value, "spaced": spaced, "qt": qt})
+        write_json(state, done)                   # noted before the change is made
+        _swap_file(path, lambda t: _ini_put(t, section, key, value, spaced, qt))
+    if done:
+        log(f"Only the {players} player{'s' if players > 1 else ''} playing are plugged in "
+            "for this game.")
+    return done
+
+
+def unplug_players(state=None, log=say):
+    """After a game: the plugged-in players as they were before it. A setting
+    changed in the emulator during the game is kept."""
+    state = state or PLUGGED_STATE
+    try:
+        done = json.load(open(state, encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for d in reversed(done if isinstance(done, list) else []):
+        def back(text, d=d):
+            if _ini_get(text, d["section"], d["key"]) != d["set"]:
+                return None
+            return _ini_put(text, d["section"], d["key"], d["before"], d["spaced"], d["qt"])
+        try:
+            _swap_file(d["path"], back)
+        except OSError as exc:
+            log(f"A controller setting could not be put back: {exc}")
+            return
+    with contextlib.suppress(OSError):
+        os.remove(state)
+
+
 def fix_qt_pads(path, pads, per_player):
     """Eden (player_0_..., one controller each) and Azahar (one player):
     "engine:sdl,...,guid:...,port:N" bindings."""
@@ -3787,7 +3910,10 @@ def fix_qt_pads(path, pads, per_player):
             player = int(m.group(1)) if per_player and m.group(1) else 0
             value = m.group(0)
             g = re.search(r"guid:([0-9a-f]{32})", value)
-            if "engine:sdl" not in value or not g or g.group(1) in guids or player >= len(guids):
+            if "engine:sdl" not in value or not g or player >= len(guids):
+                return value
+            port = re.search(r"port:(\d+)", value)
+            if g.group(1) == guids[player] and (not port or int(port.group(1)) == ports[player]):
                 return value
             value = value.replace(g.group(0), f"guid:{guids[player]}")
             return re.sub(r"port:\d+", f"port:{ports[player]}", value)
@@ -4177,6 +4303,11 @@ class Session:
                 hold_cemu_players(cemu_folder, len(pads), log=self.log)
             except OSError as exc:
                 self.log(f"Cemu's other players could not be set aside: {exc}")
+        elif self.emu in ("dolphin", "primehack", "eden"):
+            try:
+                plug_players(self.emu, len(pads), log=self.log)
+            except OSError as exc:
+                self.log(f"The players playing could not be plugged in: {exc}")
         popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
         if popups:
             try:
@@ -4196,6 +4327,8 @@ class Session:
                     put_back_cemu_players(cemu_folder, log=self.log)
                 except OSError as exc:
                     self.log(f"Cemu's other players could not be put back: {exc}")
+            elif self.emu in ("dolphin", "primehack", "eden"):
+                unplug_players(log=self.log)
             if buttons:
                 try:
                     if ctl.after_game(buttons):
