@@ -490,8 +490,13 @@ class XlibProps:
     """
 
     _on_error = None
+    # One per display ever opened, kept for good: libX11 holds on to the
+    # pointer, and one that was collected is a segfault on the next error.
+    _on_io_exit = []
+    _on_io_error = None
 
     def __init__(self):
+        self.broken = False
         import ctypes
         import ctypes.util
         self._c = ctypes
@@ -526,6 +531,29 @@ class XlibProps:
         self._dpy = x.XOpenDisplay(None)
         if not self._dpy:
             raise OSError("cannot open the X display")
+        # libX11 ends the program when its X server goes away (the desktop's
+        # Xwayland, killed by a GPU reset). Since libX11 1.7 the exit can be
+        # replaced: this marks the connection broken instead, and from then on
+        # every call on it fails at once and harmlessly. SurvivingX opens a new
+        # one. With an older libX11 there is no such hook, and it ends as before.
+        if hasattr(x, "XSetIOErrorExitHandler"):
+            # Both halves are needed: libX11's default IO error handler calls
+            # exit() itself, so the exit handler below is only reached when the
+            # IO error handler returns. Process-wide, set once, kept on the class.
+            if XlibProps._on_io_error is None:
+                io_type = ctypes.CFUNCTYPE(ctypes.c_int, ctypes.c_void_p)
+                XlibProps._on_io_error = io_type(lambda _dpy: 0)
+                x.XSetIOErrorHandler.argtypes = [io_type]
+                x.XSetIOErrorHandler(XlibProps._on_io_error)
+            exit_type = ctypes.CFUNCTYPE(None, ctypes.c_void_p, ctypes.c_void_p)
+
+            def gone(_dpy, _data, me=self):
+                me.broken = True
+
+            handler = exit_type(gone)
+            XlibProps._on_io_exit.append(handler)
+            x.XSetIOErrorExitHandler.argtypes = [ctypes.c_void_p, exit_type, ctypes.c_void_p]
+            x.XSetIOErrorExitHandler(self._dpy, handler, None)
         self._root = x.XDefaultRootWindow(self._dpy)
         self._atoms = {name: x.XInternAtom(self._dpy, name.encode(), 0)
                        for name in ("_NET_CLIENT_LIST", "_NET_ACTIVE_WINDOW",
@@ -533,12 +561,14 @@ class XlibProps:
 
     def close(self):
         """Drop the display connection (used while waiting for the session)."""
-        if self._dpy:
+        if self._dpy and not self.broken:
             self._x.XCloseDisplay(self._c.c_void_p(self._dpy))
             self._dpy = None
 
     def _get(self, window, atom):
         """(format, raw bytes, item count) of a property, or None."""
+        if self.broken:
+            return None
         c = self._c
         actual_type, actual_format = c.c_ulong(), c.c_int()
         nitems, after, data = c.c_ulong(), c.c_ulong(), c.c_void_p()
@@ -585,6 +615,111 @@ class XlibProps:
                        for part in raw_class.split(b"\0") if part.strip()}
         name = raw_name.decode("utf-8", "replace") if isinstance(raw_name, bytes) else ""
         return {"id": wid, "classes": classes, "name": name}
+
+
+class GpuResets:
+    """Notices the GPU being reset, from the kernel's own event for it.
+
+    When amdgpu recovers from a hang it sends a DRM "wedged" uevent (WEDGED=
+    none: recovered, nothing to do). KWin reacts to the same event. Read from
+    `udevadm monitor`, so there is no polling and nothing to parse in the
+    kernel log. Without udevadm this reports nothing, and nothing changes.
+    """
+
+    def __init__(self, popen=subprocess.Popen):
+        self.proc = None
+        self._buf = b""
+        try:
+            self.proc = popen(["udevadm", "monitor", "--kernel", "--property",
+                               "--subsystem-match=drm"],
+                              stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.DEVNULL)
+            os.set_blocking(self.proc.stdout.fileno(), False)
+        except (OSError, AttributeError, ValueError):
+            self.proc = None
+
+    def feed(self, data):
+        """True if the bytes finish an event that says the GPU was reset."""
+        self._buf += data
+        seen = False
+        while b"\n\n" in self._buf:
+            block, self._buf = self._buf.split(b"\n\n", 1)
+            for line in block.split(b"\n"):
+                if line.startswith((b"WEDGED=", b"RESET=")):
+                    seen = True
+        return seen
+
+    def reset_seen(self):
+        if not self.proc:
+            return False
+        try:
+            data = self.proc.stdout.read()
+        except (OSError, ValueError):
+            return False
+        return bool(data) and self.feed(data)
+
+    def close(self):
+        if self.proc and self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+
+
+class SurvivingX:
+    """The window reader, opened again when its X server goes away.
+
+    A GPU reset killed the desktop's Xwayland, and libX11's answer to a dead
+    X server is to end the program: the watcher went down mid-way through
+    bringing the desktop back. XlibProps no longer lets it (see its exit
+    handler); this notices the broken connection and opens a new one -- KWin
+    starts Xwayland again for the first client that asks -- once a second,
+    answering "no windows" in between.
+    """
+
+    RETRY = 1.0
+
+    def __init__(self, source, factory=None, mono=time.monotonic):
+        self._source = source
+        # XlibProps itself, not window_source: that falls back to xprop when
+        # the display cannot be opened -- which is every try while Xwayland
+        # is down -- and would leave the watcher on the slow reader for good.
+        self._factory = factory or XlibProps
+        self._mono = mono
+        self._next_try = 0.0
+
+    def _live(self):
+        if not getattr(self._source, "broken", False):
+            return self._source
+        if self._mono() < self._next_try:
+            return None
+        self._next_try = self._mono() + self.RETRY
+        try:
+            fresh = self._factory()
+        except Exception:               # noqa: BLE001 - any failure: try again later
+            return None
+        if getattr(fresh, "broken", False):
+            return None
+        log("the X server went away and came back; reading windows again.")
+        self._source = fresh
+        return fresh
+
+    def active_window(self):
+        src = self._live()
+        return src.active_window() if src else None
+
+    def client_list(self):
+        src = self._live()
+        return src.client_list() if src else []
+
+    def window(self, wid):
+        src = self._live()
+        return src.window(wid) if src else None
+
+    def close(self):
+        if hasattr(self._source, "close") and not getattr(self._source, "broken", False):
+            self._source.close()
 
 
 def window_source():
@@ -685,6 +820,9 @@ def in_own_scope(argv):
 # Seconds after a wake at which console audio is put back on the saved output.
 # A projector warming up takes a good while to bring its HDMI audio back.
 WAKE_AUDIO_RETRIES = (3.0, 10.0, 20.0, 40.0, 60.0)
+# A reset sends its event more than once while the GPU recovers (three times
+# over ten seconds here); the TV is relit once, this long after the last.
+RELIGHT_SETTLE = float(os.environ.get("CACHY_CONSOLE_RELIGHT_SETTLE", "8"))
 
 
 def session_woke_screen(session, within=600.0):
@@ -911,6 +1049,24 @@ class Session:
         detail = (res.stdout + res.stderr).strip()
         if detail and detail != "nothing to put back":
             log(detail)
+
+    def relight(self):
+        """Switch the console screen off and on again after a GPU reset, which
+        can leave its HDMI listed as on with no picture reaching the TV. The
+        helper does nothing unless that screen is on. Waited on, briefly: it is
+        a few seconds of KWin calls, and the next one should not overlap it."""
+        if self.dry_run or not self.helper:
+            return None
+        if hasattr(self, "refresh_target"):
+            self.refresh_target()
+        if not self.display:
+            return None
+        try:
+            res = subprocess.run([self.helper, "screen-relight", self.display],
+                                 capture_output=True, text=True, timeout=60)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            return f"could not relight {self.display}: {exc}"
+        return (res.stdout + res.stderr).strip()
 
     def wake_screen(self):
         """Wake the TV again after the PC slept in console mode.
@@ -1724,14 +1880,17 @@ def main():
             f"{next(iter(families))} controller starts console mode "
             "(GUIDE_PRIMARY_ONLY)")
     guide = GuideButtons(families=families)
+    gpu = GpuResets()
+    xprop = SurvivingX(xprop)
     try:
         run_loop(xprop, session, bpm_re, args, stopping, time.sleep, guide=guide,
                  flush_shortcuts=maybe_flush_shortcuts,
                  kernel=KernelModules(busy=lambda: bool(running_games(xprop))),
                  unlock=WakeUnlock(),
-                 closed=ClosedGames(reset_input_mode))
+                 closed=ClosedGames(reset_input_mode), gpu=gpu)
     finally:
         guide.close()
+        gpu.close()
     log("stopped.")
     return 0
 
@@ -1741,7 +1900,8 @@ IDLE, STARTING, GAME = "idle", "starting", "game"
 
 def run_loop(xprop, session, bpm_re, args, stopping, sleep,
              now=time.monotonic, announce=notify, guide=None,
-             flush_shortcuts=None, kernel=None, unlock=None, closed=None):
+             flush_shortcuts=None, kernel=None, unlock=None, closed=None,
+             gpu=None):
     """The state machine, kept separate so it can be driven by fakes in tests."""
     state = IDLE
     engage_streak = 0
@@ -1777,7 +1937,19 @@ def run_loop(xprop, session, bpm_re, args, stopping, sleep,
 
     resume = ResumeDetector()
     audio_due = []
+    relight_due = None
     while not stopping["now"]:
+        if gpu and gpu.reset_seen():
+            if relight_due is None:
+                log("the GPU was reset; the console screen is switched off and on "
+                    "again once it settles, so the TV gets a picture.")
+            relight_due = now() + RELIGHT_SETTLE
+        if relight_due is not None and now() >= relight_due:
+            relight_due = None
+            if hasattr(session, "relight"):
+                said = session.relight()
+                if said:
+                    log(said)
         if resume.resumed():
             if state == GAME and session.running():
                 log("the PC woke from sleep in console mode -> waking the TV again.")

@@ -1069,6 +1069,111 @@ pw.reset_input_mode("2694490", config={"GAME_FIXES": "off"},
 check("and not with GAME_FIXES off", calls, [])
 
 print()
+print("a GPU reset")
+
+UDEV = (b"monitor will print the received events for:\nKERNEL - the kernel uevent\n\n"
+        b"KERNEL[89625.6] change   /devices/pci0000:00/drm/card1 (drm)\nACTION=change\n"
+        b"DEVPATH=/devices/pci0000:00/drm/card1\nSUBSYSTEM=drm\nHOTPLUG=1\n\n")
+WEDGED = (b"KERNEL[89625.9] change   /devices/pci0000:00/drm/card1 (drm)\nACTION=change\n"
+          b"SUBSYSTEM=drm\nWEDGED=none\nDEVNAME=/dev/dri/card1\n\n")
+g = pw.GpuResets(popen=lambda *a, **k: (_ for _ in ()).throw(OSError("no udevadm")))
+check("without udevadm nothing is ever reported", g.reset_seen(), False)
+check("a hotplug is not a reset", g.feed(UDEV), False)
+check("the kernel's wedged event is", g.feed(WEDGED), True)
+check("even when it arrives in pieces",
+      (g.feed(WEDGED[:40]), g.feed(WEDGED[40:])), (False, True))
+
+
+class FakeGpu:
+    def __init__(self, resets_at):
+        self.resets_at = set(resets_at)
+        self.poll = 0
+
+    def reset_seen(self):
+        self.poll += 1
+        return self.poll in self.resets_at
+
+
+def relights(resets_at, polls, settle=8.0):
+    """Seconds (on the loop's clock) at which the TV was relit."""
+    session = FakeSession()
+    clock = {"t": 0.0, "polls": 0}
+    done = []
+    session.relight = lambda: done.append(clock["t"]) or "relit HDMI-A-1 after the GPU reset"
+    stopping = {"now": False}
+
+    def sleep(secs):
+        clock["t"] += 1.0
+        clock["polls"] += 1
+        if clock["polls"] >= polls:
+            stopping["now"] = True
+
+    args = types.SimpleNamespace(interval=1.0, engage_polls=99, start_timeout=10,
+                                 max_starts=3, start_window=300.0)
+    old = pw.RELIGHT_SETTLE
+    pw.RELIGHT_SETTLE = settle
+    try:
+        pw.run_loop(FakeXprop([OTHER]), session, re.compile("big.?picture", re.I), args,
+                    stopping, sleep, lambda: clock["t"], announce=lambda *_: None,
+                    gpu=FakeGpu(resets_at))
+    finally:
+        pw.RELIGHT_SETTLE = old
+    return done
+
+
+check("the TV is relit once the reset has settled", relights([3], 20), [10.0])
+check("a reset that sends its event three times relights once, after the last",
+      relights([3, 5, 10], 30), [17.0])
+check("no reset, no relight", relights([], 20), [])
+
+print()
+print("an X server that goes away")
+
+
+class BrokenSource:
+    broken = True
+
+    def client_list(self):
+        raise AssertionError("a broken connection must not be used")
+
+
+class LiveSource:
+    broken = False
+
+    def client_list(self):
+        return ["0x1"]
+
+    def active_window(self):
+        return "0x1"
+
+    def window(self, wid):
+        return {"id": wid, "classes": {"steam"}, "name": "Steam"}
+
+
+tries = []
+clock = {"t": 0.0}
+
+
+def factory():
+    tries.append(clock["t"])
+    if len(tries) < 3:
+        raise OSError("cannot open the X display")
+    return LiveSource()
+
+
+sx = pw.SurvivingX(BrokenSource(), factory=factory, mono=lambda: clock["t"])
+check("a dead X server reads as no windows, never as a crash", sx.client_list(), [])
+check("and is tried again no more than once a second",
+      (sx.client_list(), len(tries)), ([], 1))
+clock["t"] = 1.5
+sx.client_list()
+clock["t"] = 3.0
+check("once KWin has started Xwayland again, windows are read from it",
+      (sx.client_list(), sx.active_window(), len(tries)), (["0x1"], "0x1", 3))
+check("a live source is used as it is",
+      pw.SurvivingX(LiveSource(), factory=factory).client_list(), ["0x1"])
+
+print()
 if FAILURES:
     print(f"{FAILURES} failure(s)")
     sys.exit(1)

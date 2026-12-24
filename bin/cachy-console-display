@@ -1773,6 +1773,44 @@ def cmd_screen_sleep(args):
     return 0
 
 
+# A GPU reset (amdgpu recovering from a hang) brings the desk's DisplayPort
+# monitors back, but the TV's HDMI can come back with KWin still listing it as
+# on and no picture reaching the TV: the projector here sat on "no signal" and
+# switched itself off twenty minutes later. Switching the output off and on
+# makes KWin set the mode again from nothing. Only the saved console screen,
+# and only when it is on -- a TV someone switched off stays off.
+RELIGHT_GAP = float(os.environ.get("CACHY_CONSOLE_RELIGHT_GAP", "2"))
+
+
+def cmd_screen_relight(args, sleep=time.sleep):
+    connector = (args.name or saved_connector() or "").strip()
+    if not connector:
+        print("no console screen saved; nothing to relight")
+        return 0
+    state = screen_state(connector)
+    if state != "on":
+        print(f"{connector} is not on ({state or 'unknown'}); left as it is")
+        return 0
+    if not switch_output(connector, False):
+        print(f"cachy-console-display: could not switch {connector} off to relight it",
+              file=sys.stderr)
+        return 1
+    sleep(RELIGHT_GAP)
+    # Off is only worth doing if on follows: tried more than once, since KWin
+    # can still be busy with the reset.
+    for attempt in range(3):
+        if switch_output(connector, True):
+            break
+        sleep(RELIGHT_GAP)
+    else:
+        print(f"cachy-console-display: could not switch {connector} back on after "
+              f"switching it off to relight it; turn it on in Display Settings",
+              file=sys.stderr)
+        return 1
+    print(f"relit {connector} after the GPU reset")
+    return 0
+
+
 def cmd_screen_status(args):
     """What console mode can do to bring the saved screen up."""
     config = read_config()
@@ -3305,6 +3343,12 @@ def main():
 
     sub.add_parser("screen-sleep", help="undo what screen-wake did, and only that") \
         .set_defaults(func=cmd_screen_sleep)
+
+    p = sub.add_parser("screen-relight",
+                       help="switch the console screen off and on again, if it is on "
+                            "(after a GPU reset left it without a picture)")
+    p.add_argument("name", nargs="?")
+    p.set_defaults(func=cmd_screen_relight)
 
     p = sub.add_parser("ha-devices", help="what Home Assistant can switch on and off")
     p.add_argument("--url", help="Home Assistant's address (default: SCREEN_HA_URL, or found)")
