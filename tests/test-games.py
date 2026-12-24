@@ -2358,10 +2358,49 @@ def test_controllers_matched():
           "<controller><api>SDLController</api><uuid>0_0300f837de280000ff11000001000000</uuid>"
           "<display_name>Steam Virtual Gamepad</display_name></controller>")
     g.fix_cemu_pads(cm, pads)
-    check("Cemu: a missing pad replaced, one that is there kept",
+    check("Cemu: a missing pad replaced, a player already on their own pad kept",
           [re.search(r"<uuid>(.*)</uuid>", read(os.path.join(cm, f"controller{i}.xml"))).group(1)
            for i in (0, 1)],
           ["0_030079f6de280000ff11000001000000", "0_0300f837de280000ff11000001000000"])
+    # EmuDeck's GamePad profile lists a DSU controller before the SDL one.
+    write(os.path.join(cm, "controller0.xml"),
+          "<emulated_controller><type>Wii U GamePad</type>"
+          "<controller><api>DSUController</api><uuid>0</uuid>"
+          "<display_name>Controller 1</display_name><mappings /></controller>"
+          "<controller><api>SDLController</api>"
+          "<uuid>0_03002854de2800000413000002006800</uuid>"
+          "<display_name>Steam Controller</display_name><mappings><entry/></mappings>"
+          "</controller></emulated_controller>")
+    g.fix_cemu_pads(cm, pads)
+    text = read(os.path.join(cm, "controller0.xml"))
+    check("Cemu: the SDL entry after a DSU one is the one changed",
+          re.findall(r"<uuid>(.*?)</uuid>", text), ["0", "0_030079f6de280000ff11000001000000"])
+    # Players with no controller are unplugged for the game, then put back.
+    held = os.path.join(HOME, "padtest", "cemu-held")
+    write(os.path.join(cm, "controller2.xml"), "<p3/>")
+    moved = g.hold_cemu_players(cm, 1, held, log=lambda m: None)
+    check("Cemu, one player: players 2 and 3 set aside, player 1 stays",
+          (moved, sorted(os.listdir(cm))), (["controller1.xml", "controller2.xml"],
+                                            ["controller0.xml"]))
+    write(os.path.join(cm, "controller2.xml"), "<made during the game/>")
+    g.put_back_cemu_players(cm, held, log=lambda m: None)
+    names = sorted(os.listdir(cm))
+    check("Cemu: set-aside players come back; one set up during the game is kept",
+          (names[:3], read(os.path.join(cm, "controller1.xml"))[:12],
+           read(os.path.join(cm, "controller2.xml")), any(".before-" in n for n in names)),
+          (["controller0.xml", "controller1.xml", "controller2.xml"], "<controller>",
+           "<made during the game/>", True))
+    g.hold_cemu_players(cm, 1, held, log=lambda m: None)
+    g.hold_cemu_players(cm, 2, held, log=lambda m: None)   # the last game never finished
+    check("Cemu: files left from a game that never finished come back first",
+          sorted(n for n in os.listdir(cm) if n.endswith(".xml")),
+          ["controller0.xml", "controller1.xml"])
+    g.put_back_cemu_players(cm, held, log=lambda m: None)
+    check("Cemu: no controller found = nothing set aside",
+          g.hold_cemu_players(cm, 0, held, log=lambda m: None), [])
+    check("Cemu: the DSU entry keeps its name, the SDL one gets the pad's",
+          re.findall(r"<display_name>(.*?)</display_name>", text),
+          ["Controller 1", pads[0]["name"]])
 
     # Eden: a controller's buttons from its SDL layout (Steam's virtual pad as
     # SDL3 describes it: xpad buttons, triggers on axes 2 and 5, a hat).
@@ -2424,6 +2463,26 @@ def test_controllers_matched():
     virtual = [vpad("79f6"), vpad("f837")]
     check("  under Steam (its virtual pads, already in Cachy Console's order): unchanged",
           g.primary_first(virtual, "steam"), virtual)
+    # Cemu's player 1 follows the primary controller picked in Cachy Console,
+    # whichever kind it is, and only the players playing stay plugged in.
+    cm2 = os.path.join(HOME, "padtest", "cemu-primary")
+    os.makedirs(cm2, exist_ok=True)
+    for n in range(3):
+        write(os.path.join(cm2, f"controller{n}.xml"),
+              "<emulated_controller><controller><api>SDLController</api>"
+              f"<uuid>0_0300000000000000000000000000000{n}</uuid>"
+              "<display_name>Old</display_name></controller></emulated_controller>")
+    for kind, first in (("xbox", xbox), ("playstation", sony), ("steam", valve)):
+        order = g.primary_first([sony, xbox, valve], kind)
+        g.fix_cemu_pads(cm2, order)
+        check(f"Cemu: PRIMARY_CONTROLLER={kind} is player 1",
+              re.search(r"<uuid>(.*)</uuid>", read(os.path.join(cm2, "controller0.xml"))).group(1),
+              "0_" + first["guid"])
+    g.fix_cemu_pads(cm2, g.primary_first([xbox], "xbox"))
+    check("Cemu: one Xbox pad as primary = players 2 and 3 set aside for the game",
+          g.hold_cemu_players(cm2, len([xbox]), os.path.join(HOME, "padtest", "held2"),
+                              log=lambda m: None), ["controller1.xml", "controller2.xml"])
+    g.put_back_cemu_players(cm2, os.path.join(HOME, "padtest", "held2"), log=lambda m: None)
     check("an emulator that goes by place is left alone (nothing to do)",
           g.match_pads("pcsx2", pads=pads, log=lambda m: None), False)
     check("SDL not there: nothing changed", g.match_pads("dolphin", pads=[], log=lambda m: None),

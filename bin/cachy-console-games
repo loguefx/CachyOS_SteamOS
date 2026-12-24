@@ -3710,16 +3710,70 @@ def fix_cemu_pads(folder, pads):
     changed = False
     for player in range(min(8, len(pads))):
         def change(text, player=player):
-            api = re.search(r"<api>([^<]*)</api>", text)
-            uuid = re.search(r"<uuid>([^<]*)</uuid>", text)
-            if not api or api.group(1) != "SDLController" or not uuid or \
-                    uuid.group(1) in uuids:
+            # A profile can list several controllers (EmuDeck's put a DSU
+            # entry first): change the first SDL one, leave the others.
+            for block in re.finditer(r"<controller>.*?</controller>", text, re.S):
+                api = re.search(r"<api>([^<]*)</api>", block.group(0))
+                if api and api.group(1) == "SDLController":
+                    break
+            else:
                 return None
-            text = text[:uuid.start(1)] + uuids[player] + text[uuid.end(1):]
-            return re.sub(r"<display_name>[^<]*</display_name>",
-                          f"<display_name>{pads[player]['name']}</display_name>", text, count=1)
+            start, body = block.start(), block.group(0)
+            uuid = re.search(r"<uuid>([^<]*)</uuid>", body)
+            # Player N gets the Nth controller in Cachy Console's order (the
+            # primary controller first), even when another connected one was set.
+            if not uuid or uuid.group(1) == uuids[player]:
+                return None
+            body = body[:uuid.start(1)] + uuids[player] + body[uuid.end(1):]
+            body = re.sub(r"<display_name>[^<]*</display_name>",
+                          f"<display_name>{pads[player]['name']}</display_name>", body, count=1)
+            return text[:start] + body + text[block.end():]
         changed |= _swap_file(os.path.join(folder, f"controller{player}.xml"), change)
     return changed
+
+
+def cemu_held_dir():
+    return os.path.join(STATE_DIR, "cemu-unused-players")
+
+
+def hold_cemu_players(folder, players, held=None, log=say):
+    """Cemu tells a game a controller is plugged in for every player that has
+    a controllerN.xml, whether that controller is there or not, so Wind Waker
+    HD offers "Pro Controller" and then listens to a pad nobody holds. For the
+    game, the players past the ones playing are set aside; put_back_cemu_players
+    returns them. Player 1 is never set aside, nor anything when no controller
+    was found. Returns the files set aside."""
+    held = held or cemu_held_dir()
+    put_back_cemu_players(folder, held, log)   # left over from a game that never finished
+    if players < 1:
+        return []
+    moved = []
+    for n in range(max(1, players), 8):
+        path = os.path.join(folder, f"controller{n}.xml")
+        if os.path.isfile(path):
+            os.makedirs(held, exist_ok=True)
+            shutil.move(path, os.path.join(held, os.path.basename(path)))
+            moved.append(os.path.basename(path))
+    if moved:
+        log(f"Cemu: only the {players} player{'s' if players > 1 else ''} playing are "
+            f"plugged in for this game ({len(moved)} more set aside until it closes).")
+    return moved
+
+
+def put_back_cemu_players(folder, held=None, log=say):
+    held = held or cemu_held_dir()
+    try:
+        names = sorted(n for n in os.listdir(held) if re.fullmatch(r"controller\d\.xml", n))
+    except OSError:
+        return
+    for name in names:
+        src, dst = os.path.join(held, name), os.path.join(folder, name)
+        if os.path.exists(dst):
+            # Set up in Cemu during the game: the new one stays, the old one is kept.
+            shutil.move(src, dst + f".before-{time.strftime('%Y%m%d-%H%M%S')}")
+        else:
+            os.makedirs(folder, exist_ok=True)
+            shutil.move(src, dst)
 
 
 def fix_qt_pads(path, pads, per_player):
@@ -4115,7 +4169,14 @@ class Session:
                 self.log(f"Buttons: {buttons['name']}")
         except (OSError, ValueError) as exc:
             self.log(f"The game's own buttons could not be put in place: {exc}")
-        match_pads(self.emu, {**os.environ, **env}, log=self.log)
+        pads = primary_first(sdl_pads({**os.environ, **env})) or []
+        match_pads(self.emu, pads=pads, log=self.log)
+        cemu_folder = os.path.join(ctl.CONFIG_HOME, "Cemu", "controllerProfiles")
+        if self.emu == "cemu":
+            try:
+                hold_cemu_players(cemu_folder, len(pads), log=self.log)
+            except OSError as exc:
+                self.log(f"Cemu's other players could not be set aside: {exc}")
         popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
         if popups:
             try:
@@ -4130,6 +4191,11 @@ class Session:
                 ach.start_watch(proc.pid, log=self.log)
             code = proc.wait()
         finally:
+            if self.emu == "cemu":
+                try:
+                    put_back_cemu_players(cemu_folder, log=self.log)
+                except OSError as exc:
+                    self.log(f"Cemu's other players could not be put back: {exc}")
             if buttons:
                 try:
                     if ctl.after_game(buttons):
