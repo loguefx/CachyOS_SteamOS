@@ -3372,6 +3372,32 @@ def test_online_lobbies():
     check("and goes when the port is removed", obj["shortcuts"], {})
 
 
+def test_port_choices():
+    print("PC ports: under your game, best first, by how you want to play")
+    games = [{"id": "m", "title": "Super Mario 64", "system": "n64"},
+             {"id": "z", "title": "Majora's Mask", "system": "n64"}]
+    rows = [{"slug": "a", "project": "Zeta Port", "owned": ["m"], "modes": ["single"],
+             "build": {"os": "windows"}},
+            {"slug": "b", "project": "Beta Port", "owned": ["m"], "modes": ["single", "online"],
+             "build": {"os": "linux"}, "recommended": True},
+            {"slug": "c", "project": "Alpha Port", "owned": ["m"], "modes": ["single"],
+             "build": {"os": "linux"}, "installed": {"version": "1"}},
+            {"slug": "d", "project": "Mask Port", "owned": ["z"], "modes": ["single", "couch"],
+             "build": {"none": True}}]
+    check("set up first, then recommended, then Linux, then the rest",
+          [r["slug"] for r in g.best_ports(rows[:3])], ["c", "b", "a"])
+    groups = g.port_groups(rows, games)
+    check("each game's ports under it; the game with one set up first",
+          [(x["title"], [r["slug"] for r in x["rows"]]) for x in groups],
+          [("Super Mario 64", ["c", "b", "a"]), ("Majora's Mask", ["d"])])
+    check("a tile says how it runs and how it can be played",
+          (g.port_tile_facts(rows[3] | {"build": {"os": "linux", "size": 0},
+                                        "kinds": ["decomp"]}),
+           g.port_tile_facts(rows[1] | {"online": True, "kinds": ["recomp"]})),
+          ("Decompilation  ·  Linux  ·  Co-op on this PC",
+           "Recompilation  ·  Linux  ·  Online play"))
+
+
 def test_device_player_and_fetch_ahead():
     print("a device's own player, and each game kept on its newest save")
     game = snes()
@@ -3625,7 +3651,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_cover_sources, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_port_choices, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

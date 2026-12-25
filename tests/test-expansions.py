@@ -268,6 +268,12 @@ def test_decomps():
           True)
     r = decomps("install", "other-quest")
     check("a port is never set up with the wrong dump", r.returncode, 1)
+    for verb in ("download", "install"):
+        r = decomps(verb, "nobody")
+        check(f"no {verb} of a port of a game that isn't in your library",
+              (r.returncode, "isn't in your library" in r.stderr), (1, True))
+    check("and nothing of it on the NAS", os.path.exists(os.path.join(GAMES, "PC Ports",
+                                                                      "NotMine")), False)
 
     r = decomps("play", "fake-kart")
     if r.returncode:
@@ -289,6 +295,13 @@ def test_decomps():
         d for d in os.listdir(os.path.join(GAMES, "PC Ports", "FakeKart")) if d != "port.json"),
         ["v1", "v2"])
 
+    release("fake-kart", "v3", PROGRAM + b"# v3\n")
+    r = decomps("sync")
+    check("the daily sync updates a port that is set up",
+          (r.returncode, b"# v3" in open(os.path.join(inst, "game"), "rb").read()), (0, True))
+    check("and never makes one nobody picked",
+          sorted(os.listdir(os.path.join(GAMES, "PC Ports", "OtherQuest", "v1"))), [])
+
     r = decomps("uninstall", "fake-kart")
     kept = os.path.join(ROOT, "state", "cachy-console", "decomps", "kept")
     saved = [os.path.join(d, f) for d, _s, fs in os.walk(kept) for f in fs]
@@ -298,11 +311,86 @@ def test_decomps():
     check("its own files are not taken for saves",
           [os.path.basename(p) for p in saved if not p.endswith("save.dat")], [])
 
-    env = {"DECOMPS_AUTO_DOWNLOAD": "off"}
+    before = sorted(os.listdir(os.path.join(GAMES, "PC Ports")))
+    r = decomps("sync")
+    check("with nothing set up, the sync downloads nothing",
+          (r.returncode, sorted(os.listdir(os.path.join(GAMES, "PC Ports")))), (0, before))
+    env = {"DECOMPS_AUTO_UPDATE": "off"}
     with open(FAKE_GAMES, "a") as fh:
         fh.write(f"_c = config\ndef config():\n    return {{**_c(), **{env!r}}}\n")
     r = decomps("sync")
-    check("automatic downloads can be turned off", (r.returncode, "off" in r.stdout), (0, True))
+    check("updates can be turned off", (r.returncode, "off" in r.stdout), (0, True))
+
+
+def load_decomps():
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader("ccdecomps", DECOMPS)
+    spec = importlib.util.spec_from_loader("ccdecomps", loader)
+    mod = importlib.util.module_from_spec(spec)
+    loader.exec_module(mod)
+    return mod
+
+
+def test_builds_and_unpacking():
+    print("Builds: the one this PC runs, unpacked by what it is")
+    d = load_decomps()
+    entry = {"slug": "x", "launcher": {}}
+
+    def asset(os_, name, arch="unknown"):
+        return {"os": os_, "filename": name, "architecture": arch, "checksum": "sha256:0"}
+    pick = lambda *a: (d.pick_asset(entry, {"assets": list(a)}) or {}).get("filename")  # noqa: E731
+    check("an architecture the catalog doesn't know is fine",
+          pick(asset("linux", "Port-Linux.zip"), asset("macos", "Port-Mac.zip")),
+          "Port-Linux.zip")
+    check("but not an ARM, Android or handheld build",
+          (pick(asset("linux", "port-arm64.zip")), pick(asset("windows", "sms-rg351p-portmaster.zip")),
+           pick(asset("android", "port.apk"))), (None, None, None))
+    check("a plain build before its Flatpak; a name with no extension is fine",
+          pick(asset("linux", "Kart-v1-Flatpak-X64-Release"), asset("linux", "Kart-v1-Linux-X64-Release")),
+          "Kart-v1-Linux-X64-Release")
+    check("a setup program when nothing else is offered, never before an archive",
+          (pick(asset("windows", "Game-Setup.exe")),
+           pick(asset("windows", "Game-Setup.exe"), asset("windows", "Game-win64.zip"))),
+          ("Game-Setup.exe", "Game-win64.zip"))
+    check("Linux first", pick(asset("windows", "g.zip"), asset("linux", "g.tar.gz")), "g.tar.gz")
+
+    work = tempfile.mkdtemp(dir=ROOT)
+    inner = tar_gz({"Game/game": (b"#!/bin/sh\n", 0o755)})
+    buf = io.BytesIO()
+    import zipfile
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("Game.tar.gz", inner)
+    arch = os.path.join(work, "Kart-v1-Linux-X64-Release")       # no extension at all
+    with open(arch, "wb") as fh:
+        fh.write(buf.getvalue())
+    out = os.path.join(work, "out")
+    d.unpack(arch, out)
+    check("a zip around a .tar.gz, named with no extension: unpacked to the program",
+          (sorted(os.listdir(out)), os.access(os.path.join(out, "game"), os.X_OK)),
+          (["game"], True))
+
+    check("saves the catalog doesn't place: the port is kept to its own folder",
+          (d.keeps_own_saves({}), d.keeps_own_saves({"locations": [{"root": "app"}]}),
+           d.keeps_own_saves({"locations": [{"root": "config", "path": "X"}]})),
+          (True, True, False))
+    win = {"slug": "w", "os": "windows", "folder": os.path.join(work, "w"), "files": {}}
+    labels = [p[0] for p in d.save_places(win)]
+    check("a Windows port the catalog says nothing about: its folder and its own prefix",
+          labels[:3], ["app", "win-Roaming", "win-Local"])
+    keys = {"win-Roaming/SMB2/smb2_pc_port/memcard.bin", "win-Local/Temp/x.tmp",
+            "win-Local/D3DSCache/a/b", "win-Roaming/Microsoft/x", "app/memcard.raw",
+            "app/settings.ini"}
+    check("what it writes there is its save; Windows' own clutter isn't",
+          sorted(d.save_keys(keys, d.save_places(win), win)),
+          ["app/memcard.raw", "win-Roaming/SMB2/smb2_pc_port/memcard.bin"])
+    rec = {"slug": "l", "os": "linux", "folder": "/ports/l", "program": "game", "saves": {}}
+    cmd, env = d.command(rec)
+    check("Harbour Masters' ports keep their data in their folder", env.get("SHIP_HOME"),
+          "/ports/l")
+    check("modes from the tags", (d.modes({"tags": ["split screen"]}),
+                                  d.modes({"tags": ["online co-op"]}), d.modes({"tags": []})),
+          (["single", "couch"], ["single", "online"], ["single"]))
 
 
 SAVES = os.path.join(NAS, "saves")
@@ -394,7 +482,8 @@ def test_port_saves():
           "not its settings", plain_rec["files"], ["app/saves/a.sav"])
 
 
-for test in (test_add_from_checkout, test_add_from_github, test_decomps, test_port_saves):
+for test in (test_add_from_checkout, test_add_from_github, test_decomps,
+             test_builds_and_unpacking, test_port_saves):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

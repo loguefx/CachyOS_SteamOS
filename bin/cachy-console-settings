@@ -382,13 +382,10 @@ ALL_SETTINGS = (
                      "here after playing and newer ones come back before."),
     )),
     ("expansions", "Decomps & PC ports", (
-        Setting("DECOMPS_AUTO_DOWNLOAD", "bool",
-                "Download new builds of ports for games on my NAS", "on",
-                hint="Once a day, the newest verified build of each port made from a game "
-                     "in your library goes to \"PC Ports\" on the NAS, checked against "
-                     "the catalog's checksum. Game files are never downloaded."),
-        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports installed on this PC", "on",
-                hint="A new build replaces the one installed here; saves and settings the "
+        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports set up on this PC", "on",
+                hint="Ports are only set up when you pick one for a game in your library; "
+                     "nothing else is ever downloaded. A new build replaces the one here; "
+                     "saves and settings the "
                      "port made itself are carried over, and the version before is kept "
                      "until the new one has started once."),
     )),

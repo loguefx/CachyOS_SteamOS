@@ -43,10 +43,11 @@ SELF = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0] else __file__)
 KNOWN = {
     "decomps": {
         "title": "Decomps & PC ports",
-        "about": ("Native PC versions of console games (decompilations, recompilations "
-                  "and ports), matched to the games on your NAS, kept up to date and "
-                  "started from the Game Library. Works with Quiver Launcher's catalog. "
-                  "You bring the games: no game files are ever downloaded."),
+        "about": ("Play a game from your NAS as a native PC port (decompilations, "
+                  "recompilations and remakes): on your own, co-op on this PC or online. "
+                  "A port is only set up when you pick one, from your own copy of the "
+                  "game. Works with Quiver Launcher's catalog; no game files are ever "
+                  "downloaded."),
     },
 }
 

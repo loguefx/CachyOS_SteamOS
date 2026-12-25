@@ -9282,6 +9282,12 @@ row:selected .oc-facts, row:focus .oc-facts { color: #e6edf3; }
 .oc-pill-own { background-color: #30363d; color: #e6edf3; }
 .oc-pill-off { background-color: transparent; color: #8b949e; border: 1px solid #30363d; }
 .online-closed .oc-name { color: #8b949e; }
+.port-facts { background-color: #10151c; border-radius: 14px; padding: 16px 20px;
+              margin: 6px 0 4px 0; }
+.port-line { font-size: 18px; color: #e6edf3; }
+.port-ok { font-size: 18px; font-weight: bold; color: #3fb950; }
+.port-no { font-size: 18px; font-weight: bold; color: #f85149; }
+.port-maybe { font-size: 18px; color: #8b949e; }
 .online-closed .choice { color: #8b949e; }
 button.hint-button { padding: 2px 10px; min-height: 0; border-radius: 8px;
                      background-image: none; box-shadow: none; border: none; }
@@ -9672,6 +9678,65 @@ def decomps_tool():
     if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
         return os.environ["CACHY_DECOMPS_TOOL"]
     return shutil.which(f"{NAME}-decomps") or ""
+
+
+PORT_KINDS = {"decomp": "Decompilation", "recomp": "Recompilation", "recreation": "Remake",
+              "hack": "ROM hack", "mods": "Mods"}
+
+
+def port_tile_facts(r):
+    """A port's tile under its game: what it is and how it runs."""
+    build = r.get("build") or {}
+    inst = r.get("installed") or {}
+    parts = [", ".join(PORT_KINDS[k] for k in r.get("kinds") or [] if k in PORT_KINDS)]
+    os_name = inst.get("os") or build.get("os") or ("linux" if r.get("linux") else "windows")
+    parts.append("Linux" if os_name == "linux" else "Windows, in Proton")
+    m = r.get("modes") or []
+    if "couch" in m:
+        parts.append("Co-op on this PC")
+    if r.get("online"):
+        parts.append("Online play")
+    if inst:
+        parts.append(f"Version {inst.get('version')} on this PC")
+    elif build.get("size"):
+        parts.append(human(build["size"]))
+    return "  ·  ".join(p for p in parts if p)
+
+
+PORT_MODES = (("single", "On my own"), ("couch", "Co-op on this PC"),
+              ("online", "Online with friends"))
+
+
+def best_ports(rows):
+    """Set up first, then the catalog's recommended, then Linux builds, then
+    by name."""
+    return sorted(rows, key=lambda r: (
+        not r.get("installed"), not r.get("recommended"),
+        (r.get("build") or {}).get("os", "linux" if r.get("linux") else "windows") != "linux",
+        (r.get("project") or "").lower()))
+
+
+def port_groups(rows, games):
+    """The ports under the game of yours each is for (a port for two games
+    goes under the first): [{"game", "title", "rows"}], games with a port
+    on this PC first, then by title; in each, installed first, then ports
+    that run natively, then those with no PC build."""
+    by_id = {g["id"]: g for g in games}
+    groups = {}
+    for r in rows:
+        gid = next((i for i in r.get("owned") or [] if i in by_id), None)
+        key = gid or r.get("name") or r["slug"]
+        grp = groups.setdefault(key, {"game": by_id.get(gid), "rows": [],
+                                      "title": by_id[gid]["title"] if gid else r.get("name")})
+        grp["rows"].append(r)
+    for grp in groups.values():
+        grp["rows"].sort(key=lambda r: (not r.get("installed"),
+                                        bool((r.get("build") or {}).get("none")),
+                                        (r.get("build") or {}).get("os", "linux" if r.get("linux")
+                                                                   else "windows") != "linux",
+                                        (r.get("project") or "").lower()))
+    return sorted(groups.values(), key=lambda g: (
+        not any(r.get("installed") for r in g["rows"]), fold(g["title"] or "")))
 
 
 def port_facts(r):
@@ -10758,6 +10823,10 @@ def ui_classes():
                 self.show_grid()
                 threading.Thread(target=self.look_for_carry_on, daemon=True).start()
             threading.Thread(target=self.refresh, daemon=True).start()
+            if decomps_tool() and getattr(self, "ports", None) is None:
+                # Ready for a game's "Play as a PC port" by the time one is opened.
+                self.ports_loading = True
+                threading.Thread(target=self.load_ports, daemon=True).start()
             # Games copied to the NAS while this is open show up by themselves.
             self.nas_mark = None
             GLib.timeout_add_seconds(LIBRARY_LOOK_EVERY, self.look_for_new_games)
@@ -11464,7 +11533,7 @@ def ui_classes():
             self.label(PAGE_TITLES.get(name, name), "title", heading)
             sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
                    if name == "On this PC" else
-                   f"{len(items)} native PC versions of games you own" if name == "PC Ports"
+                   "PC versions you can make from the games on your NAS" if name == "PC Ports"
                    else "Open lobbies for your games, by emulator, busiest first" if name == "Online"
                    else "How far you are in each game" if name == "Achievements"
                    else
@@ -11852,6 +11921,7 @@ def ui_classes():
 
             def done():
                 self.ports = data
+                self.ports_loading = False
                 if self.tab_is("PC Ports") and getattr(self, "port_open", None) is None:
                     self.show_grid(keep=False)
                 return False
@@ -11868,27 +11938,56 @@ def ui_classes():
             return rows
 
         def ports_page(self, rows):
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
             if getattr(self, "ports", None) is None:
                 self.label("Looking for ports of the games on your NAS…", "facts")
             elif not rows:
                 self.label(self.ports.get("error") or "None of the games on your NAS has a PC "
                            "port in the catalog yet.", "facts")
             else:
-                self.choices([(f"{r['name']}  ·  {r['project']}", port_facts(r),
-                               lambda r=r: self.port_page(r)) for r in rows],
-                             selected=min(getattr(self, "port_sel", 0), len(rows) - 1))
-                self.list.connect("row-selected", lambda lb, row: setattr(
-                    self, "port_sel", row.get_index() if row else 0))
+                self.card_list()
+                groups = port_groups(rows, self.games)
+                here = [g for g in groups if any(r.get("installed") for r in g["rows"])]
+                rest = [g for g in groups if g not in here]
+                for name, part, accent in (("On this PC", here, "ports"),
+                                           ("For your games", rest, "dolphin")):
+                    if not part:
+                        continue
+                    n = sum(len(g["rows"]) for g in part)
+                    have = sum(bool(r.get("installed")) for g in part for r in g["rows"])
+                    self.card_header(name, [f"{have} installed", "Play them from here or "
+                                            "from their tile in Steam"] if part is here else
+                                     [f"{len(part)} game{'s' if len(part) != 1 else ''}",
+                                      f"{n} port{'s' if n != 1 else ''}"], accent)
+                    for i, grp in enumerate(part):
+                        g = grp["game"]
+                        system = DISPLAY.get(g["system"], g["system"]) if g else ""
+                        self.card_section(grp["title"], system, accent, first=i == 0)
+                        for r in grp["rows"]:
+                            none = bool((r.get("build") or {}).get("none"))
+                            self.card_tile(
+                                r.get("project") or r.get("name"),
+                                "No build for this PC yet (Android, Mac or source only)"
+                                if none else port_tile_facts(r),
+                                "Play" if r.get("installed") else "No PC build" if none
+                                else "Set up", "go" if r.get("installed") else "off" if none
+                                else "own", lambda r=r: self.port_page(r), accent, dim=none
+                            ).slug = r["slug"]
+                    self.card_end(accent)
             self.label("Ⓐ choose    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
-            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
-                                 b=self.quit, up=lambda: self.list_move(-1),
-                                 down=lambda: self.list_move(1))
             self.win.show_all()
             if self.list:
-                row = self.list.get_selected_row() or self.list.get_row_at_index(0)
+                want = getattr(self, "port_sel", None)
+                rows_ = [r for r in self.list.get_children() if r.get_selectable()]
+                row = next((r for r in rows_ if getattr(r, "slug", None) == want), None) \
+                    or (rows_[0] if rows_ else None)
                 if row:
                     self.list.select_row(row)
                     row.grab_focus()
+                self.list.connect("row-selected", lambda lb, row: row is not None and setattr(
+                    self, "port_sel", getattr(row, "slug", None)))
 
         def list_move(self, step):
             if not self.list:
@@ -11905,11 +12004,25 @@ def ui_classes():
                     nxt.grab_focus()
                     return
 
-        def port_page(self, r):
+        def port_page(self, r, info=None, back_to=None):
+            """A port: your game's cover, what the port is, the build it gets,
+            your game file checked against what it needs, then Play / Install."""
             self.port_open = r
             tool = decomps_tool()
-            back = self.ports_back
-            inst = r.get("installed")
+            back = back_to or self.ports_back
+            if info is None:
+                def work():
+                    try:
+                        out = subprocess.run([tool, "info", r["slug"], "--json"],
+                                             capture_output=True, text=True, timeout=600)
+                        return json.loads(out.stdout or "null") or {"error": (
+                            out.stderr.strip().splitlines() or ["no answer"])[-1]}
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                        return {"error": str(exc)}
+                self.busy(r.get("project") or r.get("name"), "Checking the build and your "
+                          "game file…", work, lambda got: self.port_page(r, got, back_to))
+                return
+            inst = info.get("installed") or r.get("installed")
 
             def run_tool(verb, title, sub):
                 def work():
@@ -11928,32 +12041,190 @@ def ui_classes():
                 self.busy(title, sub, work, done)
 
             def play():
-                self.port_play(r, back, lambda: self.port_page(r))
+                self.port_play({**r, "installed": inst}, back,
+                               lambda: self.port_page(r, info, back_to))
 
+            self.clear(wide=True)
+            row = Gtk.Box(spacing=40)
+            self.box.pack_start(row, True, True, 0)
+            game = next((find_game(i, self.games) for i in r.get("owned") or []
+                         if find_game(i, self.games)), None)
+            image = Gtk.Image()
+            image.set_size_request(300, 450)
+            image.set_valign(Gtk.Align.START)
+            image.get_style_context().add_class("cover")
+            path = game and (self.covers.get(game["id"]) or
+                             game_pictures(game, online=False).get("cover") or
+                             cached_cover(game))
+            if path:
+                try:
+                    image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        path, 300, 450, True))
+                except GLib.Error:
+                    pass
+            row.pack_start(image, False, False, 0)
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            row.pack_start(right, True, True, 0)
+            self.label(r.get("project") or r.get("name"), "game-title", right)
+            kinds = [k for k in r.get("kinds") or [] if k in PORT_KINDS and k != "mods"]
+            what = PORT_KINDS[kinds[0]] if kinds else "A PC port"
+            of = game["title"] if game else r.get("name")
+            sys_name = DISPLAY.get(game["system"], game["system"]) if game else ""
+            self.label("  ·  ".join(x for x in (
+                f"{what} of {of}", sys_name,
+                "Mods" if "mods" in (r.get("kinds") or []) else "",
+                "Online play" if r.get("online") else "") if x), "facts", right)
+            desc = (info.get("description") or r.get("description") or "").strip()
+            if desc:
+                d = self.label(desc[:400] + ("…" if len(desc) > 400 else ""), "detail", right)
+                d.set_max_width_chars(90)
+
+            build = info.get("build") or {}
+            lines = []      # (ok, text)
+            if info.get("error"):
+                lines.append((False, f"Couldn't check it: {info['error']}"))
+            elif build.get("none"):
+                lines.append((False, "No build for this PC yet: only Android, Mac or source."))
+            else:
+                lines.append((True, "Build: " + "  ·  ".join(x for x in (
+                    "Linux" if build.get("os") == "linux" else "Windows, runs in Proton",
+                    human(build["size"]) if build.get("size") else "",
+                    build.get("version", "")) if x)))
+            needs = info.get("needs") or []
+            if not info.get("error") and not build.get("none"):
+                if not needs:
+                    lines.append((True, "Your game: it asks for its files itself when it "
+                                        "starts."))
+                for n in needs:
+                    if n["ok"]:
+                        lines.append((True, f"{n['label']}: {n['file']}" +
+                                      (f"  ·  the {n['dump']} version it needs"
+                                       if n.get("dump") else "")))
+                    elif n.get("optional"):
+                        lines.append((None, f"{n['label']}: optional, not found"))
+                    else:
+                        lines.append((False, f"{n['label']}: " + (
+                            f"{n['file']} is {n['why']}" if n.get("file") else n["why"])))
+            nas = info.get("nas") or []
+            lines.append((True if nas else None, f"On your NAS: {', '.join(nas)}" if nas else
+                          "On your NAS: not yet; downloaded when you install it"))
+            if inst:
+                lines.append((True, f"On this PC: version {inst.get('version')}"))
+            facts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+            facts.get_style_context().add_class("port-facts")
+            for ok, text in lines:
+                line = Gtk.Box(spacing=12)
+                mark = Gtk.Label(label="✓" if ok else "✗" if ok is False else "•")
+                mark.get_style_context().add_class(
+                    "port-ok" if ok else "port-no" if ok is False else "port-maybe")
+                mark.set_valign(Gtk.Align.START)
+                mark.set_size_request(22, -1)
+                line.pack_start(mark, False, False, 0)
+                lab = Gtk.Label(label=text, xalign=0)
+                lab.set_line_wrap(True)
+                lab.set_max_width_chars(80)
+                lab.get_style_context().add_class("port-line")
+                line.pack_start(lab, True, True, 0)
+                facts.pack_start(line, False, False, 0)
+            right.pack_start(facts, False, False, 0)
+
+            can_install = not info.get("error") and not build.get("none") and \
+                info.get("ready", True)
             items = []
             if inst:
-                items.append(("Play", f"Version {inst['version']}" +
-                              ("  ·  runs in Proton" if inst.get("os") == "windows" else ""),
-                              play))
-                items.append(("Update", "Get the newest verified build, saves kept",
-                              lambda: run_tool("install", "Updating…",
-                                               "Your saves and settings come along.")))
+                items.append(("Play", "Your save comes from the NAS and goes back after", play))
+                if build.get("version") and build["version"] != inst.get("version"):
+                    items.append(("Update", f"To {build['version']}, saves and settings kept",
+                                  lambda: run_tool("install", "Updating…",
+                                                   "Your saves and settings come along.")))
                 items.append(("Remove from this PC", "Its saves are kept",
                               lambda: run_tool("uninstall", "Removing…", "")))
-            else:
-                items.append(("Install", "Downloads the build to your NAS, then sets it up "
-                              "here with your copy of the game",
-                              lambda: run_tool("install", "Setting it up…",
-                                               "Downloading the build and checking your "
-                                               "game file.")))
+            elif can_install:
+                items.append(("Set it up", "Made from your copy of the game: the build goes "
+                              "to your NAS, then it's ready here", lambda: run_tool(
+                                  "install", "Setting it up…",
+                                  "Downloading the build and checking your game file.")))
             items.append(("Back", None, back))
-            desc = r.get("description") or ""
-            self.page(f"{r['name']}", f"{r['project']}  ·  {port_facts(r)}", "Ⓐ choose    Ⓑ back")
-            if desc:
-                self.label(desc, "facts")
+            self.choices(items, box=right)
+            self.label("Ⓐ choose    Ⓑ back", "hint", right)
+            self.handlers["b"] = back
+            self.win.show_all()
+            first = self.list.get_row_at_index(0)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
+
+        # -- a game of yours, as a PC port: how you want to play, then the port
+        def game_ports(self, game):
+            """The ports made from this game (empty until the list has loaded,
+            which starts here the first time)."""
+            if not decomps_tool():
+                return []
+            if getattr(self, "ports", None) is None:
+                if not getattr(self, "ports_loading", False):
+                    self.ports_loading = True
+                    threading.Thread(target=self.load_ports, daemon=True).start()
+                return []
+            return [r for r in self.port_rows() if game["id"] in (r.get("owned") or [])
+                    and not (r.get("build") or {}).get("none")]
+
+        def port_modes(self, game):
+            """On your own, co-op on this PC or online: each with the port that
+            suits it best, from your own copy of the game."""
+            ports = self.game_ports(game)
+            back = lambda: self.open_game(game, focus="Play as a PC port")  # noqa: E731
+            self.page(f"Play {game['title']} as a PC port",
+                      "How do you want to play? The port is made from your own copy of the "
+                      "game; nothing is set up until you pick one.", "Ⓐ choose    Ⓑ back")
+            items = []
+            for mode, title in PORT_MODES:
+                these = best_ports([r for r in ports if mode in (r.get("modes") or ["single"])])
+                if not these:
+                    continue
+                top = these[0]
+                sub = (f"{top.get('project')}" +
+                       ("  ·  set up" if top.get("installed") else "  ·  recommended"
+                        if top.get("recommended") else "") +
+                       (f"  ·  {len(these) - 1} more" if len(these) > 1 else ""))
+                items.append((title, sub, lambda m=mode, t=title: self.ports_for_mode(
+                    game, m, t)))
+            items.append(("Back", None, back))
             self.choices(items)
             self.handlers["b"] = back
             self.finish_page()
+
+        def ports_for_mode(self, game, mode, title):
+            these = best_ports([r for r in self.game_ports(game)
+                                if mode in (r.get("modes") or ["single"])])
+            back = lambda: self.port_modes(game)  # noqa: E731
+            self.clear(wide=True)
+            self.label(f"{game['title']}  ·  {title}", "title")
+            self.label("Best first. Your copy of the game is checked before anything is set "
+                       "up.", "subtitle")
+            self.card_list()
+            self.card_header(title, [f"{len(these)} port{'s' if len(these) != 1 else ''}"],
+                             "ports" if mode == "single" else "eden" if mode == "couch"
+                             else "dolphin")
+            for r in these:
+                facts = port_tile_facts(r)
+                if r.get("recommended") and not r.get("installed"):
+                    facts = "Recommended  ·  " + facts
+                self.card_tile(r.get("project") or r.get("name"), facts,
+                               "Play" if r.get("installed") else "Set up",
+                               "go" if r.get("installed") else "own",
+                               lambda r=r: self.port_page(r, back_to=lambda: self.ports_for_mode(
+                                   game, mode, title)), "ports" if mode == "single" else
+                               "eden" if mode == "couch" else "dolphin")
+            self.card_end("ports" if mode == "single" else "eden" if mode == "couch"
+                          else "dolphin")
+            self.label("Ⓐ choose    Ⓑ back", "hint")
+            self.handlers.update(b=back, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            first = next((r for r in self.list.get_children() if r.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
 
         def port_play(self, r, done, back=None):
             """Who's playing, which save if it changed in two places, then the
@@ -12035,12 +12306,7 @@ def ui_classes():
                 self.label("Nothing to play online yet: GameCube and Wii games (Dolphin "
                            "NetPlay), Switch games (Eden rooms) and PC ports with online "
                            "play show up here.", "facts")
-            scroll = Gtk.ScrolledWindow()
-            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            self.list = Gtk.ListBox()
-            self.list.get_style_context().add_class("online-list")
-            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-            self.list.connect("row-activated", lambda lb, row: row.callback())
+            self.card_list()
             for emu in data["listing"]:
                 self.online_emu_header(emu)
                 for n, grp in enumerate(emu["groups"]):
@@ -12049,11 +12315,6 @@ def ui_classes():
                     for r in grp["rows"]:
                         self.online_row(emu, grp, r)
                 self.online_card_end(emu)
-            scroll.add(self.list)
-            self.list.set_focus_vadjustment(scroll.get_vadjustment())
-            self.box.pack_start(scroll, True, True, 0)
-            self.handlers["a"] = lambda: (self.list.get_selected_row()
-                                          and self.list.get_selected_row().callback())
             self.label("Ⓐ choose    Ⓨ look again    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
             self.win.show_all()
             first = next((r for r in self.list.get_children() if r.get_selectable()), None)
@@ -12061,8 +12322,9 @@ def ui_classes():
                 self.list.select_row(first)
                 first.grab_focus()
 
-        def online_fixed_row(self, *css):
-            """A row the selection skips: a card's heading, a game's name."""
+        # -- cards: a heading, labelled sections and tiles, in one list
+        def card_fixed_row(self, *css):
+            """A row the selection skips: a card's heading, a section's name."""
             row = Gtk.ListBoxRow()
             row.set_selectable(False)
             row.set_activatable(False)
@@ -12073,38 +12335,89 @@ def ui_classes():
             self.list.add(row)
             return row
 
+        def card_header(self, title, facts, accent):
+            row = self.card_fixed_row("oc-top", f"oc-{accent}")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            self.label(title, "oc-emu", box, wrap=False)
+            if facts:
+                self.label("  ·  ".join(facts), "oc-emu-sub", box, wrap=False)
+            row.add(box)
+
+        def card_section(self, title, count, accent, first=False):
+            row = self.card_fixed_row("oc-game", f"oc-{accent}",
+                                      "oc-game-first" if first else "oc-game-next")
+            line = Gtk.Box(spacing=16)
+            lab = self.label(title, "oc-game-title", line, wrap=False)
+            lab.set_ellipsize(3)
+            c = Gtk.Label(label=count)
+            c.get_style_context().add_class("oc-game-count")
+            line.pack_end(c, False, False, 0)
+            row.add(line)
+
+        def card_end(self, accent):
+            row = self.card_fixed_row("oc-bottom", f"oc-{accent}")
+            row.add(Gtk.Box())
+
+        def card_tile(self, title, facts, tag, tag_kind, callback, accent, dim=False):
+            """tag_kind: go (green), own (grey) or off (outlined, the tile dimmed)."""
+            row = Gtk.ListBoxRow()
+            row.callback = callback
+            for c in ("oc", "oc-item", f"oc-{accent}"):
+                row.get_style_context().add_class(c)
+            tile = Gtk.Box(spacing=18)
+            tile.get_style_context().add_class("oc-tile")
+            if dim:
+                tile.get_style_context().add_class("online-closed")
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            name = self.label(title, "oc-name", words, wrap=False)
+            name.set_ellipsize(3)
+            if facts:
+                f = self.label(facts, "oc-facts", words, wrap=False)
+                f.set_ellipsize(3)
+            tile.pack_start(words, True, True, 0)
+            pill = Gtk.Label(label=tag)
+            pill.set_valign(Gtk.Align.CENTER)
+            for c in ("oc-pill", f"oc-pill-{tag_kind}"):
+                pill.get_style_context().add_class(c)
+            tile.pack_end(pill, False, False, 0)
+            row.add(tile)
+            self.list.add(row)
+            return row
+
+        def card_list(self):
+            """A fresh list for cards, in a scroller, added to the page."""
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.list = Gtk.ListBox()
+            self.list.get_style_context().add_class("online-list")
+            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.list.connect("row-activated", lambda lb, row: row.callback())
+            scroll.add(self.list)
+            self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.box.pack_start(scroll, True, True, 0)
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            return scroll
+
         def online_emu_header(self, emu):
             name, _, systems = emu["title"].partition("  ·  ")
             games = emu["groups"]
             open_ = sum(r["kind"] in ("lobby", "room") and r.get("ok", True)
                         for grp in games for r in grp["rows"])
-            row = self.online_fixed_row("oc-top", f"oc-{emu['emu']}")
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-            self.label(name, "oc-emu", box, wrap=False)
             facts = [systems] if systems else []
             facts.append(f"{len(games)} game{'s' if len(games) != 1 else ''}")
             if emu["emu"] != "ports":
                 facts.append(f"{open_} open to join" if open_ else "no open lobbies right now")
-            self.label("  ·  ".join(facts), "oc-emu-sub", box, wrap=False)
-            row.add(box)
+            self.card_header(name, facts, emu["emu"])
 
         def online_game_header(self, emu, grp, first=False):
-            lobbies = [r for r in grp["rows"] if r["kind"] in ("lobby", "room")]
-            row = self.online_fixed_row("oc-game", f"oc-{emu['emu']}",
-                                        "oc-game-first" if first else "oc-game-next")
-            line = Gtk.Box(spacing=16)
-            self.label(grp["title"], "oc-game-title", line, wrap=False)
-            noun = "room" if emu["emu"] == "eden" else "lobby"
-            n = len(lobbies)
-            plural = "rooms" if noun == "room" else "lobbies"
-            count = Gtk.Label(label=f"{n} {noun if n == 1 else plural}" if n else "On this PC")
-            count.get_style_context().add_class("oc-game-count")
-            line.pack_end(count, False, False, 0)
-            row.add(line)
+            n = sum(r["kind"] in ("lobby", "room") for r in grp["rows"])
+            noun = ("room", "rooms") if emu["emu"] == "eden" else ("lobby", "lobbies")
+            self.card_section(grp["title"], f"{n} {noun[n != 1]}" if n else "On this PC",
+                              emu["emu"], first)
 
         def online_card_end(self, emu):
-            row = self.online_fixed_row("oc-bottom", f"oc-{emu['emu']}")
-            row.add(Gtk.Box())
+            self.card_end(emu["emu"])
 
         def online_row(self, emu, grp, r):
             g = grp["game"]
@@ -12145,26 +12458,9 @@ def ui_classes():
                    "Can't join" if closed else
                    "Join" if kind in ("lobby", "room") else
                    "Host" if kind == "host" else "Play" if kind == "port" else "Open")
-            row = Gtk.ListBoxRow()
-            row.callback = callback
-            for c in ("oc", "oc-item", f"oc-{emu['emu']}"):
-                row.get_style_context().add_class(c)
-            tile = Gtk.Box(spacing=18)
-            tile.get_style_context().add_class("oc-tile")
-            if closed:
-                tile.get_style_context().add_class("online-closed")
-            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            self.label(title.replace("🔒 ", ""), "oc-name", words, wrap=False)
-            self.label("  ·  ".join(x for x in facts if x), "oc-facts", words, wrap=False)
-            tile.pack_start(words, True, True, 0)
-            pill = Gtk.Label(label=tag)
-            pill.set_valign(Gtk.Align.CENTER)
-            pill.get_style_context().add_class("oc-pill")
-            pill.get_style_context().add_class(
-                "oc-pill-off" if closed else "oc-pill-go" if tag == "Join" else "oc-pill-own")
-            tile.pack_end(pill, False, False, 0)
-            row.add(tile)
-            self.list.add(row)
+            self.card_tile(title.replace("🔒 ", ""), "  ·  ".join(x for x in facts if x), tag,
+                           "off" if closed else "go" if tag == "Join" else "own", callback,
+                           emu["emu"], dim=closed)
 
         def refresh_online(self):
             self.online = None
@@ -12747,7 +13043,8 @@ def ui_classes():
             image.set_size_request(300, 450)
             image.set_valign(Gtk.Align.START)
             image.get_style_context().add_class("cover")
-            path = self.covers.get(game["id"]) or game_pictures(game, online=False).get("cover")
+            path = self.covers.get(game["id"]) or game_pictures(game, online=False).get(
+                "cover") or cached_cover(game)
             if path:
                 try:
                     image.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(
@@ -12802,6 +13099,13 @@ def ui_classes():
                                        self.open_game(game, focus="Controller"))))
             if emu_key in ONLINE_EMULATORS:
                 items.append(("Play online", ONLINE[emu_key][1], lambda: self.play_online(game)))
+            ports = self.game_ports(game)
+            if ports:
+                here_p = [r for r in ports if r.get("installed")]
+                items.append(("Play as a PC port", (
+                    f"{port_tile_name(here_p[0]['installed'])} is set up" if here_p else
+                    f"{len(ports)} made from this game: on your own, co-op or online"),
+                    lambda: self.port_modes(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
             if game["system"] in ach.RA_SYSTEMS and achievements_on():

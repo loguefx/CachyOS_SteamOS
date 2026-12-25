@@ -6,8 +6,9 @@
                              [--tag TAG] [--json]
   cachy-console-decomps show SLUG [--json]    one port: tags, builds, the files it needs
   cachy-console-decomps check SLUG [--json]   which of your NAS files it accepts
+  cachy-console-decomps info SLUG [--json]    the build it gets, your game file checked, the NAS
   cachy-console-decomps download SLUG         the newest verified build, to the NAS
-  cachy-console-decomps sync [--quiet]        new builds for ports of games you own
+  cachy-console-decomps sync [--quiet]        new builds of the ports set up on this PC
   cachy-console-decomps install SLUG          on this PC, with your game file in place
   cachy-console-decomps play SLUG [--player NAME] [--new]
                                               start it (Windows builds run in Proton), the
@@ -23,8 +24,10 @@ files are ever downloaded: each port is set up from your own copy on the NAS,
 and when the catalog names the exact dump a port needs, the file is checked
 against it first.
 
-Downloads go to "PC Ports/<port>/<version>/" in a NAS library folder, so every
-device shares them. Installs go to ~/.local/share/cachy-console/ports/<port>/.
+A port is only set up when you pick it for a game in your library (to play
+on your own, co-op on this PC or online). Its build then goes to "PC Ports/
+<port>/<version>/" in a NAS library folder, so every device shares it, and
+the daily sync only updates the ports already set up. Installs go to ~/.local/share/cachy-console/ports/<port>/.
 Saves go to the NAS like every other game's (versions, history, both kept
 when played in two places). An update never loses a save: files the port made itself (saves, settings)
 are carried into the new version, and the old version is kept until the new
@@ -62,6 +65,7 @@ STATE = os.path.join(XDG_STATE, NAME, "decomps")
 PORTS = os.path.join(XDG_DATA, NAME, "ports")
 CATALOG = os.path.join(CACHE, "catalog.json")
 HASHES = os.path.join(CACHE, "hashes.json")
+BUILDS = os.path.join(CACHE, "builds.json")     # slug -> the build this PC gets, or none
 INSTALLED = os.path.join(STATE, "installed.json")
 PORTS_FOLDER = "PC Ports"            # the same name cachy-console-games leaves out
 CATALOG_AGE = 86400
@@ -80,8 +84,9 @@ KINDS = {
     "recomp": ("recomp", "recompilation", "static recompilation"),
     "recreation": ("recreation", "remake", "reimplementation"),
 }
-ARCHIVES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
+ARCHIVES = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
             ".tar.zst")
+INSTALLER_RE = re.compile(r"(setup|install)", re.I)
 
 
 def say(*parts):
@@ -255,11 +260,28 @@ def online(entry):
     return any(o in t for o in ONLINE_TAGS)
 
 
+COUCH_TAGS = ("split screen", "split-screen", "split-screen co-op", "local co-op",
+              "local multiplayer", "couch co-op")
+
+
+def modes(entry):
+    """How it can be played: "single" always, "couch" (co-op or versus on
+    this PC) and "online", from the catalog's tags."""
+    t = tags(entry)
+    out = ["single"]
+    if any(c in t for c in COUCH_TAGS):
+        out.append("couch")
+    if online(entry):
+        out.append("online")
+    return out
+
+
 def summary(entry, owned=None):
     return {
         "slug": entry.get("slug"), "name": entry.get("name"),
         "project": entry.get("projectName"), "console": console_of(entry),
-        "kinds": kinds(entry), "online": online(entry),
+        "kinds": kinds(entry), "online": online(entry), "modes": modes(entry),
+        "recommended": bool(entry.get("recommended")),
         "linux": "linux" in (entry.get("supportedOS") or []),
         "version": (entry.get("verified") or {}).get("version") or entry.get("lastReleaseVersion"),
         "tags": entry.get("tags") or [], "description": entry.get("description", ""),
@@ -279,7 +301,9 @@ def _title_keys(title):
     """"Pokémon Red & Blue" -> fold of the whole and of each part, with and
     without a leading "The" and a trailing "Version"."""
     keys = set()
-    parts = [title] + re.split(r"\s+(?:\+|&|and|/)\s+", title)
+    # Only list separators: "&" and "and" are inside titles (Mario & Luigi,
+    # Sonic and the Secret Rings) and would leave "mario" or "sonic" alone.
+    parts = [title] + re.split(r"\s*(?:\s\+\s|\s/\s|,\s)\s*", title)
     for p in parts:
         k = fold(p)
         if not k:
@@ -419,30 +443,86 @@ def latest_release(entry):
 def pick_asset(entry, release, linux_first=True):
     """The build this PC runs: Linux x86-64 first, else Windows (in Proton)."""
     filt = launcher_of(entry, release).get("releaseAssetFilter")
-    assets = [a for a in release.get("assets") or []
-              if a.get("checksum") and (a.get("architecture") or "x64") in ("x64", "x86_64",
-                                                                             "amd64", "")]
+    def this_pc(a):
+        arch = (a.get("architecture") or "").lower()
+        if arch in ("x64", "x86_64", "amd64", "universal"):
+            return True
+        if arch not in ("", "unknown"):
+            return False
+        # Not said: an ARM or 32-bit build says so in its name.
+        return not re.search(r"(arm64|aarch64|arm32|armhf|armv7|\barm\b|i[3-6]86|x86(?!_?64)"
+                             r"|portmaster|rg35\d|rg351|android|\.apk$"
+                             r"|win32\b)", a.get("filename", "").lower())
+    assets = [a for a in release.get("assets") or [] if a.get("checksum") and this_pc(a)]
     if filt:
         try:
             assets = [a for a in assets if re.search(filt, a.get("filename", ""))] or assets
         except re.error:
             pass
 
-    def usable(a):
+    def rank(a):
+        """0 best: an archive or a program; then a release with no extension
+        (unpacked by what it is); then a setup .exe that 7-Zip opens; None:
+        not usable here. A Flatpak bundle comes after the plain build."""
         name = a.get("filename", "").lower()
-        if a.get("os") == "linux":
-            return name.endswith(ARCHIVES) or name.endswith(".appimage") or "." not in name
-        if a.get("os") == "windows":
-            return name.endswith(ARCHIVES) or (name.endswith(".exe") and "setup" not in name
-                                               and "install" not in name)
-        return False
+        flat = 5 if "flatpak" in name else 0
+        if name.endswith(ARCHIVES) or name.endswith(".appimage"):
+            return 0 + flat
+        if a.get("os") == "windows" and name.endswith(".exe"):
+            if not INSTALLER_RE.search(name):
+                return 0
+            return 3 if sevenzip() else None
+        if name.endswith((".msi", ".apk", ".dmg", ".pkg", ".deb", ".rpm", ".vpk", ".flatpak")):
+            return None
+        if not os.path.splitext(name)[1] or re.search(r"(release|linux|x64|x86_64)$", name):
+            return 1 + flat
+        return None
 
     order = ("linux", "windows") if linux_first else ("windows", "linux")
     for os_name in order:
-        for a in assets:
-            if a.get("os") == os_name and usable(a):
-                return a
+        ranked = [(rank(a), i, a) for i, a in enumerate(assets) if a.get("os") == os_name]
+        ranked = [x for x in ranked if x[0] is not None]
+        if ranked:
+            return min(ranked, key=lambda x: (x[0], x[1]))[2]
     return None
+
+
+def build_for(entry, release=None):
+    """{"os", "file", "size", "version"} of the build this PC would get, or
+    {"none": True}; remembered for the list (which never asks per port)."""
+    release = release or latest_release(entry)
+    asset = pick_asset(entry, release, is_on(config(), "DECOMPS_LINUX_FIRST")) \
+        if release else None
+    out = ({"os": asset.get("os"), "file": asset.get("filename"), "size": asset.get("size", 0),
+            "version": release.get("version") or release.get("tagName") or ""}
+           if asset else {"none": True})
+    cache = read_json(BUILDS, {})
+    if cache.get(entry["slug"]) != out:
+        cache[entry["slug"]] = out
+        write_json(BUILDS, cache)
+    return out
+
+
+def info(entry):
+    """Everything a port's page shows, in one go."""
+    games = owned_games(entry)
+    release = latest_release(entry)
+    build = build_for(entry, release) if release else {"none": True}
+    checks = check_setup(entry, games, release) if release else []
+    stored = stored_versions(entry)
+    out = summary(entry, games)
+    out.update(build=build, ready=setup_ready(checks),
+               needs=[{"label": c["slot"].get("label") or "Game file", "ok": c["ok"],
+                       "optional": c["slot"].get("required") is False,
+                       "file": os.path.basename(c["file"]) if c["file"] else "",
+                       "dump": c["label"], "why": c["why"]} for c in checks],
+               nas=[v.get("version") for v, _p, _m in stored],
+               installed=installs().get(entry["slug"]))
+    return out
+
+
+def sevenzip():
+    return shutil.which("7z") or shutil.which("7za")
 
 
 def nas_ports_dirs(cfg=None):
@@ -479,6 +559,9 @@ def _free(path):
 
 def download(entry, force=False, log=say, cfg=None):
     """The newest verified build onto the NAS. Returns its path."""
+    if not owned_games(entry):
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     cfg = cfg or config()
     release = latest_release(entry)
     if not release:
@@ -557,10 +640,50 @@ def _within(base, path):
     return os.path.realpath(path) == base or os.path.realpath(path).startswith(base + os.sep)
 
 
-def unpack(archive, into):
-    name = archive.lower()
+def sniff(path):
+    """What a download is, from its first bytes (a release's name may have
+    no extension at all)."""
+    with open(path, "rb") as fh:
+        head = fh.read(512)
+    if head[:4] == b"PK\x03\x04":
+        return "zip"
+    if head[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if head[:4] == b"Rar!":
+        return "rar"
+    if head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\x00" or head[:3] == b"BZh" or \
+            head[257:262] == b"ustar":
+        return "tar"
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return "tar.zst"
+    if head[:4] == b"\x7fELF":
+        return "elf"
+    if head[:2] == b"MZ":
+        return "exe"
+    return "other"
+
+
+def _seven(archive, into):
+    tool = sevenzip() or shutil.which("bsdtar")
+    if not tool:
+        raise OSError("unpacking this needs 7-Zip (pacman -S 7zip)")
+    args = [tool, "-xf", archive, "-C", into] if tool.endswith("bsdtar") else \
+        [tool, "x", "-y", f"-o{into}", archive]
+    # 7-Zip lists a bad path ("../x") but never writes outside -o; checked after too.
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for root, _dirs, files in os.walk(into):
+        for f in files:
+            if not _within(into, os.path.join(root, f)):
+                raise OSError("the archive has a bad path")
+
+
+def unpack(archive, into, depth=0):
+    """Unpack a release into `into`, by what the file is; an archive that
+    holds just one archive (a CI build's zip around a .tar.gz) is opened too."""
+    name = os.path.basename(archive).lower()
+    kind = sniff(archive)
     os.makedirs(into, exist_ok=True)
-    if name.endswith(".zip"):
+    if kind == "zip":
         with zipfile.ZipFile(archive) as z:
             for info in z.infolist():
                 target = os.path.join(into, info.filename)
@@ -570,28 +693,45 @@ def unpack(archive, into):
                 mode = info.external_attr >> 16
                 if mode & 0o111 and not info.is_dir():
                     os.chmod(target, 0o755)
-    elif ".tar" in name or name.endswith((".tgz", ".txz")):
-        if name.endswith(".zst"):
-            subprocess.run(["tar", "--zstd", "-xf", archive, "-C", into], check=True)
-        else:
-            with tarfile.open(archive) as t:
-                t.extractall(into, filter="data")
-    elif name.endswith(".7z"):
-        tool = shutil.which("7z") or shutil.which("7za") or shutil.which("bsdtar")
-        if not tool:
-            raise OSError("unpacking a .7z needs 7zip (pacman -S 7zip)")
-        args = [tool, "-xf", archive, "-C", into] if tool.endswith("bsdtar") else \
-            [tool, "x", "-y", f"-o{into}", archive]
-        subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
-        for root, _dirs, files in os.walk(into):
-            for f in files:
-                if not _within(into, os.path.join(root, f)):
-                    raise OSError("the archive has a bad path")
+    elif kind == "tar.zst":
+        subprocess.run(["tar", "--zstd", "-xf", archive, "-C", into], check=True)
+    elif kind == "tar":
+        with tarfile.open(archive) as t:
+            t.extractall(into, filter="data")
+    elif kind in ("7z", "rar"):
+        _seven(archive, into)
+    elif kind == "exe" and INSTALLER_RE.search(name):
+        # A setup program: its files, as 7-Zip opens self-extracting and
+        # Nullsoft installers. Nothing of it is run.
+        try:
+            _seven(archive, into)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise OSError("this port only comes as an installer that can't be opened "
+                          "here") from e
+        for junk in ("$PLUGINSDIR", "$TEMP", "[NSIS].nsi", "uninstall.exe", "Uninstall.exe"):
+            path = os.path.join(into, junk)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.exists(path):
+                os.unlink(path)
+        if not any(f.lower().endswith(".exe") for _r, _d, fs in os.walk(into) for f in fs):
+            raise OSError("this port only comes as an installer that can't be opened here")
     else:                          # an AppImage, a bare program or a portable .exe
         dest = os.path.join(into, os.path.basename(archive))
         shutil.copy2(archive, dest)
         os.chmod(dest, 0o755)
     entries = [e for e in os.listdir(into) if not e.startswith(".")]
+    if depth < 2 and kind in ("zip", "7z", "rar", "tar", "tar.zst") and len(entries) == 1:
+        inner = os.path.join(into, entries[0])
+        if os.path.isfile(inner) and sniff(inner) in ("zip", "7z", "rar", "tar", "tar.zst"):
+            hold = os.path.join(os.path.dirname(os.path.abspath(into)),
+                                f".{os.path.basename(into)}.inner")
+            os.replace(inner, hold)             # out of the way while it is unpacked
+            try:
+                unpack(hold, into, depth + 1)
+            finally:
+                _unlink(hold)
+            return
     if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])):
         inner = os.path.join(into, entries[0])
         for e in os.listdir(inner):
@@ -701,6 +841,9 @@ def installs():
 
 def install(entry, log=say, cfg=None):
     cfg = cfg or config()
+    if not owned_games(entry):
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     stored = stored_versions(entry, cfg)
     if not stored:
         download(entry, log=log, cfg=cfg)
@@ -710,6 +853,9 @@ def install(entry, log=say, cfg=None):
     v, archive, _meta = stored[0]
     release = {"version": v["version"], "installationOverride": v.get("launcher") or {}}
     have = owned_games(entry)
+    if not have:
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     checks = check_setup(entry, have, release)
     if not setup_ready(checks):
         bad = [c for c in checks if not c["ok"]]
@@ -718,7 +864,8 @@ def install(entry, log=say, cfg=None):
     folder_name = launcher_of(entry, release).get("folderName") or entry["slug"]
     folder = os.path.join(PORTS, folder_name)
     record = installs().get(entry["slug"]) or {}
-    if record.get("version") == v["version"] and os.path.isdir(folder):
+    if record.get("version") == v["version"] and os.path.isdir(folder) and \
+            "saves" in record:
         log(f"{entry.get('name')} {v['version']} is already on this PC.")
         return folder
     os.makedirs(PORTS, exist_ok=True)
@@ -749,11 +896,20 @@ def install(entry, log=say, cfg=None):
         if not program:
             raise OSError("its folder holds no program to start")
         os.chmod(os.path.join(work, program), 0o755)
+        saves = launcher_of(entry, release).get("saves") or {}
+        if keeps_own_saves(saves) and not os.path.exists(os.path.join(work, PORTABLE)):
+            # The N64 Recompiled family keeps saves beside the program only
+            # with this file there; elsewhere they'd land in ~/.config, out of
+            # the save sync's sight.
+            open(os.path.join(work, PORTABLE), "w").close()
+            added_here = [PORTABLE]
+        else:
+            added_here = []
     except (OSError, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile) as e:
         shutil.rmtree(work, ignore_errors=True)
         raise OSError(f"could not set it up: {e}") from e
     os.chmod(work, 0o755)
-    added = [f for f in launcher_of(entry, release).get("filesToAdd") or []]
+    added = [f for f in launcher_of(entry, release).get("filesToAdd") or []] + added_here
     ours = {**shipped, **{rel: [0, 0] for rel in extra + added if not os.path.isabs(rel)}}
     previous = folder + ".previous"
     if os.path.isdir(folder):
@@ -767,7 +923,7 @@ def install(entry, log=say, cfg=None):
         "args": args, "env": env, "files": ours, "game_files": extra,
         "games": [g["id"] for g in have], "online": online(entry), "kinds": kinds(entry),
         "previous": record.get("version", ""),
-        "console": console_of(entry), "saves": launcher_of(entry, release).get("saves") or {},
+        "console": console_of(entry), "saves": saves,
         "at": int(time.time()), "started": False,
     }
     write_json(INSTALLED, all_installs)
@@ -846,9 +1002,23 @@ def proton():
     return max(found)[1], roots[0]
 
 
+PORTABLE = "portable.txt"
+
+
+def keeps_own_saves(saves):
+    """Saves the catalog doesn't place anywhere, or places in the port's own
+    folder: then the port is kept to its folder (portable.txt, SHIP_HOME)."""
+    places = (saves or {}).get("locations") or []
+    return all(p.get("root", "app") == "app" for p in places)
+
+
 def command(rec):
     exe = os.path.join(rec["folder"], rec["program"])
     env = dict(os.environ)
+    if rec.get("os") != "windows" and keeps_own_saves(rec.get("saves")):
+        # Harbour Masters' ports (2 Ship, Ship of Harkinian…) keep their data
+        # where SHIP_HOME says, else in ~/.local/share.
+        env["SHIP_HOME"] = rec["folder"]
     env.update(rec.get("env") or {})
     if rec.get("os") == "windows":
         prefix = os.path.join(STATE, "prefixes", rec["slug"])
@@ -877,6 +1047,14 @@ EMU_KEY = "port"
 SAVE_NOISE = ("*.log", "*.tmp", "*.lock", "*.bak", "*/logs/*", "*/cache/*", "*/Cache/*",
               "*/shadercache/*", "*/ShaderCache/*", "*/crashes/*")
 SETTINGS_FILES = ("*.json", "*.ini", "*.cfg", "*.toml", "*.txt", "*.yaml", "*.yml", "*.xml")
+WIN_FALLBACK = (("win-Roaming", "AppData/Roaming"), ("win-Local", "AppData/Local"),
+                ("win-LocalLow", "AppData/LocalLow"), ("win-Documents", "Documents"),
+                ("win-SavedGames", "Saved Games"))
+WIN_NOISE = ("win-Local/Temp/*", "win-Local/Microsoft/*", "win-Roaming/Microsoft/*",
+             "win-Local/D3DSCache/*", "win-Local/NVIDIA/*", "win-Local/AMD/*",
+             "win-Local/CrashDumps/*", "win-Local/mesa_shader_cache*", "win-Local/wine*",
+             "win-Documents/My */*", "*/shader*/*", "*/Shader*/*", "*.dxvk-cache",
+             "*/vkd3d-proton.cache*")
 WIN_ROOTS = {"data": "AppData/Roaming", "config": "AppData/Roaming",
              "localData": "AppData/Local", "documents": "Documents", "home": ""}
 
@@ -925,20 +1103,25 @@ def save_places(rec):
         places.append((label, os.path.join(base, *folder), pattern, loc["root"] == "app"))
     if not places:
         places.append(("app", rec["folder"], None, True))
+        if os_name == "windows":
+            # Its own Proton prefix: what it writes in the Windows user's
+            # folders there is its, as no other program runs in it.
+            user = root_dir("home", rec)
+            for label, sub in WIN_FALLBACK:
+                places.append((label, os.path.join(user, sub), None, False))
     return places
 
 
 def save_keys(keys, places, rec):
     """The keys (label/path) that are saves: not the port's own files, not noise."""
     ours = set(rec.get("files") or {})
-    fallback = len(places) == 1 and places[0][0] == "app" and not (
-        rec.get("saves") or {}).get("locations")
+    fallback = places[0][0] == "app" and not (rec.get("saves") or {}).get("locations")
     by_label = {p[0]: p for p in places}
     out = set()
     for key in keys:
         label, _, rel = key.partition("/")
         place = by_label.get(label)
-        if not place or any(fnmatch.fnmatch(key, n) for n in SAVE_NOISE):
+        if not place or any(fnmatch.fnmatch(key, n) for n in SAVE_NOISE + WIN_NOISE):
             continue
         _label, folder, pattern, in_app = place
         if pattern and ("/" in rel or not fnmatch.fnmatch(rel, pattern)):
@@ -1076,28 +1259,32 @@ def play(slug, player=None, choice="continue", log=say):
 
 
 def sync(quiet=False):
+    """Newer builds of the ports set up on this PC, never a port nobody
+    chose: a port is only made from a game when its player picks it."""
     cfg = config()
     log = (lambda *a: None) if quiet else say
-    if not is_on(cfg, "DECOMPS_AUTO_DOWNLOAD"):
-        log("Automatic downloads are off (DECOMPS_AUTO_DOWNLOAD).")
+    if not is_on(cfg, "DECOMPS_AUTO_UPDATE"):
+        log("Updates are off (DECOMPS_AUTO_UPDATE).")
+        return 0
+    mine = installs()
+    if not mine:
+        log("No ports are set up on this PC.")
         return 0
     items = catalog(refresh=True)
     failed = 0
-    for entry, _games in owned_ports(items):
-        if not pick_asset_ok(entry):
+    for slug, rec in mine.items():
+        entry = find(slug, items)
+        if not entry:
             continue
         try:
+            build = build_for(entry)
+            if build.get("none") or build.get("version") == rec.get("version"):
+                continue
             download(entry, log=log, cfg=cfg)
+            install(entry, log=log, cfg=cfg)
         except OSError as e:
             failed += 1
-            warn(f"{entry['slug']}: {e}")
-            continue
-        rec = installs().get(entry["slug"])
-        if rec and is_on(cfg, "DECOMPS_AUTO_UPDATE"):
-            try:
-                install(entry, log=log, cfg=cfg)
-            except OSError as e:
-                warn(f"{entry['slug']}: {e}")
+            warn(f"{slug}: {e}")
     return 1 if failed else 0
 
 
@@ -1131,6 +1318,7 @@ def main(argv):
         if cmd == "list":
             items = catalog()
             games = library()
+            builds = read_json(BUILDS, {})
             rows = []
             kind = args[args.index("--kind") + 1] if "--kind" in args[:-1] else ""
             tag = args[args.index("--tag") + 1].lower() if "--tag" in args[:-1] else ""
@@ -1144,7 +1332,7 @@ def main(argv):
                     continue
                 if tag and tag not in tags(e):
                     continue
-                rows.append(summary(e, have))
+                rows.append({**summary(e, have), "build": builds.get(e["slug"])})
             if as_json:
                 print(json.dumps(rows))
             else:
@@ -1163,6 +1351,14 @@ def main(argv):
                 print(json.dumps(s))
             else:
                 for k, v in s.items():
+                    say(f"{k:12} {v}")
+            return 0
+        if cmd == "info" and pos:
+            out = info(find(pos[0]))
+            if as_json:
+                print(json.dumps(out))
+            else:
+                for k, v in out.items():
                     say(f"{k:12} {v}")
             return 0
         if cmd == "check" and pos:

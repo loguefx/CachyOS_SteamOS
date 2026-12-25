@@ -211,14 +211,17 @@ through the NAS; Steam's Game Mode stays as it is. See
 Optional parts you can add when installing (`./install.sh` asks) or any time
 later in **Cachy Console → Expansions**:
 
-- **Decomps & PC ports**: native PC versions of the console games on your NAS
-  (decompilations, recompilations and ports), matched to your games, kept up
-  to date, and started from the Game Library's **PC Ports** list. Works with
-  Quiver Launcher's catalog; only builds it verified are used, each checked
-  against its pinned checksum. You bring the games: no game files are ever
-  downloaded, and when a port needs one exact dump, your file is checked
-  against it first. Each installed port gets its own tile in Steam, and its
-  saves sync to the NAS per player like every other game's.
+- **Decomps & PC ports**: play a game from your NAS as a native PC port
+  (decompilations, recompilations and remakes). On a game's page, **Play as a
+  PC port** asks how you want to play (on your own, co-op on this PC, or
+  online with friends) and offers the best port for it. Nothing is set up
+  until you pick one: the port is made from your own copy of the game, which
+  is checked first when the port needs one exact version, and only the
+  ports you set up are kept up to date. Works with Quiver Launcher's
+  catalog; only builds it verified are used, each checked against its pinned
+  checksum, and no game files are ever downloaded. Each port you set up gets
+  its own tile in Steam, and its saves sync to the NAS per player like every
+  other game's. **PC Ports** in the sidebar lists them all, by game.
 
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,
