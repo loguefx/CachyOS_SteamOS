@@ -269,6 +269,8 @@ def test_decomps():
     check("a port is never set up with the wrong dump", r.returncode, 1)
 
     r = decomps("play", "fake-kart")
+    if r.returncode:
+        print(r.stdout, r.stderr)
     check("it plays", (r.returncode, os.path.isfile(os.path.join(ROOT, "played"))), (0, True))
 
     # A save the port wrote, then a new version: the save comes along.
@@ -302,7 +304,96 @@ def test_decomps():
     check("automatic downloads can be turned off", (r.returncode, "off" in r.stdout), (0, True))
 
 
-for test in (test_add_from_checkout, test_add_from_github, test_decomps):
+SAVES = os.path.join(NAS, "saves")
+SAVE_PROGRAM = (b"#!/bin/sh\nmkdir -p \"$XDG_DATA_HOME/SaveKart\" saves\n"
+                b"printf x >> \"$XDG_DATA_HOME/SaveKart/slot1.sav\"\n"
+                b"printf y >> saves/a.sav\necho '{}' > general.json\nexit 0\n")
+
+
+def real(*args):
+    """The expansion with the real Game Library, in the throwaway home."""
+    return run([DECOMPS, *args], CACHY_DECOMPS_API=URL,
+               CACHY_GAMES_TOOL=os.path.join(REPO, "bin", "cachy-console-games"),
+               CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="", CACHY_DECOMPS_TOOL="")
+
+
+def test_port_saves():
+    print("a port's saves go to the NAS like every other game's")
+    os.makedirs(os.path.join(ROOT, "config", "cachy-console"), exist_ok=True)
+    with open(os.path.join(ROOT, "config", "cachy-console", "config"), "w") as fh:
+        fh.write(f"GAMES_LIBRARY={GAMES}\nGAMES_SAVES={SAVES}\nEMUDECK=off\n")
+    os.makedirs(SAVES, exist_ok=True)
+    state_dir = os.path.join(ROOT, "state", "cachy-console", "games")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "library.json"), "w") as fh:
+        json.dump({"games": [{"id": "k1", "system": "n64", "title": "Fake Kart",
+                              "stem": "Fake Kart (USA)", "root": GAMES,
+                              "rel": "n64/Fake Kart (USA).z64", "folder": False,
+                              "files": [], "launch": "Fake Kart (USA).z64",
+                              "size": len(ROM)}]}, fh)
+    kart = port("save-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "SaveKart")
+    kart["launcher"]["saves"] = {"locations": [{"root": "data", "path": "SaveKart/*.sav"}]}
+    plain = port("plain-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "PlainKart")
+    ROUTES["/apps"] = {"items": [kart, plain], "isDone": True, "nextCursor": None}
+    release("save-kart", "v1", SAVE_PROGRAM)
+    release("plain-kart", "v1", SAVE_PROGRAM)
+    r = real("install", "save-kart")
+    check("installed with the real library", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+        return
+    nas_dir = os.path.join(SAVES, "n64", "SaveKart")
+    nas_file = os.path.join(nas_dir, "Alex", "port", "data-SaveKart", "slot1.sav")
+    local = os.path.join(ROOT, "data", "SaveKart", "slot1.sav")
+
+    r = real("play", "save-kart", "--player", "Alex")
+    check("played", r.returncode, 0)
+    check("the save is on the NAS, in Alex's folder for the port",
+          open(nas_file).read() if os.path.isfile(nas_file) else None, "x")
+    rec = json.load(open(os.path.join(nas_dir, "Alex", "save.json")))
+    check("with a version, like every save", (rec["version"], rec["emulator"]), (1, "port"))
+    check("only where the catalog says saves are (not its settings)",
+          rec["files"], ["data-SaveKart/slot1.sav"])
+
+    # Another device played on: the NAS is newer, so its save comes in first.
+    with open(nas_file, "w") as fh:
+        fh.write("OTHER")
+    rec.update(version=2, base=1, hash="other")
+    with open(os.path.join(nas_dir, "Alex", "save.json"), "w") as fh:
+        json.dump(rec, fh)
+    real("play", "save-kart", "--player", "Alex")
+    check("a newer save from another device is played on", open(nas_file).read(), "OTHERx")
+
+    real("play", "save-kart", "--player", "Bea")
+    bea = os.path.join(nas_dir, "Bea", "port", "data-SaveKart", "slot1.sav")
+    check("another player starts their own save", open(bea).read() if os.path.isfile(bea)
+          else None, "x")
+    check("and Alex's is untouched", open(nas_file).read(), "OTHERx")
+
+    # The NAS refuses writes: the save waits on this PC, then goes.
+    os.chmod(os.path.join(nas_dir, "Alex", "port", "data-SaveKart"), 0o500)
+    try:
+        r = real("play", "save-kart", "--player", "Alex")
+        check("a save that can't reach the NAS waits", ("until the NAS answers" in r.stderr,
+                                                        open(nas_file).read()),
+              (True, "OTHERx"))
+    finally:
+        os.chmod(os.path.join(nas_dir, "Alex", "port", "data-SaveKart"), 0o755)
+    check("Alex's save is back on this PC for the next go", open(local).read(), "OTHERxx")
+    r = real("push-pending")
+    check("and is sent once the NAS answers", (r.returncode, open(nas_file).read()),
+          (0, "OTHERxx"))
+    hist = os.path.join(nas_dir, "Alex", "history")
+    check("what it replaced is in the history", os.path.isdir(hist), True)
+
+    real("install", "plain-kart")
+    real("play", "plain-kart", "--player", "Alex")
+    plain_rec = json.load(open(os.path.join(SAVES, "n64", "PlainKart", "Alex", "save.json")))
+    check("a port the catalog says nothing about: what it made in its folder, "
+          "not its settings", plain_rec["files"], ["app/saves/a.sav"])
+
+
+for test in (test_add_from_checkout, test_add_from_github, test_decomps, test_port_saves):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

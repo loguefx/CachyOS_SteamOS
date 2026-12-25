@@ -3090,8 +3090,12 @@ def push_pending(cfg=None, log=say):
     state = load_state()
     games = read_library()
     code = 0
+    ports = False
     for gid, rec in state["games"].items():
         if not rec.get("pending") or not rec.get("owner"):
+            continue
+        if gid.startswith("port-"):
+            ports = True            # the expansion knows where a port keeps them
             continue
         game = find_game(gid, games)
         if not game:
@@ -3102,6 +3106,13 @@ def push_pending(cfg=None, log=say):
                        cfg, log)
         except OSError as exc:
             warn(f"{game['title']}: saves still not sent ({exc})")
+            code = 1
+    tool = decomps_tool() if ports else ""
+    if tool:
+        try:
+            if subprocess.run([tool, "push-pending", "--quiet"], timeout=600).returncode:
+                code = 1
+        except (OSError, subprocess.TimeoutExpired):
             code = 1
     return code
 
@@ -9315,6 +9326,12 @@ def game_emulator(game, parsers=None):
     return emulator_key(launcher_path(parser["exe"])) if parser else None
 
 
+def port_game(folder, system, title):
+    """A PC port as a game of its own in the saves: <saves>/<console>/<folder>/."""
+    return {"id": f"port-{folder}", "system": system, "stem": folder, "title": title,
+            "rel": "", "port": True}
+
+
 def decomps_tool():
     """The Decomps & PC ports expansion's program, when it is added."""
     if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
@@ -9638,7 +9655,8 @@ def ui_classes():
             here = state["games"].get(game["id"], {}).get("owner")
             self.page("Who's playing?",
                       f"{game['title']}  ·  {DISPLAY.get(game['system'], game['system'])}",
-                      "Ⓐ choose    Ⓑ back", mode_game=game, art=self.small_cover(game))
+                      "Ⓐ choose    Ⓑ back", mode_game=None if game.get("port") else game,
+                      art=None if game.get("port") else self.small_cover(game))
 
             def about(p):
                 try:
@@ -11423,12 +11441,28 @@ def ui_classes():
                                  back)
                 self.busy(title, sub, work, done)
 
-            def play():
-                def work():
-                    return subprocess.run([tool, "play", r["slug"]]).returncode
+            pgame = port_game(os.path.basename(inst["folder"]) if inst else "",
+                              next((g["system"] for gid in r.get("owned") or []
+                                    for g in [find_game(gid, self.games)] if g),
+                                   r.get("console", "")),
+                              f"{r['name']} ({r['project']})")
 
-                self.busy(f"Playing {r['name']}", "Close the game to come back here.", work,
-                          lambda code: back())
+            def play():
+                self.ask_player(pgame, chose, lambda: self.port_page(r))
+
+            def chose(player):
+                if save_conflicts(player, pgame):
+                    return self.ask_conflict(pgame, player, lambda: start(player),
+                                             lambda: self.port_page(r))
+                start(player)
+
+            def start(player):
+                def work():
+                    return subprocess.run([tool, "play", r["slug"], "--player",
+                                           player]).returncode
+
+                self.busy(f"Playing {r['name']}", f"{player}'s save comes from the NAS and "
+                          "goes back there when you close the game.", work, lambda code: back())
 
             items = []
             if inst:
