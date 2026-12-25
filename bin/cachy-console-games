@@ -9251,12 +9251,37 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
 .panel-row-title { font-size: 17px; color: #ffffff; }
 .panel-row-sub { font-size: 14px; color: #9aa4b2; }
 .panel-list row:selected .panel-row-sub { color: #ffffff; }
-.online-list row.online-emu { background-color: transparent; padding: 18px 6px 4px 6px;
-                              margin: 0; }
-.online-emu label { font-size: 15px; font-weight: bold; color: #58a6ff; letter-spacing: 2px; }
-.online-list row.online-game { background-color: transparent; padding: 8px 6px 2px 6px;
-                               margin: 0; }
-.online-game label { font-size: 22px; font-weight: bold; color: #ffffff; }
+.online-list row.oc { background-color: #10151c; margin: 0; border-radius: 0;
+                     padding: 4px 26px; }
+.online-list row.oc-top { border-radius: 18px 18px 0 0; margin-top: 22px;
+                          padding: 22px 28px 14px 28px; border-bottom: 1px solid #222a35; }
+.online-list row.oc-top:first-child { margin-top: 4px; }
+.online-list row.oc-bottom { border-radius: 0 0 18px 18px; padding: 8px; }
+.online-list row.oc-dolphin { border-left: 5px solid #58a6ff; }
+.online-list row.oc-eden { border-left: 5px solid #bc8cff; }
+.online-list row.oc-ports { border-left: 5px solid #3fb950; }
+.oc-emu { font-size: 28px; font-weight: bold; color: #ffffff; }
+.oc-dolphin .oc-emu { color: #79c0ff; }
+.oc-eden .oc-emu { color: #d2a8ff; }
+.oc-ports .oc-emu { color: #56d364; }
+.oc-emu-sub { font-size: 16px; color: #8b949e; }
+.online-list row.oc-game { padding: 18px 28px 6px 28px; }
+.online-list row.oc-game-next { border-top: 1px solid #1c232d; padding-top: 26px; }
+.oc-game-title { font-size: 21px; font-weight: bold; color: #e6edf3; }
+.oc-game-count { font-size: 15px; color: #8b949e; }
+.online-list row.oc-item { padding: 4px 28px 4px 44px; }
+.online-list row.oc-item:selected, .online-list row.oc-item:focus { background-color: #10151c; }
+.oc-tile { background-color: #19202a; border-radius: 12px; padding: 12px 18px; }
+.online-list row.oc-item:selected .oc-tile, .online-list row.oc-item:focus .oc-tile {
+    background-color: #1f6feb; }
+.oc-name { font-size: 21px; color: #ffffff; }
+.oc-facts { font-size: 15px; color: #9aa4b2; }
+row:selected .oc-facts, row:focus .oc-facts { color: #e6edf3; }
+.oc-pill { font-size: 14px; font-weight: bold; padding: 5px 14px; border-radius: 999px; }
+.oc-pill-go { background-color: #238636; color: #ffffff; }
+.oc-pill-own { background-color: #30363d; color: #e6edf3; }
+.oc-pill-off { background-color: transparent; color: #8b949e; border: 1px solid #30363d; }
+.online-closed .oc-name { color: #8b949e; }
 .online-closed .choice { color: #8b949e; }
 button.hint-button { padding: 2px 10px; min-height: 0; border-radius: 8px;
                      background-image: none; box-shadow: none; border: none; }
@@ -12002,12 +12027,13 @@ def ui_classes():
             self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.list.connect("row-activated", lambda lb, row: row.callback())
             for emu in data["listing"]:
-                self.online_header(emu["title"], "online-emu")
-                for grp in emu["groups"]:
+                self.online_emu_header(emu)
+                for n, grp in enumerate(emu["groups"]):
                     if emu["emu"] != "ports":
-                        self.online_header(grp["title"], "online-game")
+                        self.online_game_header(emu, grp, first=n == 0)
                     for r in grp["rows"]:
                         self.online_row(emu, grp, r)
+                self.online_card_end(emu)
             scroll.add(self.list)
             self.list.set_focus_vadjustment(scroll.get_vadjustment())
             self.box.pack_start(scroll, True, True, 0)
@@ -12020,15 +12046,50 @@ def ui_classes():
                 self.list.select_row(first)
                 first.grab_focus()
 
-        def online_header(self, text, css):
+        def online_fixed_row(self, *css):
+            """A row the selection skips: a card's heading, a game's name."""
             row = Gtk.ListBoxRow()
             row.set_selectable(False)
             row.set_activatable(False)
             row.set_can_focus(False)
             row.callback = lambda: None
-            row.get_style_context().add_class(css)
-            row.add(Gtk.Label(label=text, xalign=0))
+            for c in ("oc", *css):
+                row.get_style_context().add_class(c)
             self.list.add(row)
+            return row
+
+        def online_emu_header(self, emu):
+            name, _, systems = emu["title"].partition("  ·  ")
+            games = emu["groups"]
+            open_ = sum(r["kind"] in ("lobby", "room") and r.get("ok", True)
+                        for grp in games for r in grp["rows"])
+            row = self.online_fixed_row("oc-top", f"oc-{emu['emu']}")
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            self.label(name, "oc-emu", box, wrap=False)
+            facts = [systems] if systems else []
+            facts.append(f"{len(games)} game{'s' if len(games) != 1 else ''}")
+            if emu["emu"] != "ports":
+                facts.append(f"{open_} open to join" if open_ else "no open lobbies right now")
+            self.label("  ·  ".join(facts), "oc-emu-sub", box, wrap=False)
+            row.add(box)
+
+        def online_game_header(self, emu, grp, first=False):
+            lobbies = [r for r in grp["rows"] if r["kind"] in ("lobby", "room")]
+            row = self.online_fixed_row("oc-game", f"oc-{emu['emu']}",
+                                        "oc-game-first" if first else "oc-game-next")
+            line = Gtk.Box(spacing=16)
+            self.label(grp["title"], "oc-game-title", line, wrap=False)
+            noun = "room" if emu["emu"] == "eden" else "lobby"
+            n = len(lobbies)
+            plural = "rooms" if noun == "room" else "lobbies"
+            count = Gtk.Label(label=f"{n} {noun if n == 1 else plural}" if n else "On this PC")
+            count.get_style_context().add_class("oc-game-count")
+            line.pack_end(count, False, False, 0)
+            row.add(line)
+
+        def online_card_end(self, emu):
+            row = self.online_fixed_row("oc-bottom", f"oc-{emu['emu']}")
+            row.add(Gtk.Box())
 
         def online_row(self, emu, grp, r):
             g = grp["game"]
@@ -12064,14 +12125,30 @@ def ui_classes():
                 facts = ["Host or join inside the game",
                          "Linux" if p.get("os") != "windows" else "Windows (Proton)"]
                 callback = lambda: self.port_play(port_row(p), self.show_grid)
+            closed = kind in ("lobby", "room") and not r.get("ok", True)
+            tag = ("Locked" if closed and "password" in r.get("why", "") else
+                   "Can't join" if closed else
+                   "Join" if kind in ("lobby", "room") else
+                   "Host" if kind == "host" else "Play" if kind == "port" else "Open")
             row = Gtk.ListBoxRow()
             row.callback = callback
-            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            self.label(title, "choice", box, wrap=False)
-            self.label("  ·  ".join(x for x in facts if x), "detail", box, wrap=False)
-            if kind in ("lobby", "room") and not r.get("ok", True):
-                row.get_style_context().add_class("online-closed")
-            row.add(box)
+            for c in ("oc", "oc-item", f"oc-{emu['emu']}"):
+                row.get_style_context().add_class(c)
+            tile = Gtk.Box(spacing=18)
+            tile.get_style_context().add_class("oc-tile")
+            if closed:
+                tile.get_style_context().add_class("online-closed")
+            words = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.label(title.replace("🔒 ", ""), "oc-name", words, wrap=False)
+            self.label("  ·  ".join(x for x in facts if x), "oc-facts", words, wrap=False)
+            tile.pack_start(words, True, True, 0)
+            pill = Gtk.Label(label=tag)
+            pill.set_valign(Gtk.Align.CENTER)
+            pill.get_style_context().add_class("oc-pill")
+            pill.get_style_context().add_class(
+                "oc-pill-off" if closed else "oc-pill-go" if tag == "Join" else "oc-pill-own")
+            tile.pack_end(pill, False, False, 0)
+            row.add(tile)
             self.list.add(row)
 
         def refresh_online(self):
