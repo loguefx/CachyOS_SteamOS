@@ -9457,11 +9457,28 @@ def game_codes(games):
     return out
 
 
+def lobby_players(row):
+    return (row.get("lobby") or row.get("room") or {}).get("players", 0)
+
+
+def by_players(groups, kind):
+    """Most populated first: in each game its lobbies by how many are in them
+    (host and open-rooms rows after), and the games by everyone in their
+    lobbies together; a game with none comes last, by title."""
+    out = []
+    for grp in groups:
+        grp["rows"].sort(key=lambda r: (r["kind"] != kind, -lobby_players(r)))
+        out.append(grp)
+    return sorted(out, key=lambda x: (
+        -sum(lobby_players(r) for r in x["rows"] if r["kind"] == kind),
+        -sum(r["kind"] == kind for r in x["rows"]), x["game"]["title"]))
+
+
 def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=None,
                    version=""):
     """[{"emu", "title", "groups": [{"game", "title", "rows": [...]}]}], each
-    emulator's games with something to play online: open lobbies first, then
-    the games on this PC (to host, or open the rooms)."""
+    emulator's games with something to play online, the most populated
+    lobbies first, then the games on this PC (to host, or open the rooms)."""
     codes = codes or {}
     by_code = {}
     for g in games:
@@ -9486,8 +9503,7 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
             groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append({"kind": "host"})
     if groups:
         out.append({"emu": "dolphin", "title": "Dolphin NetPlay  ·  GameCube and Wii",
-                    "groups": sorted(groups.values(), key=lambda x: (
-                        -sum(r["kind"] == "lobby" for r in x["rows"]), x["game"]["title"]))})
+                    "groups": by_players(groups.values(), "lobby")})
 
     groups = {}
     switch = [g for g in games if g["system"] == "switch"]
@@ -9504,8 +9520,7 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
                 {"kind": "eden"})
     if groups:
         out.append({"emu": "eden", "title": "Eden rooms  ·  Nintendo Switch",
-                    "groups": sorted(groups.values(), key=lambda x: (
-                        -sum(r["kind"] == "room" for r in x["rows"]), x["game"]["title"]))})
+                    "groups": by_players(groups.values(), "room")})
 
     rows = [p for p in ports if p.get("online")]
     if rows:
@@ -11450,7 +11465,7 @@ def ui_classes():
             sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
                    if name == "On this PC" else
                    f"{len(items)} native PC versions of games you own" if name == "PC Ports"
-                   else "Open lobbies for your games, by emulator" if name == "Online"
+                   else "Open lobbies for your games, by emulator, busiest first" if name == "Online"
                    else "How far you are in each game" if name == "Achievements"
                    else
                    f"{len(items)} on your NAS" if name not in NOT_GAME_TABS else "")

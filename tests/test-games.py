@@ -3339,6 +3339,14 @@ def test_online_lobbies():
     check("Dolphin: a game with lobbies first, then one you can host; not a game you lack",
           [x["title"] for x in dol], ["Mario Kart Wii", "Wind Waker"])
     mk = {r["lobby"]["name"]: r for r in dol[0]["rows"]}
+    check("in a game, the fullest lobby first", [r["lobby"]["name"] for r in dol[0]["rows"]
+                                                 if r["kind"] == "lobby"], ["Lin", "Kai", "Old"])
+    busy = g.online_listing(games, set(), (), [
+        {**dolphin[0], "id": "GZLE01", "players": 1},
+        {**dolphin[0], "id": "G8ME01", "players": 3},
+        {**dolphin[0], "id": "GZLE01", "players": 1}], [], codes, "2609b")
+    check("games by everyone in their lobbies: 3 in one beats 1 + 1 in two",
+          [x["title"] for x in busy[0]["groups"]], ["Paper Mario", "Wind Waker"])
     check("open lobby joinable; a password or another Dolphin version said",
           (mk["Kai"]["ok"], mk["Lin"]["why"], mk["Old"]["why"]),
           (True, "needs a password from the host", "needs Dolphin 2603 (you have 2609b)"))
