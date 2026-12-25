@@ -31,12 +31,12 @@ post_upgrade() {
     echo "  Restart the user services so they pick up the new files:"
     echo
     echo "    systemctl --user daemon-reload"
-    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service cachy-console-pocket.service cachy-console-saves.service"
+    echo "    systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service cachy-console-pocket.service cachy-console-saves.service cachy-console-achievements.service"
     echo
     echo "  The Game Library's save sync and emulator updates are services of their own,"
     echo "  new in this package. Switch them on once:"
     echo
-    echo "    systemctl --user enable --now cachy-console-saves.service cachy-console-games-sync.timer cachy-console-emulators.timer"
+    echo "    systemctl --user enable --now cachy-console-saves.service cachy-console-games-sync.timer cachy-console-emulators.timer cachy-console-achievements.service"
     echo
     echo "  On Plasma, console mode now runs gamescope's Wayland backend (BACKEND=auto)"
     echo "  and can follow the TV's HDR setting. A config written before has HDR=off;"

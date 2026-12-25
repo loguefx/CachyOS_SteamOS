@@ -1,0 +1,21 @@
+[Unit]
+Description=Show a popup for each RetroAchievements unlock, whichever way a game was started
+Documentation=https://github.com/loguefx/CachyOS_SteamOS
+# The popups need the desktop session (or console mode's display).
+PartOf=graphical-session.target
+After=graphical-session.target
+StartLimitIntervalSec=5min
+StartLimitBurst=10
+
+[Service]
+Type=simple
+# Asleep but for a look every few seconds at which programs run; only while an
+# emulator that earns achievements is open (and RetroAchievements is on in
+# Settings) does it ask RetroAchievements for new unlocks.
+ExecStart=%h/.local/bin/cachy-console-achievements watch-emulators
+Restart=on-failure
+RestartSec=10
+Nice=10
+
+[Install]
+WantedBy=graphical-session.target

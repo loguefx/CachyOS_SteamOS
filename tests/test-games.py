@@ -2401,6 +2401,43 @@ def test_players_plugged():
         g.ctl.CONFIG_HOME = real
 
 
+def test_achievement_details():
+    print("achievements: Start opens a game's menu; one achievement's details")
+    check("Start is its own button, not A", g.BUTTONS[0x13b], "start")
+    tz = os.environ.get("TZ")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    check("RetroAchievements' UTC time as this PC's", g.ra_when("2024-05-01 18:02:11"),
+          "May 1 2024, 6:02 PM")
+    os.environ["TZ"] = "America/Los_Angeles"
+    time.tzset()
+    check("  in another time zone, that zone's time", g.ra_when("2024-05-01 18:02:11"),
+          "May 1 2024, 11:02 AM")
+    os.environ["TZ"] = "UTC"
+    time.tzset()
+    check("  unreadable: shown as it is", g.ra_when("soon"), "soon")
+    game = {"NumDistinctPlayers": 2000}
+    a = {"Title": "Sky High", "Description": "Reach the top", "Points": 10, "TrueRatio": 25,
+         "type": "progression", "DateEarnedHardcore": "2024-05-01 18:02:11",
+         "NumAwarded": 500, "NumAwardedHardcore": 100, "Author": "Someone"}
+    facts = [t for t, _ in g.achievement_facts(a, game)]
+    check("details: title, what it asks, points and RetroPoints",
+          facts[:3], ["Sky High", "Reach the top",
+                      "10 points  ·  worth 25 in RetroPoints (rarer = more)"])
+    check("  its kind, when (hardcore), how rare, who made it", facts[3:],
+          ["Progression: part of finishing the game",
+           "Unlocked in hardcore May 1 2024, 6:02 PM",
+           "Unlocked by 25.0% of 2,000 players  ·  5.0% in hardcore", "Made by Someone"])
+    locked = [t for t, _ in g.achievement_facts({"Title": "X", "Points": 1}, {})]
+    check("  locked, nothing known: says so, no made-up numbers",
+          locked, ["X", "", "1 point", "Not unlocked yet"])
+    if tz is None:
+        os.environ.pop("TZ", None)
+    else:
+        os.environ["TZ"] = tz
+    time.tzset()
+
+
 def test_controllers_matched():
     print("controllers: an emulator set for a controller that isn't there gets the one that is")
     vpad = lambda crc: {"name": "Steam Virtual Gamepad",
@@ -3066,7 +3103,8 @@ def test_library_screen_and_achievements():
     gm = seen.get("game page", [])
     check("a game's achievements, unlocked first, with the date",
           (gm.index("First Steps") < gm.index("Boss Down") if "First Steps" in gm else None,
-           "Unlocked 2026-12-19" in gm, any("1 of 2 unlocked" in t for t in gm)),
+           any(t.startswith("Unlocked Dec 19 2026") for t in gm),
+           any("1 of 2 unlocked" in t for t in gm)),
           (True, True, True))
     check("Ⓑ back to the list", seen.get("back"), True)
 
@@ -3320,7 +3358,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

@@ -2808,7 +2808,8 @@ def setup():
 # What first-run switches on: the services, and the timers that start the rest.
 USER_UNITS = ("cachy-console-watch.service", "cachy-console-audio.service",
               "cachy-console-pocket.service", "cachy-console-saves.service",
-              "cachy-console-games-sync.timer", "cachy-console-emulators.timer")
+              "cachy-console-games-sync.timer", "cachy-console-emulators.timer",
+              "cachy-console-achievements.service")
 
 
 def retire_home_install():

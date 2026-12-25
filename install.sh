@@ -216,21 +216,26 @@ if (( GAMES_ONLY )); then
         [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
         new_emus=0
         [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
+        new_ach=0
+        [[ -e "$UNIT_DIR/cachy-console-achievements.service" ]] || new_ach=1
         for unit in cachy-console-pocket.service cachy-console-games-sync.service \
                     cachy-console-games-sync.timer cachy-console-saves.service \
-                    cachy-console-emulators.service cachy-console-emulators.timer; do
+                    cachy-console-emulators.service cachy-console-emulators.timer \
+                    cachy-console-achievements.service; do
             install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
             printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
         done
         systemctl --user daemon-reload
         if (( UPDATING )); then
-            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service
+            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service \
+                cachy-console-achievements.service
             (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
             (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
+            (( new_ach )) && systemctl --user enable --now cachy-console-achievements.service
         else
             systemctl --user enable --now cachy-console-pocket.service \
                 cachy-console-games-sync.timer cachy-console-saves.service \
-                cachy-console-emulators.timer
+                cachy-console-emulators.timer cachy-console-achievements.service
             say "  enabled: an Analogue Pocket card is synced when it goes in, each save"
             say "           goes to the NAS once the game wrote it, and saves that could"
             say "           not reach the NAS are sent every few minutes."
@@ -432,8 +437,10 @@ if (( WITH_SERVICES )); then
     [[ -e "$UNIT_DIR/cachy-console-pocket.service" ]] || new_pocket=1
     new_saves=0
     [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+    new_ach=0
+    [[ -e "$UNIT_DIR/cachy-console-achievements.service" ]] || new_ach=1
     for unit in cachy-console-watch cachy-console-audio cachy-console-pocket \
-                cachy-console-saves; do
+                cachy-console-saves cachy-console-achievements; do
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
@@ -451,8 +458,10 @@ if (( WITH_SERVICES )); then
         # An update keeps whatever was chosen: a service someone switched off
         # stays off. Running ones are restarted onto the new code.
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
-            cachy-console-pocket.service cachy-console-saves.service
+            cachy-console-pocket.service cachy-console-saves.service \
+            cachy-console-achievements.service
         (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
+        (( new_ach )) && systemctl --user enable --now cachy-console-achievements.service
         (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
         (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
         (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
@@ -464,6 +473,7 @@ if (( WITH_SERVICES )); then
         systemctl --user enable --now cachy-console-saves.service
         systemctl --user enable --now cachy-console-games-sync.timer
         systemctl --user enable --now cachy-console-emulators.timer
+        systemctl --user enable --now cachy-console-achievements.service
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi

@@ -162,6 +162,49 @@ def is_on(value, default=False):
 RA_EMULATORS = ("retroarch", "dolphin", "pcsx2", "ppsspp", "duckstation")
 
 
+def ra_when(text):
+    """RetroAchievements' time (UTC, "2024-05-01 18:02:11") as this PC's local
+    date and time; the text as it is if it can't be read."""
+    import calendar as _cal
+    try:
+        t = _cal.timegm(time.strptime(text[:19], "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return (text or "")[:16]
+    return time.strftime("%b %-d %Y, %-I:%M %p", time.localtime(t))
+
+
+ACH_KINDS = {"progression": "Progression: part of finishing the game",
+             "win_condition": "Win condition: beating the game",
+             "missable": "Missable: can be passed by for good"}
+
+
+def achievement_facts(a, game):
+    """[(text, style)] for one achievement's details page."""
+    out = [(a.get("Title", ""), "game-title"), (a.get("Description", ""), "saves")]
+    pts = int(a.get("Points") or 0)
+    ratio = int(a.get("TrueRatio") or 0)
+    out.append((f"{pts} point{'s' if pts != 1 else ''}" +
+                (f"  ·  worth {ratio} in RetroPoints (rarer = more)" if ratio else ""), "facts"))
+    if ACH_KINDS.get(a.get("type") or ""):
+        out.append((ACH_KINDS[a["type"]], "facts"))
+    hard, soft = a.get("DateEarnedHardcore"), a.get("DateEarned")
+    if hard:
+        out.append((f"Unlocked in hardcore {ra_when(hard)}", "save-yes"))
+    elif soft:
+        out.append((f"Unlocked {ra_when(soft)}", "save-yes"))
+    else:
+        out.append(("Not unlocked yet", "ach-locked"))
+    players = int(game.get("NumDistinctPlayers") or game.get("NumDistinctPlayersCasual") or 0)
+    if players:
+        got = int(a.get("NumAwarded") or 0)
+        hc = int(a.get("NumAwardedHardcore") or 0)
+        out.append((f"Unlocked by {100 * got / players:.1f}% of {players:,} players"
+                    f"  ·  {100 * hc / players:.1f}% in hardcore", "detail"))
+    if a.get("Author"):
+        out.append((f"Made by {a['Author']}", "detail"))
+    return out
+
+
 def achievements_on(cfg=None):
     """RetroAchievements switched on in Settings, with an account that works."""
     cfg = config() if cfg is None else cfg
@@ -8313,7 +8356,7 @@ def cmd_nas_remove(args):
 # a non-Steam game a gamepad, not a keyboard, so GTK alone would never see a
 # press. Positional, like Steam's own: the bottom face button confirms.
 EV_KEY, EV_ABS = 0x01, 0x03
-BUTTONS = {0x130: "a", 0x131: "b", 0x133: "y", 0x134: "y", 0x13b: "a",
+BUTTONS = {0x130: "a", 0x131: "b", 0x133: "y", 0x134: "y", 0x13b: "start",
            0x136: "lb", 0x137: "rb", 0x13a: "select",
            0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right"}
 ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y = 0x00, 0x01, 0x10, 0x11
@@ -8791,6 +8834,11 @@ def ui_classes():
                     self.list.select_row(nxt)
                     nxt.grab_focus()
                 return False
+            if action == "start" and "start" not in self.handlers:
+                action = "a"            # Start confirms wherever it has no job of its own
+                if self.entry is not None:
+                    self.entry.activate()
+                    return False
             handler = self.handlers.get(action)
             if handler:
                 handler()
@@ -8807,7 +8855,8 @@ def ui_classes():
             action = {"Escape": "b", "BackSpace": "b", "y": "y", "Y": "y",
                       "Up": "up", "Down": "down", "Left": "left", "Right": "right",
                       "Page_Up": "lb", "Page_Down": "rb", "q": "lb", "e": "rb",
-                      "Return": "a", "KP_Enter": "a", "space": "a"}.get(name)
+                      "Return": "a", "KP_Enter": "a", "space": "a", "Menu": "start",
+                      "m": "start"}.get(name)
             if action:
                 self.on_action(action)
                 return True
@@ -9874,10 +9923,10 @@ def ui_classes():
                        f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
             head.pack_start(who, True, True, 0)
             inner.pack_start(head, False, False, 0)
-            if not (prof.get("emulators") or {}).get("retroarch"):
-                self.label("Your emulators aren't earning achievements yet: sign in once in "
-                           "RetroArch (Settings → Achievements). Cachy Console then signs in "
-                           "Dolphin, PCSX2 and PPSSPP for you.", "ach-note", inner)
+            signed = (prof.get("emulators") or {}).get("retroarch")
+            if not signed:
+                self.label("Your emulators aren't earning achievements yet: they need your "
+                           "RetroAchievements password once.", "ach-note", inner)
             if not games:
                 self.label("None of the games on this PC have achievements yet. Every "
                            "game's page has Achievements, to see a game's list before "
@@ -9885,6 +9934,15 @@ def ui_classes():
             self.list = Gtk.ListBox()
             self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
             self.list.connect("row-activated", lambda lb, row: row.callback())
+            if not signed:
+                row = Gtk.ListBoxRow()
+                row.callback = self.ach_signin
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                self.label("Sign the emulators in", "choice", text, wrap=False)
+                self.label("RetroArch, Dolphin, PCSX2 and PPSSPP, with one password. "
+                           "It isn't kept anywhere.", "detail", text)
+                row.add(text)
+                self.list.add(row)
             for g in games:
                 total = int(g.get("NumPossibleAchievements") or 0)
                 got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
@@ -9920,6 +9978,42 @@ def ui_classes():
             if row:
                 self.list.select_row(row)
                 row.grab_focus()
+
+        def ach_signin(self):
+            """The password, typed on the TV -> RetroArch signs in (hidden) and
+            the others get its sign-in. The password is never kept."""
+            acct = ach.load_account() or {}
+            back = lambda: self.show_grid()
+
+            def typed(password):
+                self.entry = None
+                if not password:
+                    return back()
+
+                def work():
+                    try:
+                        return True, ach.signin_emulators(acct.get("user", ""), password,
+                                                          log=lambda m: None)
+                    except (ach.RAError, OSError) as exc:
+                        return False, str(exc)
+
+                def done(result):
+                    ok, info = result
+                    if ok:
+                        self.ach_games = None          # look again: who is signed in now
+                        later = [k for k, v in info.items() if v.startswith("open")]
+                        return self.message("Signed in", "Your emulators now earn your "
+                                            "achievements, and a popup shows each one as you "
+                                            "unlock it." + (f" {', '.join(later)} gets the "
+                                            "sign-in when it next starts." if later else ""),
+                                            0, back)
+                    self.message("Not signed in", info, 1, lambda: self.ach_signin())
+                self.busy("Signing in…", "RetroArch is signing in to RetroAchievements "
+                          "(you won't see it).", work, done)
+            self.ask_text("Your RetroAchievements password",
+                          f"For {acct.get('user', 'your account')}. Only RetroArch sees it; "
+                          "it keeps the sign-in it gets back, never the password.",
+                          "", typed, back, secret=True)
 
         def ach_picture(self, path, size):
             try:
@@ -10027,7 +10121,7 @@ def ui_classes():
                               self.achievement_game_page(g, data, err) and False)
             threading.Thread(target=work, daemon=True).start()
 
-        def achievement_game_page(self, g, data, err):
+        def achievement_game_page(self, g, data, err, at=None):
             if not data:
                 self.message(g.get("Title", ""), err or "RetroAchievements has nothing for this "
                              "game.", 1, self.ach_back)
@@ -10038,7 +10132,7 @@ def ui_classes():
             total = sum(int(a.get("Points") or 0) for a in achs)
             self.page(data.get("Title") or g.get("Title", ""),
                       f"{data.get('ConsoleName', '')}  ·  {len(got)} of {len(achs)} unlocked  ·  "
-                      f"{points} of {total} points", "Ⓑ back")
+                      f"{points} of {total} points", "Ⓐ details    Ⓑ back")
             bar = Gtk.ProgressBar(fraction=len(got) / len(achs) if achs else 0)
             bar.get_style_context().add_class("ach-bar")
             self.box.pack_start(bar, False, False, 0)
@@ -10051,10 +10145,13 @@ def ui_classes():
             order = sorted(got, key=lambda a: a.get("DateEarnedHardcore") or
                            a.get("DateEarned") or "", reverse=True) + \
                 [a for a in achs if a not in got]
+            pick = None
             for a in order:
                 earned = a.get("DateEarnedHardcore") or a.get("DateEarned")
                 row = Gtk.ListBoxRow()
-                row.callback = lambda: None
+                row.callback = lambda a=a: self.achievement_detail(g, data, a)
+                if at is not None and a.get("ID") == at:
+                    pick = row
                 box = Gtk.Box(spacing=18)
                 if a.get("badge_path"):
                     box.pack_start(self.ach_picture(a["badge_path"], 64), False, False, 0)
@@ -10064,7 +10161,7 @@ def ui_classes():
                            wrap=False)
                 self.label(a.get("Description", ""), "detail", text)
                 if earned:
-                    self.label("Unlocked " + earned[:10] +
+                    self.label("Unlocked " + ra_when(earned) +
                                ("  ·  hardcore" if a.get("DateEarnedHardcore") else ""),
                                "save-yes", text)
                 box.pack_start(text, True, True, 0)
@@ -10075,8 +10172,33 @@ def ui_classes():
                 self.list.add(row)
             scroll.add(self.list)
             self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.list.connect("row-activated", lambda lb, row: row.callback())
             self.box.pack_start(scroll, True, True, 0)
             self.handlers["b"] = self.ach_back
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            self.finish_page()
+            if pick is not None:
+                self.list.select_row(pick)
+                pick.grab_focus()
+
+        def achievement_detail(self, g, data, a):
+            """One achievement: its picture, what it asks, its points, how rare it
+            is, and when you unlocked it."""
+            back = lambda: self.achievement_game_page(g, data, None, at=a.get("ID"))
+            self.clear(wide=True)
+            row = Gtk.Box(spacing=40)
+            self.box.pack_start(row, True, True, 0)
+            if a.get("badge_path"):
+                pic = self.ach_picture(a["badge_path"], 192)
+                pic.set_valign(Gtk.Align.START)
+                row.pack_start(pic, False, False, 0)
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            row.pack_start(right, True, True, 0)
+            for text, style in achievement_facts(a, data):
+                self.label(text, style, right)
+            self.label("Ⓑ back", "hint")
+            self.handlers["b"] = self.handlers["a"] = back
             self.finish_page()
 
         def run_fix(self, check):
@@ -10304,7 +10426,8 @@ def ui_classes():
             self.box.pack_start(bar, False, False, 0)
             self.handlers.update(
                 y=lambda: self.controllers_page(lambda: self.show_grid()),
-                a=self.activate, b=self.back_or_quit, lb=lambda: self.switch(-1),
+                a=self.activate, start=lambda: self.activate("Achievements"),
+                b=self.back_or_quit, lb=lambda: self.switch(-1),
                 rb=lambda: self.switch(1), select=self.start_search,
                 up=lambda: self.move(0, -1), down=lambda: self.move(0, 1),
                 left=lambda: self.move(-1, 0), right=lambda: self.move(1, 0))
@@ -10414,7 +10537,7 @@ def ui_classes():
             self.show_grid(keep=self.current_id())
 
         def grid_keys(self):
-            return ("Ⓐ open    Ⓥ search    Ⓛ Ⓡ switch list    Ⓨ controllers    " +
+            return ("Ⓐ open    ☰ achievements    Ⓥ search    Ⓛ Ⓡ switch list    Ⓨ controllers    " +
                     ("Ⓑ clear search" if getattr(self, "query", "") else "Ⓑ close"))
 
         def on_query(self, entry):
@@ -10563,10 +10686,11 @@ def ui_classes():
                 return
             self.select_card(self.flow, kids[j])
 
-        def activate(self):
+        def activate(self, focus=None):
+            """A: the game's page. Start: the same page, on `focus` (Achievements)."""
             sel = self.flow.get_selected_children() if self.flow else []
             if sel:
-                self.open_game(sel[0].game)
+                self.open_game(sel[0].game, focus=focus)
 
         def switch(self, step):
             self.searching, self.entry = False, None
@@ -10746,7 +10870,7 @@ def ui_classes():
                 return nice_title(DISC_RE.sub("", g["stem"]))
             return g["title"]
 
-        def open_game(self, game):
+        def open_game(self, game, focus=None):
             self.selected = game
             self.auto_player = None
             state = load_state()
@@ -10807,11 +10931,19 @@ def ui_classes():
                 items.append(("Play online", ONLINE[emu_key][1], lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
-            if achievements_on() and game["system"] in ach.RA_SYSTEMS:
+            if game["system"] in ach.RA_SYSTEMS and achievements_on():
                 c = (getattr(self, "ra_counts", None) or {}).get(game["id"])
                 items.append(("Achievements", f"{c['got']} of {c['total']} unlocked" if c
                               else "This game's achievements on RetroAchievements",
                               lambda: self.game_achievements(game)))
+            elif game["system"] in ach.RA_SYSTEMS:
+                items.append(("Achievements", "Off: turn on RetroAchievements in Settings",
+                              lambda: self.message(
+                                  "Achievements are off", "Turn them on in Cachy Console's "
+                                  "Settings (Achievements tab) with your RetroAchievements "
+                                  "username and Web API key; then this shows every "
+                                  "achievement of the game and what you've unlocked.", 0,
+                                  self.back_to(game))))
             key = version_key(game)
             others = [x for x in self.games if x["id"] != game["id"] and version_key(x) == key]
             if others:
@@ -10819,7 +10951,8 @@ def ui_classes():
                     "/".join(sorted(game_regions(x))) or x["stem"] for x in others),
                     lambda: self.pick_other(game, others)))
             items.append(("Back", None, lambda: self.show_grid(keep=game["id"])))
-            self.choices(items, box=right)
+            at = next((i for i, it in enumerate(items) if focus and it[0] == focus), 0)
+            self.choices(items, selected=at, box=right)
             right.pack_start(self.mode_label, False, False, 0)
             self.show_mode()
             self.label("Ⓐ choose    Ⓨ keep or remove after playing    Ⓑ back", "hint")

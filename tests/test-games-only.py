@@ -72,11 +72,13 @@ def main():
               [c for c in calls if c.split()[0] in ("sudo", "pacman", "pkexec")], [])
         check("the Pocket watcher and the save timer switched on",
               any("enable --now cachy-console-pocket.service cachy-console-games-sync.timer "
-                  "cachy-console-saves.service cachy-console-emulators.timer" in c
+                  "cachy-console-saves.service cachy-console-emulators.timer "
+                  "cachy-console-achievements.service" in c
                   for c in calls), True)
         units = os.path.join(home, ".local", "share", "systemd", "user")
         check("the timer is installed", sorted(os.listdir(units)),
-              ["cachy-console-emulators.service", "cachy-console-emulators.timer",
+              ["cachy-console-achievements.service",
+               "cachy-console-emulators.service", "cachy-console-emulators.timer",
                "cachy-console-games-sync.service", "cachy-console-games-sync.timer",
                "cachy-console-pocket.service", "cachy-console-saves.service"])
         check("marked as a games-only install", os.path.exists(os.path.join(

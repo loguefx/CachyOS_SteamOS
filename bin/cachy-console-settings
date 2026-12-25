@@ -502,11 +502,12 @@ def ra():
 
 RA_HINT = ("Your RetroAchievements username and Web API key: on retroachievements.org, "
            "Settings > Keys. Save checks them with RetroAchievements and keeps them only "
-           "if they work. They are used to show your achievements; your password is "
-           "never asked for or kept.")
-RA_EMU_HINT = ("The emulators earn the achievements. Sign in once in RetroArch "
-               "(Settings > Achievements); Cachy Console then signs in Dolphin, PCSX2 and "
-               "PPSSPP for you. DuckStation asks once by itself.")
+           "if they work. They are used to show your achievements.")
+RA_EMU_HINT = ("The emulators earn the achievements, so they sign in too. Type your "
+               "RetroAchievements password and press Sign in: RetroArch signs in with it "
+               "(hidden) and keeps only the sign-in it gets back, which Cachy Console then "
+               "gives Dolphin, PCSX2 and PPSSPP. Your password is not kept anywhere. "
+               "DuckStation asks once by itself.")
 RA_NAMES = (("retroarch", "RetroArch"), ("dolphin", "Dolphin"), ("pcsx2", "PCSX2"),
             ("ppsspp", "PPSSPP"), ("duckstation", "DuckStation"))
 
@@ -544,6 +545,22 @@ def save_achievements(on, was_on, user, key):
     helper.sync_emulators(log=lambda m: None)
     return True, (f"RetroAchievements: signed in as {prof.get('User') or user} "
                   f"({int(prof.get('TotalPoints') or 0):,} points). Saved.")
+
+
+def signin_emulators(user, password):
+    """Sign in button on the Achievements tab: (ok, sentence)."""
+    helper = ra()
+    user = user.strip() or (helper.load_account() or {}).get("user", "")
+    if not user or not password:
+        return False, "Type your RetroAchievements username and password first."
+    try:
+        out = helper.signin_emulators(user, password, log=lambda m: None)
+    except helper.RAError as exc:
+        return False, f"Not signed in. {exc}"
+    later = [k for k, v in out.items() if v.startswith("open")]
+    return True, ("Signed in: the emulators now earn your achievements." +
+                  (f" ({', '.join(later)} is open: it gets the sign-in when it next "
+                   "starts.)" if later else ""))
 
 
 def save_ha_token(token):
@@ -1173,10 +1190,44 @@ def run_gtk():
             self.ra_emus = Gtk.Label(xalign=0)
             self.ra_emus.set_line_wrap(True)
             page.pack_start(self.ra_emus, False, False, 0)
+            self.ra_password = Gtk.Entry()
+            self.ra_password.set_width_chars(26)
+            self.ra_password.set_visibility(False)
+            signin = Gtk.Button(label="Sign in")
+            pw_row = Gtk.Box(spacing=8)
+            pw_row.pack_start(self.ra_password, True, True, 0)
+            pw_row.pack_start(signin, False, False, 0)
+            self._row(page, "Password", pw_row)
+            self.ra_signin = Gtk.Label(xalign=0)
+            self.ra_signin.set_line_wrap(True)
+            self.ra_signin.set_max_width_chars(64)
+            page.pack_start(self.ra_signin, False, False, 0)
+
+            def sign_in(*_):
+                user, password = self.ra_user.get_text(), self.ra_password.get_text()
+                self.ra_password.set_text("")
+                signin.set_sensitive(False)
+                self.ra_signin.set_text("Signing in…")
+
+                def done(result):
+                    ok, text = result
+                    signin.set_sensitive(True)
+                    self.ra_signin.set_markup(f"<b>{'✓' if ok else '✗'}</b>  "
+                                              f"{GLib.markup_escape_text(text)}")
+                    self.refresh_ra_emulators()
+
+                def work():
+                    try:
+                        return signin_emulators(user, password)
+                    except OSError as exc:
+                        return False, f"Not signed in ({exc})."
+                in_background(work, done, GLib.idle_add)
+            signin.connect("clicked", sign_in)
+            self.ra_password.connect("activate", sign_in)
             switch = self.setting_widgets["RETROACHIEVEMENTS"][1]
 
             def follow(*_):
-                for w in (self.ra_user, self.ra_key, show):
+                for w in (self.ra_user, self.ra_key, show, self.ra_password, signin):
                     w.set_sensitive(switch.get_active())
             switch.connect("toggled", follow)
             acct = ra().load_account()
