@@ -2401,6 +2401,109 @@ def test_players_plugged():
         g.ctl.CONFIG_HOME = real
 
 
+def test_netplay():
+    print("Dolphin NetPlay: codes, the same version and game for everyone, the firewall")
+    check("a code as typed -> Dolphin's form", (g.netplay_code(" 1A2B 3C4D "),
+          g.netplay_code("1a2b-3c4d"), g.netplay_code("hello"), g.netplay_code("")),
+          ("1a2b3c4d", "1a2b3c4d", None, None))
+    argv = g.netplay_command("/l/dolphin.sh", "Lo=gue", "1a2b3c4d")
+    check("Dolphin opened with the player's name, traversal, a fixed port and the code",
+          argv, ["/l/dolphin.sh", "-C", "Dolphin.NetPlay.Nickname=Logue",
+                 "-C", "Dolphin.NetPlay.TraversalChoice=traversal",
+                 "-C", "Dolphin.NetPlay.UseListenPort=True",
+                 "-C", "Dolphin.NetPlay.ListenPort=2626",
+                 "-C", "Dolphin.NetPlay.HostCode=1a2b3c4d"])
+    check("hosting: no code", "Dolphin.NetPlay.HostCode" in " ".join(
+        g.netplay_command("/l/d.sh", "Logue")), False)
+    players = [{"name": "Logue", "status": "OK", "version": "2609b Linux"},
+               {"name": "Sam", "status": "OK", "version": "2609b Windows"},
+               {"name": "Kai", "status": "Not Found", "version": "2603 Windows"}]
+    got = g.netplay_problems(players, "2609b")
+    check("Windows on the same version: fine; another version or no game: said",
+          (len(got), "Kai has Dolphin 2603; everyone needs 2609b" in got[0],
+           got[1].startswith("Kai: Not Found")), (2, True, True))
+    rules = os.path.join(HOME, "ufw-user.rules")
+    write(rules, "-A ufw-user-input -p tcp --dport 3389 -j ACCEPT\n"
+          "-A ufw-user-input -p udp --dport 47800 -j ACCEPT\n"
+          "-A ufw-user-input -p udp --dport 2626 -s 192.168.0.0/24 -j ACCEPT\n")
+    check("ufw on, nothing for 2626 from anywhere: blocked",
+          g.netplay_firewall(rules, active=True), "blocked")
+    write(rules, "-A ufw-user-input -p udp -m multiport --dports 2000:3000 -j ACCEPT\n")
+    check("a port range that has it: open", g.netplay_firewall(rules, active=True), "open")
+    check("ufw off: nothing to say", g.netplay_firewall(rules, active=False), "")
+    fake = os.path.join(HOME, "fakebin")
+    os.makedirs(fake, exist_ok=True)
+    write(os.path.join(fake, "dolphin-tool"), "#!/bin/sh\nprintf 'Internal Name: THE GAME\\n"
+          "Revision: 2\\nGame ID: GZLE01\\nRegion: NTSC-U\\n'\n")
+    os.chmod(os.path.join(fake, "dolphin-tool"), 0o755)
+    old_path = os.environ["PATH"]
+    os.environ["PATH"] = fake + os.pathsep + old_path
+    try:
+        check("a disc's ID and revision, from Dolphin's tool", g.disc_header("/x.rvz"),
+              {"id": "GZLE01", "revision": "2", "name": "THE GAME"})
+    finally:
+        os.environ["PATH"] = old_path
+
+    if not broadway():
+        print("  (skipped the screens: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    game = snes()
+    real = (g.dolphin_version, g.disc_header, g.netplay_firewall)
+    g.dolphin_version = lambda *a: "2609b"
+    g.disc_header = lambda *a: {"id": "GZLE01", "revision": "0", "name": "X"}
+    g.netplay_firewall = lambda *a, **k: "blocked"
+    ran, seen = [], {}
+    st.run_netplay = lambda game, launcher, player, head, version, code=None: ran.append(
+        (player, head["id"], version, code))
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def typed(text):
+        st.entry.set_text(text)
+        st.entry.activate()
+    steps = [lambda: (st.win.show_all(), st.dolphin_online(game, "/l/dolphin.sh", "Alex")),
+             lambda: seen.update(page=texts(st.win)),
+             lambda: (st.on_action("down"), st.on_action("a")),        # Join a friend
+             lambda: typed("not a code"),
+             lambda: seen.update(bad=texts(st.win)),
+             lambda: typed("1A2B 3C4D"),
+             lambda: st.dolphin_online(game, "/l/dolphin.sh", "Alex"),
+             lambda: st.on_action("start"),                            # Start = A here
+             lambda: Gtk.main_quit()]
+
+    def step():
+        steps.pop(0)()
+        return bool(steps)
+    tick = GLib.timeout_add(1000, step)
+    # A main_quit left over from an earlier test may end the loop early: go on.
+    end = time.time() + 30
+    try:
+        while steps and time.time() < end:
+            Gtk.main()
+    finally:
+        if steps:
+            GLib.source_remove(tick)
+        g.dolphin_version, g.disc_header, g.netplay_firewall = real
+        st.win.destroy()
+    page = "\n".join(seen.get("page", []))
+    check("the page says what everyone needs: the Dolphin version and the game's ID",
+          ("Dolphin 2609b" in page, "GZLE01, revision 0" in page,
+           "Traversal Server" in page, "firewall" in page), (True, True, True, True))
+    check("a wrong code is said, and asked again",
+          any("isn't a NetPlay code" in t for t in seen.get("bad", [])), True)
+    check("joining with the code typed; hosting with the game's ID (Start as A)",
+          ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d"), ("Alex", "GZLE01", "2609b", None)])
+
+
 def test_achievement_details():
     print("achievements: Start opens a game's menu; one achievement's details")
     check("Start is its own button, not A", g.BUTTONS[0x13b], "start")
@@ -2881,7 +2984,9 @@ def test_carry_on_and_coop():
     check("Play online: Dolphin opened with the player's name and a code to share",
           g.netplay_command("/l/dolphin-emu.sh", "Sam=1"),
           ["/l/dolphin-emu.sh", "-C", "Dolphin.NetPlay.Nickname=Sam1",
-           "-C", "Dolphin.NetPlay.TraversalChoice=traversal"])
+           "-C", "Dolphin.NetPlay.TraversalChoice=traversal",
+           "-C", "Dolphin.NetPlay.UseListenPort=True",
+           "-C", "Dolphin.NetPlay.ListenPort=2626"])
     check("Sam joined on their own controller, and the game starts with both",
           (started, ordered), ([["Alex", "Sam"]], [[pads[0], pads[1]]]))
 
@@ -3358,7 +3463,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

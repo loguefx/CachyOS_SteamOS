@@ -4159,13 +4159,312 @@ def eden_online_setup(player, path=None):
     return nick
 
 
-def netplay_command(launcher, player):
-    """Dolphin opened for NetPlay: the player's name as the nickname, and the
-    traversal server (a code to share, no router setup). Only for this run:
-    Dolphin's own settings are left as they were."""
+NETPLAY_PORT = 2626                  # Dolphin's own NetPlay port, on Windows too
+DOLPHIN_DOWNLOAD = "https://dolphin-emu.org/download/"
+
+
+def netplay_command(launcher, player, code=None):
+    """Dolphin opened for NetPlay: the player's name as the nickname, the
+    traversal server (a code to share, no router setup: what Dolphin on Windows
+    uses too), always the same port (so a firewall rule can let it in), and a
+    friend's code already typed when joining. Only for this run: Dolphin's own
+    settings are left as they were."""
     nick = player.replace("=", "").strip() or "Player"     # Dolphin stops a value at "="
-    return [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
-            "-C", "Dolphin.NetPlay.TraversalChoice=traversal"]
+    argv = [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
+            "-C", "Dolphin.NetPlay.TraversalChoice=traversal",
+            "-C", "Dolphin.NetPlay.UseListenPort=True",
+            "-C", f"Dolphin.NetPlay.ListenPort={NETPLAY_PORT}"]
+    if code:
+        argv += ["-C", f"Dolphin.NetPlay.HostCode={code}"]
+    return argv
+
+
+def netplay_code(text):
+    """A host code as typed (spaces, any case) -> Dolphin's 8 hex digits, or None."""
+    code = re.sub(r"[\s-]", "", text or "").lower()
+    return code if re.fullmatch(r"[0-9a-f]{8}", code) else None
+
+
+def dolphin_version(flatpak_id="org.DolphinEmu.dolphin-emu"):
+    """The version Dolphin calls itself ("2609b"): what friends must have too."""
+    try:
+        res = subprocess.run(["flatpak", "info", flatpak_id], capture_output=True, text=True,
+                             timeout=20)
+        m = re.search(r"^\s*Version:\s*(\S+)", res.stdout, re.M)
+        if m:
+            return m.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for exe in ("dolphin-emu", "dolphin-emu-nogui"):
+        path = shutil.which(exe)
+        if path:
+            try:
+                out = subprocess.run([path, "--version"], capture_output=True, text=True,
+                                     timeout=20).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            m = re.search(r"Dolphin\s+(\S+)", out)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def disc_header(path, flatpak_id="org.DolphinEmu.dolphin-emu"):
+    """{"id", "revision", "name"} of a GameCube/Wii disc (any format Dolphin
+    reads), from Dolphin's own tool; {} when it can't be read."""
+    tool = shutil.which("dolphin-tool")
+    argv = [tool] if tool else ["flatpak", "run", "--command=dolphin-tool", flatpak_id]
+    try:
+        out = subprocess.run(argv + ["header", "-i", path], capture_output=True, text=True,
+                             timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    got = dict(re.findall(r"^([A-Za-z ]+):\s*(.*?)\s*$", out, re.M))
+    if not got.get("Game ID"):
+        return {}
+    return {"id": got["Game ID"], "revision": got.get("Revision", "0"),
+            "name": got.get("Internal Name", "")}
+
+
+def netplay_firewall(rules="/etc/ufw/user.rules", active=None):
+    """'blocked' when ufw is on and nothing lets Dolphin's port in, 'open',
+    or '' (no ufw, or its rules can't be read)."""
+    try:
+        if active is None:
+            active = not subprocess.run(["systemctl", "is-active", "--quiet", "ufw"]).returncode
+        if not active:
+            return ""
+        text = open(rules, encoding="utf-8").read()
+    except OSError:
+        return ""
+    for m in re.finditer(r"^-A ufw-user-input (.*)$", text, re.M):
+        rule = m.group(1)
+        if "-j ACCEPT" not in rule or "-s " in rule or "-p tcp" in rule:
+            continue
+        ports = re.search(r"--dports? (\S+)", rule)
+        if not ports:
+            return "open"
+        for part in ports.group(1).split(","):
+            lo, _, hi = part.partition(":")
+            if lo.isdigit() and int(lo) <= NETPLAY_PORT <= int(hi or lo):
+                return "open"
+    return "blocked"
+
+
+class DolphinNetplay:
+    """Dolphin's NetPlay windows driven the way a screen reader would (AT-SPI):
+    Host, Join, the lobby and Start pressed for the player, so all of it works
+    from a controller. Dolphin must run with QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1."""
+
+    def __init__(self, which=max):
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        self.A = Atspi
+        self.which = which          # several Dolphins open: the newest (max) or oldest
+
+    def app(self):
+        desk = self.A.get_desktop(0)
+        found = [desk.get_child_at_index(i) for i in range(desk.get_child_count())]
+        found = [a for a in found if a is not None and a.get_name() == "dolphin-emu"]
+        return self.which(found, key=lambda a: a.get_process_id()) if found else None
+
+    def find(self, node, role, name=None, depth=0):
+        if node is None:
+            return None
+        try:
+            if node.get_role_name() == role and (name is None or (
+                    name(node.get_name() or "") if callable(name) else
+                    (node.get_name() or "") == name)):
+                return node
+            count = node.get_child_count()
+        except Exception:  # noqa: BLE001 -- a window closing under us
+            return None
+        if depth > 18:
+            return None
+        for i in range(count):
+            hit = self.find(node.get_child_at_index(i), role, name, depth + 1)
+            if hit:
+                return hit
+        return None
+
+    def all(self, node, role, out=None, depth=0):
+        out = [] if out is None else out
+        try:
+            if node.get_role_name() == role:
+                out.append(node)
+            count = node.get_child_count()
+        except Exception:  # noqa: BLE001
+            return out
+        if depth <= 18:
+            for i in range(count):
+                child = node.get_child_at_index(i)
+                if child is not None:
+                    self.all(child, role, out, depth + 1)
+        return out
+
+    def wait(self, look, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            hit = look()
+            if hit:
+                return hit
+            time.sleep(0.5)
+        return None
+
+    def press(self, node):
+        return bool(node) and node.get_action_iface().do_action(0)
+
+    def dialog(self, name):
+        return self.find(self.app(), "dialog", name)
+
+    def setup(self):
+        """Tools -> Start NetPlay..., once Dolphin's window is up."""
+        if not self.wait(lambda: self.find(self.app(), "menu item", "Start NetPlay..."), 90):
+            raise RuntimeError("Dolphin didn't open (or can't be read).")
+        if not self.dialog("NetPlay Setup"):
+            self.press(self.find(self.app(), "menu item", "Start NetPlay..."))
+        dlg = self.wait(lambda: self.dialog("NetPlay Setup"), 15)
+        if not dlg:
+            raise RuntimeError("Dolphin's NetPlay window didn't open.")
+        return dlg
+
+    def tab(self, dlg, name):
+        tabs = self.find(dlg, "page tab list")
+        sel = tabs.get_selection_iface()
+        for i in range(tabs.get_child_count()):
+            if tabs.get_child_at_index(i).get_name() == name:
+                sel.select_child(i)
+                time.sleep(0.5)
+                return True
+        return False
+
+    def host(self, game_id):
+        dlg = self.setup()
+        self.tab(dlg, "Host")
+        ending = f"({game_id})"
+        for lst in self.all(dlg, "list"):
+            sel = lst.get_selection_iface()
+            for i in range(lst.get_child_count()):
+                if (lst.get_child_at_index(i).get_name() or "").endswith(ending):
+                    sel.select_child(i)
+                    self.press(self.find(dlg, "button", "Host"))
+                    if not self.wait(lambda: self.dialog("NetPlay"), 20):
+                        raise RuntimeError(self.alert() or "Dolphin didn't start hosting.")
+                    return True
+        raise RuntimeError(f"Dolphin's game list doesn't have this game ({game_id}).")
+
+    def join(self, code):
+        dlg = self.setup()
+        self.tab(dlg, "Connect")
+        fields = self.all(dlg, "text")
+        if len(fields) >= 2:
+            self.A.EditableText.set_text_contents(fields[1], code)
+        self.press(self.find(dlg, "button", "Connect"))
+        if not self.wait(lambda: self.dialog("NetPlay") or self.alert(peek=True), 30) or \
+                not self.dialog("NetPlay"):
+            raise RuntimeError(self.alert() or "Couldn't reach that game. Check the code.")
+        return True
+
+    def alert(self, peek=False):
+        """The words of a message Dolphin is showing (e.g. "the host is using a
+        different Dolphin version"), closed unless peek; or ""."""
+        app = self.app()
+        box = self.find(app, "alert") or self.find(
+            app, "dialog", lambda n: n not in ("NetPlay", "NetPlay Setup", ""))
+        if not box:
+            return ""
+        words = " ".join(l.get_name() for l in self.all(box, "label") if l.get_name())
+        if not peek:
+            self.press(self.find(box, "button", lambda n: n.replace("&", "") in
+                                 ("OK", "Close", "Ok")))
+        return words.strip() or "Dolphin showed a message."
+
+    def lobby(self):
+        """{"players": [{"name", "status", "ping", "ports", "version"}],
+        "code": the host code or address, "host": hosting?}, or None."""
+        dlg = self.dialog("NetPlay")
+        if not dlg:
+            return None
+        cells = [c.get_name() or "" for c in self.all(dlg, "table cell")]
+        players = [dict(zip(("name", "status", "ping", "ports", "version"), cells[i:i + 5]))
+                   for i in range(0, len(cells) - len(cells) % 5, 5)]
+        labels = [l.get_name() or "" for l in self.all(dlg, "label")]
+        code = next((t for t in labels if re.fullmatch(r"[0-9a-f]{8}", t)), "") or \
+            next((t for t in labels if re.fullmatch(r"[\d.]+:\d+", t)), "")
+        kick = self.find(dlg, "button", "Kick Player")
+        return {"players": players, "code": code, "host": bool(kick)}
+
+    def start(self):
+        return self.press(self.find(self.dialog("NetPlay"), "button", "Start"))
+
+    @staticmethod
+    def playing(display_name=None):
+        """Is a game running in Dolphin? Its window's title says so ("Dolphin
+        2609b | JIT64 SC | ... | Game (ID)"); asked of X, not of Dolphin, which
+        may be too busy emulating to answer the accessibility bus."""
+        try:
+            from Xlib import display as xdisplay
+            d = xdisplay.Display(display_name)
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            names = (d.intern_atom("_NET_WM_NAME"), d.intern_atom("WM_NAME"))
+            todo = [d.screen().root]
+            while todo:
+                w = todo.pop()
+                for atom in names:
+                    try:
+                        prop = w.get_full_property(atom, 0)
+                    except Exception:  # noqa: BLE001
+                        prop = None
+                    if prop is not None:
+                        v = prop.value
+                        title = v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+                        if title.startswith("Dolphin") and title.count(" | ") >= 2:
+                            return True
+                try:
+                    todo += w.query_tree().children
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        finally:
+            d.close()
+
+    def leave(self):
+        return self.press(self.find(self.dialog("NetPlay"), "button", "Quit"))
+
+    def close(self, proc, flatpak_id="org.DolphinEmu.dolphin-emu"):
+        """Dolphin closed the way File → Exit closes it; forced only if it
+        hasn't gone after a while (the launcher's process isn't Dolphin's)."""
+        try:
+            self.leave()
+            self.press(self.find(self.app(), "menu item", "Exit"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["flatpak", "kill", flatpak_id], capture_output=True)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def netplay_problems(players, version):
+    """What stops a NetPlay game, in words, from the lobby's player list."""
+    out = []
+    for p in players:
+        their = (p.get("version") or "").split(" ")[0]
+        if their and version and their != version:
+            out.append(f"{p['name']} has Dolphin {their}; everyone needs {version} "
+                       f"({DOLPHIN_DOWNLOAD}).")
+        status = p.get("status") or ""
+        if status and status != "OK":
+            out.append(f"{p['name']}: {status} (they need the same game file: same game ID "
+                       "and revision).")
+    return out
 
 
 def players_file(cfg=None):
@@ -6949,6 +7248,25 @@ def missing_system_files(found=None):
     return out
 
 
+def cmd_netplay_firewall(args):
+    state = netplay_firewall()
+    if state != "blocked":
+        print("Nothing to do: " + ("ufw already lets Dolphin NetPlay in." if state == "open"
+                                   else "ufw isn't on (or its rules can't be read)."))
+        return 0
+    if args.check:
+        print(f"ufw blocks Dolphin NetPlay (UDP {NETPLAY_PORT}): friends can't join a game "
+              "hosted here.")
+        return 1
+    res = subprocess.run(["pkexec", "ufw", "allow", f"{NETPLAY_PORT}/udp", "comment",
+                          "Dolphin NetPlay (cachy-console games)"])
+    if res.returncode:
+        print("Not changed.")
+        return 1
+    print(f"ufw now lets Dolphin NetPlay in (UDP {NETPLAY_PORT}).")
+    return 0
+
+
 def cmd_system_files(args):
     cfg = config()
     if not library_roots(cfg):
@@ -8456,6 +8774,10 @@ def gamepad_actions(nodes, emit, stop, source=None):
 
 
 CSS = b"""
+window.np-overlay { background-color: transparent; }
+.np-panel { background-color: rgba(23, 26, 33, 0.96); border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.10); padding: 18px 24px; }
+.np-text { color: #ffffff; font-size: 20px; }
 window { background-color: #0e1116;
          background-image: linear-gradient(180deg, #141a23 0%, #0b0e13 100%); }
 .title { font-size: 34px; font-weight: bold; color: #ffffff; }
@@ -10800,38 +11122,224 @@ def ui_classes():
                     game, player, lambda names: steps(player)), self.back_to(game))
 
             def steps(player):
+                self.dolphin_online(game, launcher, player)
+
+            self.ask_player(game, chose, self.back_to(game))
+
+        # -- Dolphin's NetPlay, from the controller
+        def dolphin_online(self, game, launcher, player):
+            """What everyone needs (the Dolphin version and the game's ID and
+            revision, as friends on Windows see them), then Host or Join."""
+            back = self.back_to(game)
+
+            def work():
+                return dolphin_version(), disc_header(local_launch(game)), netplay_firewall()
+
+            def shown(found):
+                version, head, firewall = found
+                need = [f"Dolphin {version}" if version else "the same Dolphin version"]
+                if head:
+                    need.append(f"{game['title']} ({head['id']}, revision {head['revision']})")
                 self.page(f"Play {game['title']} online", f"{player}  ·  Dolphin's NetPlay",
                           "Ⓐ choose    Ⓑ back")
-                self.label("In Dolphin: Tools → Start NetPlay, then\n"
-                           f"  •  to host: Host → pick {game['title']} → Host, and send your "
-                           "friends the code it shows (tick “Show in server browser” to "
-                           "let anyone join)\n"
-                           "  •  to join: Join → enter a friend's code → Connect\n"
-                           "  •  to find people: Tools → Browse NetPlay Sessions lists the "
-                           "public games; double-click one\n"
-                           "Everyone needs the same game file and the same Dolphin version. "
-                           "Online play doesn't change your saves.", "facts")
-                self.choices([("Open Dolphin", f"As {player}", lambda: launch(player)),
-                              ("Back", None, self.back_to(game))])
-                self.handlers["b"] = self.back_to(game)
+                lines = ["Everyone needs " + " and ".join(need) + ".",
+                         f"Friends on Windows: Dolphin {version or ''} from {DOLPHIN_DOWNLOAD} "
+                         "→ Tools → Start NetPlay → Connection Type: Traversal Server → "
+                         "Connect, with your code.",
+                         "Online play doesn't change anyone's saves."]
+                if firewall == "blocked":
+                    lines.append("This PC's firewall may stop friends from joining a game you "
+                                 "host. Joining theirs works. To open it, run on the desktop:  "
+                                 "cachy-console-games netplay-firewall")
+                self.label("\n".join(lines), "facts")
+                self.choices([
+                    ("Host a game", "Friends join with the code you get",
+                     lambda: self.run_netplay(game, launcher, player, head, version)),
+                    ("Join a friend", "Type the code from their NetPlay window",
+                     lambda: ask_code()),
+                    ("Back", None, back)])
+                self.handlers["b"] = back
                 self.finish_page()
+                return False
 
-            def launch(player):
-                self.page("Dolphin is open", "The Game Library comes back when it closes.")
-                self.finish_page()
-                self.win.hide()
+            def ask_code(again=""):
+                def typed(text):
+                    self.entry = None
+                    code = netplay_code(text)
+                    if not code:
+                        return ask_code("That isn't a NetPlay code: 8 letters and numbers, "
+                                        "like 1a2b3c4d.")
+                    self.run_netplay(game, launcher, player, head_cache.get("head"),
+                                     head_cache.get("version"), code=code)
+                self.ask_text("Your friend's code", again or "8 letters and numbers, from "
+                              "the NetPlay window on their screen", "", typed,
+                              lambda: shown(head_cache["found"]))
 
-                def work():
-                    match_pads("dolphin", log=lambda m: print(m, flush=True))
+            head_cache = {}
+
+            def keep(found):
+                head_cache.update(found=found, version=found[0], head=found[1])
+                return shown(found)
+            self.busy(f"Play {game['title']} online", "Checking the game and Dolphin…",
+                      work, keep)
+
+        def run_netplay(self, game, launcher, player, head, version, code=None):
+            """Dolphin opened, NetPlay hosted or joined for the player, a panel
+            over it with the code, who's in and what to press; ☰ starts the game
+            (host), Ⓑ leaves. Dolphin's own NetPlay window shows behind it."""
+            back = self.back_to(game)
+            if not code and not (head or {}).get("id"):
+                return self.message("Can't host this game", "Dolphin couldn't read the "
+                                    "game's ID from its file.", 1, back)
+            self.page("Starting NetPlay…", "Dolphin is opening.")
+            self.finish_page()
+            self.win.hide()
+            env = {**os.environ, "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1"}
+            match_pads("dolphin", log=lambda m: print(m, flush=True))
+            try:
+                proc = subprocess.Popen(netplay_command(launcher, player, code),
+                                        stdin=subprocess.DEVNULL, env=env)
+            except OSError as exc:
+                self.win.show_all()
+                return self.message("Dolphin didn't start", str(exc), 1, back)
+            state = {"started": False, "leave": False}
+
+            def leave():
+                state["leave"] = True
+
+            def start():
+                state["start"] = True
+            self.handlers = {"b": leave, "start": start, "a": start}
+
+            def show(text):
+                GLib.idle_add(lambda: self.netplay_panel(text) and False)
+
+            def work():
+                np = None
+                try:
+                    np = DolphinNetplay()
+                    if code:
+                        show("Joining your friend's game…")
+                        np.join(code)
+                    else:
+                        show("Hosting…")
+                        np.host(head["id"])
+                except Exception as exc:  # noqa: BLE001 -- said on the TV, never a crash
+                    if np is not None:
+                        np.close(proc)
+                    else:
+                        subprocess.run(["flatpak", "kill", "org.DolphinEmu.dolphin-emu"],
+                                       capture_output=True)
+                    return finish(f"{exc}")
+                while proc.poll() is None:
+                    if state["leave"]:
+                        np.close(proc)
+                        break
+                    if not state["started"] and np.playing():
+                        state["started"] = True
+                        GLib.idle_add(lambda: (self.handlers.clear(),
+                                               self.netplay_panel(None)) and False)
+                    if not state["started"]:
+                        lob = np.lobby()
+                        msg = np.alert()
+                        if lob is None and msg:
+                            np.close(proc)
+                            return finish(msg)
+                        if lob is not None:
+                            if state.pop("start", False) and lob["host"]:
+                                np.start()
+                            show(self.netplay_text(lob, version, msg))
+                    time.sleep(1)
+                finish(None)
+
+            def finish(problem):
+                def back_here():
+                    self.netplay_panel(None)
+                    self.win.show_all()
+                    self.win.fullscreen()
+                    if problem:
+                        self.message("NetPlay didn't work", problem, 1, back)
+                    else:
+                        self.open_game(game)
+                    return False
+                GLib.idle_add(back_here)
+            threading.Thread(target=work, daemon=True).start()
+
+        def netplay_text(self, lob, version, msg=""):
+            lines = []
+            if lob["host"]:
+                lines.append(f"Your code:  {lob['code'] or '…'}")
+                lines.append("Friends: Dolphin → Tools → Start NetPlay → Traversal Server "
+                             "→ Connect, with this code.")
+            else:
+                lines.append("In the game. Waiting for the host to start it.")
+            names = ", ".join(f"{p['name']} ({p['version']})" for p in lob["players"])
+            lines.append(f"Players: {names}" if names else "Players: just you so far")
+            lines += netplay_problems(lob["players"], version)
+            if msg:
+                lines.append(msg)
+            lines.append("☰ start the game    Ⓑ leave" if lob["host"] else "Ⓑ leave")
+            return "\n".join(lines)
+
+        def netplay_panel(self, text):
+            """A card over Dolphin (gamescope's overlay in console mode; a small
+            window that stays on top on the desktop); None takes it away."""
+            panel = getattr(self, "np_panel", None)
+            if text is None:
+                if panel is not None:
+                    panel[0].destroy()
+                    self.np_panel = None
+                return
+            if panel is None:
+                name = ach.console_display()
+                display = Gdk.Display.open(name) if name else Gdk.Display.get_default()
+                screen = display.get_default_screen()
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS)
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+                win.set_screen(screen)
+                win.set_decorated(False)
+                win.set_accept_focus(False)
+                win.set_skip_taskbar_hint(True)
+                win.set_keep_above(True)
+                win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+                label = Gtk.Label(xalign=0)
+                label.set_line_wrap(True)
+                label.set_max_width_chars(60)
+                label.get_style_context().add_class("np-text")
+                box = Gtk.Box()
+                box.get_style_context().add_class("np-panel")
+                box.pack_start(label, True, True, 0)
+                geo = display.get_monitor(0).get_geometry() if display.get_n_monitors() \
+                    else None
+                if name:
+                    # Over the game: see-through but for the card, top right.
+                    visual = screen.get_rgba_visual()
+                    if visual:
+                        win.set_visual(visual)
+                    win.set_app_paintable(True)
+                    win.get_style_context().add_class("np-overlay")
+                    if geo:
+                        win.set_default_size(max(geo.width, 640), max(geo.height, 360))
+                    box.set_halign(Gtk.Align.END)
+                    box.set_valign(Gtk.Align.START)
+                    box.set_margin_top(40)
+                    box.set_margin_end(40)
+                win.add(box)
+                win.realize()
+                if geo and not name:
+                    win.move(geo.x + geo.width - 760, geo.y + 40)
+                if name:
                     try:
-                        subprocess.call(netplay_command(launcher, player),
-                                        stdin=subprocess.DEVNULL)
-                    except OSError as exc:
-                        print(f"Dolphin did not start: {exc}", flush=True)
-                    GLib.idle_add(lambda: (self.win.show_all(), self.win.fullscreen(),
-                                           self.open_game(game)) and False)
-                threading.Thread(target=work, daemon=True).start()
-            self.ask_player(game, chose, self.back_to(game))
+                        from gi.repository import GdkX11
+                        ach.mark_overlay(name, GdkX11.X11Window.get_xid(win.get_window()))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"NetPlay panel not over the game: {exc}", flush=True)
+                win.show_all()
+                self.np_panel = panel = (win, label)
+            panel[1].set_text(text)
 
         def eden_online(self, game):
             """What to do in Eden's menus, then the game as usual: its save
@@ -11291,6 +11799,11 @@ def main(argv=None):
     p.add_argument("--days", type=int, default=60)
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_tidy)
+    p = sub.add_parser("netplay-firewall",
+                       help="let Dolphin NetPlay (UDP 2626) through ufw, so friends can "
+                            "join a game hosted here (asks for your password)")
+    p.add_argument("--check", action="store_true", help="only say whether it is needed")
+    p.set_defaults(func=cmd_netplay_firewall)
     p = sub.add_parser("system-files",
                        help="keys, BIOS and firmware from the NAS library to each emulator")
     p.add_argument("--dry-run", action="store_true")
