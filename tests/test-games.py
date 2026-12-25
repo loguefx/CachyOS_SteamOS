@@ -2504,6 +2504,53 @@ def test_netplay():
           ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d"), ("Alex", "GZLE01", "2609b", None)])
 
 
+def test_cover_sources():
+    print("covers: GameTDB for newer consoles, names that differ, keys not games")
+    game = {"id": "x", "system": "switch", "stem": "Pokémon Legends Z-A v1.0.0[0100F43008C44000][v0]"}
+    ids = {"AAAAA": ["Pokemon Legends: Z-A"], "BBBBB": ["Pokémon Legends: Arceus"]}
+    check("a Switch game by its name, accents and punctuation aside",
+          g.gametdb_match(game, ids), "AAAAA")
+    check("a Wii U disc names four letters; GameTDB adds the company",
+          g.gametdb_match({"system": "wiiu", "stem": "x"}, {"AMKE01": ["MK8"]}, "AMKE"), "AMKE01")
+    game = {"system": "gba", "stem": "0339 - Sonic Advance"}
+    check("a scene number in front is not part of the name", g.art_title(game),
+          "Sonic Advance")
+    check("libretro's _ for &", g._best_libretro_name(
+        {"system": "gba", "stem": "1246 - Mario And Luigi Superstar Saga"},
+        ["Mario _ Luigi - Superstar Saga (USA, Australia)"]),
+        "Mario _ Luigi - Superstar Saga (USA, Australia)")
+    check("regions: the disc's own first", g.gametdb_regions(
+        {"system": "wii", "stem": "x (Japan)"}, "RSBJ08")[:2], ["JA", "US"])
+    # Headers read straight from the files.
+    d = os.path.join(HOME, "codes")
+    os.makedirs(d, exist_ok=True)
+    rvz = os.path.join(d, "a.rvz")
+    with open(rvz, "wb") as fh:
+        fh.write(b"RVZ\x01" + b"\0" * 0x54 + b"GZLE01" + b"\0" * 32)
+    cia = os.path.join(d, "b.3ds")
+    with open(cia, "wb") as fh:
+        fh.write(b"\0" * 0x100 + b"NCSD" + b"\0" * 0x1C + (0x20).to_bytes(4, "little")
+                 + b"\0" * (0x4150 - 0x124) + b"CTR-P-AJRE")
+    import struct
+    wux = os.path.join(d, "c.wux")
+    sector = 0x8000
+    with open(wux, "wb") as fh:
+        fh.write(b"WUX0" + b"\x2e\xd0\x99\x10" + struct.pack("<IIQ", sector, 0, sector * 2)
+                 + b"\0" * 8 + struct.pack("<II", 0, 1))
+        fh.write(b"\0" * (sector - fh.tell()) + b"WUP-P-ARPE-0" + b"\0" * 20)
+    check("IDs from a Wii disc (RVZ), a 3DS cartridge and a Wii U disc (WUX)",
+          [g.game_code({"system": s, "rel": os.path.basename(p), "root": d, "folder": False})
+           for s, p in (("wii", rvz), ("n3ds", cia), ("wiiu", wux))], ["GZLE01", "AJRE", "ARPE"])
+    lib = os.path.join(HOME, "keyslib")
+    os.makedirs(os.path.join(lib, "Switch Eden Keys"), exist_ok=True)
+    write(os.path.join(lib, "Switch Eden Keys", "f.nca"), "x")
+    write(os.path.join(lib, "Game [0100152000022000].nsp"), "x")
+    check("a keys or firmware folder beside the games is not a game",
+          [x["title"] for x in g._system_games(lib, lib, "switch",
+                                               [{"launch": ("ext", [".nsp", ".nca"])}])],
+          ["Game"])
+
+
 def test_achievement_details():
     print("achievements: Start opens a game's menu; one achievement's details")
     check("Start is its own button, not A", g.BUTTONS[0x13b], "start")
@@ -2636,6 +2683,44 @@ def test_controllers_matched():
     check("Cemu: the DSU entry keeps its name, the SDL one gets the pad's",
           re.findall(r"<display_name>(.*?)</display_name>", text),
           ["Controller 1", pads[0]["name"]])
+
+    # A Wii U game set to the Pro Controller: player 1 is one for the game,
+    # same buttons, then the GamePad comes back.
+    gp = ("<emulated_controller><type>Wii U GamePad</type><profile>P</profile>"
+          "<controller><api>DSUController</api><uuid>0</uuid><mappings /></controller>"
+          "<controller><api>SDLController</api><uuid>0_x</uuid><mappings>"
+          "<entry><mapping>1</mapping><button>0</button></entry>"
+          "<entry><mapping>9</mapping><button>6</button></entry>"
+          "<entry><mapping>11</mapping><button>11</button></entry>"
+          "<entry><mapping>26</mapping><button>9</button></entry>"
+          "<entry><mapping>27</mapping><button>5</button></entry>"
+          "</mappings></controller></emulated_controller>")
+    write(os.path.join(cm, "controller0.xml"), gp)
+    check("Cemu Pro Controller: done for a GamePad player",
+          g.cemu_pro_controller(cm, held, log=lambda m: None), True)
+    pro = read(os.path.join(cm, "controller0.xml"))
+    check("same buttons as a Pro Controller: A, +, D-pad up, Home; no Screen, no motion source",
+          (re.findall(r"<type>(.*?)</type>", pro),
+           re.findall(r"<mapping>(\d+)</mapping>\s*<button>(\d+)</button>", pro),
+           "DSUController" in pro),
+          (["Wii U Pro Controller"], [("1", "0"), ("9", "6"), ("12", "11"), ("11", "5")], False))
+    check("not done twice (player 1 is no GamePad now)",
+          g.cemu_pro_controller(cm, held, log=lambda m: None), False)
+    g.put_back_cemu_players(cm, held, log=lambda m: None)
+    check("after the game the GamePad is back as it was",
+          read(os.path.join(cm, "controller0.xml")), gp)
+    g.cemu_pro_controller(cm, held, log=lambda m: None)
+    write(os.path.join(cm, "controller0.xml"), "<set up in Cemu during the game/>")
+    g.put_back_cemu_players(cm, held, log=lambda m: None)
+    check("changed in Cemu during the game: kept, the GamePad one beside it",
+          (read(os.path.join(cm, "controller0.xml")),
+           any(n.startswith("controller0.xml.before-") for n in os.listdir(cm))),
+          ("<set up in Cemu during the game/>", True))
+    g.set_wiiu_controller("ww", "pro")
+    check("the choice is per game", (g.wiiu_controller("ww"), g.wiiu_controller("other")),
+          ("pro", "gamepad"))
+    g.set_wiiu_controller("ww", "gamepad")
+    check("back to the GamePad leaves nothing behind", "ww" in g.ctl.load_choices(), False)
 
     # Eden: a controller's buttons from its SDL layout (Steam's virtual pad as
     # SDL3 describes it: xpad buttons, triggers on axes 2 and 5, a hat).
@@ -3463,7 +3548,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

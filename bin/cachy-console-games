@@ -1176,6 +1176,10 @@ def _system_games(root, folder, system, system_parsers):
         path = os.path.join(folder, name)
         if name.startswith(".") or not os.path.isdir(path):
             continue
+        # Keys, firmware and BIOS kept beside the games ("Switch Eden Keys")
+        # are not a game, even with an .nca or .bin inside.
+        if any(w in re.split(r"[\W_]+", name.lower()) for w in SKIP_WORDS):
+            continue
         launch = None
         for pat in inside:
             launch = _launch_file(path, "inside", pat, system=system)
@@ -1484,11 +1488,11 @@ def _libretro_index(repo):
 
 
 def _best_libretro_name(game, names):
-    want = norm(nice_title(game["stem"]))
+    want = fold(art_title(game))
     region = re.findall(r"\(([^)]*)\)", game["stem"])
     best, score = None, -1
     for n in names:
-        if norm(nice_title(n)) != want:
+        if fold(nice_title(n.replace("_", "&"))) != want:    # file names have "_" for "&"
             continue
         s = sum(r in n for r in region)
         if s > score:
@@ -1528,6 +1532,251 @@ def libretro_art(game):
     return out
 
 
+# GameTDB: box art for Nintendo's newer consoles (and PS3), the source Dolphin
+# itself uses, by the ID printed on the disc or cartridge (read from the file)
+# or, failing that, by the game's name in GameTDB's list of every game.
+GAMETDB_DB = "https://www.gametdb.com/{db}tdb.zip?LANG=ORIG{extra}"
+GAMETDB_ART = "https://art.gametdb.com/{plat}/{kind}/{region}/{id}.{ext}"
+GAMETDB = {   # system: (list, extra list options, picture folder, file type, sizes best first)
+    "gc": ("wii", "&WIIWARE=1&GAMECUBE=1", "wii", "png", ("cover",)),
+    "wii": ("wii", "&WIIWARE=1&GAMECUBE=1", "wii", "png", ("cover",)),
+    "wiiu": ("wiiu", "", "wiiu", "jpg", ("coverHQ", "coverM", "cover")),
+    "n3ds": ("3ds", "", "3ds", "jpg", ("coverHQ", "coverM", "cover")),
+    "nds": ("ds", "", "ds", "jpg", ("coverHQ", "coverM", "cover")),
+    "switch": ("switch", "", "switch", "jpg", ("coverHQ", "coverM", "cover")),
+    "ps3": ("ps3", "", "ps3", "jpg", ("coverHQ", "coverM", "cover")),
+}
+# The region letter of a disc ID -> GameTDB's picture folder.
+GAMETDB_REGIONS = {"E": "US", "N": "US", "J": "JA", "K": "KO", "W": "ZH", "C": "ZH",
+                   "P": "EN", "X": "EN", "Y": "EN", "Z": "EN", "D": "DE", "F": "FR",
+                   "S": "ES", "I": "IT", "H": "NL", "U": "AU", "R": "RU"}
+NAME_REGIONS = {"usa": "US", "us": "US", "america": "US", "japan": "JA", "ja": "JA",
+                "europe": "EN", "eu": "EN", "uk": "EN", "australia": "AU", "korea": "KO",
+                "germany": "DE", "france": "FR", "spain": "ES", "italy": "IT"}
+
+
+def fold(name):
+    """A name for comparing: accents, punctuation and case left out ("Pokémon
+    Legends: Arceus" = "Pokemon Legends Arceus"), "&" read as "and"."""
+    import unicodedata
+    name = unicodedata.normalize("NFKD", name.replace("&amp;", "&").replace("&", " and "))
+    return norm("".join(c for c in name if not unicodedata.combining(c)))
+
+
+def art_title(game):
+    """The game's name for finding its picture: as shown, less a scene
+    release number in front ("0339 - Sonic Advance")."""
+    title = re.sub(r"^\d{3,4}\s*-\s*", "", nice_title(game["stem"]))
+    return re.sub(r"\s*#\s*\w+$", "", title)          # "Avatar # GBA"
+
+
+def _gametdb_index(db, extra=""):
+    """{"ids": {id: [names]}} from GameTDB's list, fetched once a month."""
+    path = os.path.join(ART_DIR, "gametdb", f"{db}.json")
+    data = read_json(path, None)
+    if data and time.time() - data.get("at", 0) < 30 * 86400:
+        return data["ids"]
+    import io
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    import zipfile
+    try:
+        req = urllib.request.Request(GAMETDB_DB.format(db=db, extra=extra),
+                                     headers={"User-Agent": "cachy-console"})
+        with urllib.request.urlopen(req, timeout=60) as res:
+            blob = res.read()
+        z = zipfile.ZipFile(io.BytesIO(blob))
+        ids = {}
+        for _, el in ET.iterparse(z.open(z.namelist()[0])):
+            if el.tag != "game":
+                continue
+            gid = (el.findtext("id") or "").strip()
+            names = [re.sub(r"(\s*\([^)]*\))+\s*$", "", el.get("name") or "")]
+            names += [t.findtext("title") or "" for t in el.findall("locale")]
+            names = sorted({n.strip() for n in names if n and n.strip()})
+            if gid and names:
+                ids[gid] = names
+            el.clear()
+    except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError):
+        return data["ids"] if data else {}
+    write_json(path, {"at": time.time(), "ids": ids})
+    return ids
+
+
+def _read_at(path, offset, size):
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
+def game_code(game, path=None):
+    """The ID a game's disc or cartridge carries (GZLE01, ABJE, AMKE, BLUS30443),
+    read straight from the file's header; "" when this format doesn't show it
+    without unpacking."""
+    import struct
+    path = path or os.path.join(game.get("root") or library_root(), game["rel"])
+    system = game["system"]
+    try:
+        if game.get("folder") and system == "wiiu":
+            with open(os.path.join(path, "meta", "meta.xml"), encoding="utf-8",
+                      errors="replace") as fh:
+                meta = fh.read()
+            code = re.search(r"<product_code[^>]*>WUP-[A-Z]-(\w{4})<", meta)
+            company = re.search(r"<company_code[^>]*>\d*(\w\w)<", meta)
+            return code.group(1) + (company.group(1) if company else "") if code else ""
+        if game.get("folder") and system == "ps3":
+            for sfo in (os.path.join(path, "PS3_GAME", "PARAM.SFO"),
+                        os.path.join(path, "PARAM.SFO")):
+                if os.path.isfile(sfo):
+                    m = re.search(rb"[A-Z]{4}\d{5}", open(sfo, "rb").read())
+                    return m.group(0).decode() if m else ""
+            return ""
+        if game.get("folder"):
+            path = os.path.join(path, game["launch"])
+        ext = os.path.splitext(path)[1].lower()
+        if system in ("gc", "wii"):
+            head = _read_at(path, 0, 4)
+            if head in (b"RVZ\x01", b"WIA\x01"):
+                raw = _read_at(path, 0x58, 6)
+            elif head == b"WBFS":
+                raw = _read_at(path, 0x200, 6)
+            elif head == b"CISO":
+                raw = _read_at(path, 0x8000, 6)
+            elif ext in (".iso", ".gcm", ".ciso", ".nkit"):
+                raw = _read_at(path, 0, 6)
+            else:
+                return ""
+            text = raw.decode("ascii", "replace")
+            return text if re.fullmatch(r"[A-Z0-9]{6}", text) else ""
+        if system == "wiiu" and ext in (".wud", ".wux"):
+            raw = _read_at(path, 0, 10)
+            if raw[:4] == b"WUX0":
+                sector, = struct.unpack("<I", _read_at(path, 8, 4))
+                total, = struct.unpack("<Q", _read_at(path, 0x10, 8))
+                if not sector or sector & (sector - 1):
+                    return ""
+                count = -(-total // sector)
+                first, = struct.unpack("<I", _read_at(path, 0x20, 4))
+                data_at = -(-(0x20 + count * 4) // sector) * sector
+                raw = _read_at(path, data_at + first * sector, 10)
+            m = re.fullmatch(rb"WUP-[A-Z]-(\w{4})", raw)
+            return m.group(1).decode() if m else ""
+        if system == "nds" and ext in (".nds", ".dsi"):
+            code = _read_at(path, 0x0C, 4).decode("ascii", "replace")
+            return code if re.fullmatch(r"[A-Z0-9]{4}", code) else ""
+        if system == "n3ds" and ext in (".3ds", ".cci"):
+            if _read_at(path, 0x100, 4) != b"NCSD":
+                return ""
+            first, = struct.unpack("<I", _read_at(path, 0x120, 4))
+            raw = _read_at(path, first * 0x200 + 0x150, 10)
+            m = re.fullmatch(rb"CTR-[A-Z]-(\w{4})", raw)
+            return m.group(1).decode() if m else ""
+        if system == "ps3":
+            m = re.search(r"[A-Z]{4}-?\d{5}", game["stem"])
+            return m.group(0).replace("-", "") if m else ""
+    except (OSError, struct.error, UnicodeDecodeError):
+        return ""
+    return ""
+
+
+def gametdb_match(game, ids, found_id=""):
+    """GameTDB's ID for the game: the one its file carries (a Wii U disc names
+    only the first four letters), else the one whose name is the game's."""
+    if found_id in ids:
+        return found_id
+    if found_id:
+        near = sorted(i for i in ids if i.startswith(found_id))
+        if near:
+            return next((i for i in near if i.endswith("01")), near[0])
+    want = fold(art_title(game))
+    if not want:
+        return ""
+    hits = [i for i, names in ids.items() if any(fold(n) == want for n in names)]
+    if not hits:
+        return ""
+    # The file's own region first ("(USA)", "[US]"), then the game for every region.
+    tags = {t.strip().lower() for t in re.findall(r"[(\[]([^)\]]*)[)\]]", game["stem"])
+            for t in t.split(",")}
+    want_region = next((NAME_REGIONS[t] for t in tags if t in NAME_REGIONS), "US")
+
+    def score(i):
+        letter = i[3] if len(i) >= 4 and game["system"] != "switch" else ""
+        return (GAMETDB_REGIONS.get(letter) == want_region, i.endswith("A"), -len(i))
+    return max(sorted(hits), key=score)
+
+
+def gametdb_regions(game, gid):
+    first = []
+    if game["system"] == "ps3":
+        first = ["US" if gid[2:3] == "U" else "JA" if gid[2:3] in "JP" else "EN"]
+    elif len(gid) >= 4 and game["system"] != "switch":
+        first = [GAMETDB_REGIONS.get(gid[3], "US")]
+    tags = {t.strip().lower() for t in re.findall(r"[(\[]([^)\]]*)[)\]]", game["stem"])
+            for t in t.split(",")}
+    first += [NAME_REGIONS[t] for t in tags if t in NAME_REGIONS]
+    out = []
+    for r in first + ["US", "EN", "JA", "AU", "KO", "ZH"]:
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def gametdb_art(game):
+    """Box art from GameTDB for one game, cached: {"cover": path} or {}."""
+    spec = GAMETDB.get(game["system"])
+    if not spec:
+        return {}
+    db, extra, plat, ext, kinds = spec
+    folder = os.path.join(ART_DIR, game["id"], "gametdb")
+    dest = os.path.join(folder, f"cover.{ext}")
+    if os.path.exists(dest):
+        return {"cover": dest}
+    none = os.path.join(folder, "none")
+    if os.path.exists(none) and time.time() - os.path.getmtime(none) < 30 * 86400:
+        return {}
+    ids = _gametdb_index(db, extra)
+    if not ids:
+        return {}                         # offline: ask again next time
+    gid = gametdb_match(game, ids, game_code(game))
+    for kind in kinds if gid else ():
+        for region in gametdb_regions(game, gid):
+            got = _fetch(GAMETDB_ART.format(plat=plat, kind=kind, region=region, id=gid,
+                                            ext=ext), os.path.join(folder, f"{kind}-{region}.{ext}"))
+            if got is None:
+                return {}                 # the network went: try again later
+            if got:
+                os.replace(os.path.join(folder, f"{kind}-{region}.{ext}"), dest)
+                return {"cover": dest}
+    os.makedirs(folder, exist_ok=True)
+    open(none, "w").close()
+    return {}
+
+
+def cached_cover(game):
+    """A box art picture already fetched for the game (never downloads)."""
+    for path in (os.path.join(ART_DIR, game["id"], "libretro", "cover.png"),
+                 os.path.join(ART_DIR, game["id"], "gametdb", "cover.jpg"),
+                 os.path.join(ART_DIR, game["id"], "gametdb", "cover.png")):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def online_art(game):
+    """libretro's pictures, and GameTDB's box art where libretro has none."""
+    out = {}
+    try:
+        out.update(libretro_art(game))
+    except OSError:
+        pass
+    if "cover" not in out:
+        try:
+            out.update(gametdb_art(game))
+        except OSError:
+            pass
+    return out
+
+
 CARD_SIZE = (180, 270)
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
@@ -1554,7 +1803,7 @@ def card_picture(game, src):
 
 
 def game_pictures(game, online=True):
-    """The best picture of each kind: the NAS first, then libretro."""
+    """The best picture of each kind: the NAS first, then libretro, then GameTDB."""
     pics = {}
     try:
         pics.update(nas_art(game))
@@ -1562,11 +1811,8 @@ def game_pictures(game, online=True):
         pass
     if online and is_on(config().get("GAMES_ART_ONLINE"), default=True) and \
             any(k not in pics for k in ("cover", "hero", "logo")):
-        try:
-            for kind, path in libretro_art(game).items():
-                pics.setdefault(kind, path)
-        except OSError:
-            pass
+        for kind, path in online_art(game).items():
+            pics.setdefault(kind, path)
     return pics
 
 
@@ -3803,8 +4049,98 @@ def hold_cemu_players(folder, players, held=None, log=say):
     return moved
 
 
+# Wii U games where player 1 holds a Pro Controller instead of the GamePad
+# (kept with the other per-game controller choices, so on the NAS too).
+WIIU_PAD_KEY = "wiiu-controller"
+# Cemu's GamePad button numbers -> its Pro Controller's: the same up to −, then
+# the Pro Controller has Home where the GamePad has the D-pad; no Mic or Screen.
+VPAD_TO_PRO = {**{n: n for n in range(1, 11)}, **{n: n + 1 for n in range(11, 25)}, 27: 11}
+
+
+def wiiu_controller(game_id):
+    """"pro" or "gamepad": what player 1 holds in this Wii U game."""
+    return "pro" if ctl.load_choices().get(game_id, {}).get(WIIU_PAD_KEY) == "pro" \
+        else "gamepad"
+
+
+def set_wiiu_controller(game_id, kind):
+    ctl.set_game_layout(game_id, WIIU_PAD_KEY, "pro" if kind == "pro" else None)
+
+
+def pro_controller_xml(text):
+    """A Cemu GamePad player as a Pro Controller with the same buttons (the
+    GamePad's motion source, which a Pro Controller doesn't have, left out),
+    or None when the player isn't a GamePad."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(text)
+    kind = root.find("type")
+    if kind is None or kind.text != "Wii U GamePad":
+        return None
+    kind.text = "Wii U Pro Controller"
+    for ctrl in list(root.findall("controller")):
+        if (ctrl.findtext("api") or "") == "DSUController":
+            root.remove(ctrl)
+            continue
+        maps = ctrl.find("mappings")
+        for entry in list(maps) if maps is not None else []:
+            new = VPAD_TO_PRO.get(int(entry.findtext("mapping") or 0))
+            if new is None:
+                maps.remove(entry)
+            else:
+                entry.find("mapping").text = str(new)
+    if not root.findall("controller"):
+        return None
+    ET.indent(root, "\t")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, "unicode") + "\n"
+
+
+def cemu_pro_controller(folder, held=None, log=say):
+    """Player 1 as a Pro Controller for this game (its + opens the menu that
+    the GamePad shows on its touch screen). The GamePad setup is kept aside and
+    put back by put_back_cemu_players."""
+    held = held or cemu_held_dir()
+    path = os.path.join(folder, "controller0.xml")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        pro = pro_controller_xml(text)
+    except (OSError, ValueError, SyntaxError) as exc:
+        log(f"Cemu: player 1 stays as it is ({exc}).")
+        return False
+    if pro is None:
+        return False
+    os.makedirs(held, exist_ok=True)
+    shutil.copy2(path, os.path.join(held, "gamepad-controller0.xml"))
+    write_json(os.path.join(held, "gamepad-controller0.json"),
+               {"wrote": hashlib.sha256(pro.encode()).hexdigest()})
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(pro)
+    os.replace(tmp, path)
+    log("Cemu: player 1 holds a Pro Controller in this game.")
+    return True
+
+
 def put_back_cemu_players(folder, held=None, log=say):
     held = held or cemu_held_dir()
+    kept = os.path.join(held, "gamepad-controller0.xml")
+    if os.path.isfile(kept):
+        dst = os.path.join(folder, "controller0.xml")
+        wrote = read_json(os.path.join(held, "gamepad-controller0.json"), {}).get("wrote")
+        try:
+            with open(dst, "rb") as fh:
+                now = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            now = None
+        if now is not None and now != wrote:
+            # Changed in Cemu during the game: that stays, the GamePad one is kept.
+            shutil.move(kept, dst + f".before-{time.strftime('%Y%m%d-%H%M%S')}")
+        else:
+            os.replace(kept, dst)
+        try:
+            os.remove(os.path.join(held, "gamepad-controller0.json"))
+        except OSError:
+            pass
     try:
         names = sorted(n for n in os.listdir(held) if re.fullmatch(r"controller\d\.xml", n))
     except OSError:
@@ -4643,6 +4979,8 @@ class Session:
         if self.emu == "cemu":
             try:
                 hold_cemu_players(cemu_folder, len(pads), log=self.log)
+                if wiiu_controller(self.game["id"]) == "pro":
+                    cemu_pro_controller(cemu_folder, log=self.log)
             except OSError as exc:
                 self.log(f"Cemu's other players could not be set aside: {exc}")
         elif self.emu in ("dolphin", "primehack", "eden"):
@@ -5351,8 +5689,8 @@ def esde_entries(games):
 
 def _esde_cover(game):
     """A picture already here (no download): the NAS's own or libretro's cached."""
-    cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
-    if os.path.isfile(cached):
+    cached = cached_cover(game)
+    if cached:
         return cached
     try:
         return nas_art(game).get("cover")
@@ -5470,10 +5808,7 @@ def cmd_esde_sync(args):
         if is_on(config().get("GAMES_ART_ONLINE"), default=True):
             for g in read_library():
                 if not _esde_cover(g):
-                    try:
-                        libretro_art(g)
-                    except OSError:
-                        pass
+                    online_art(g)
     n = esde_sync()
     if n is None:
         say("ES-DE is not set up here (open it once first).")
@@ -9206,8 +9541,8 @@ def ui_classes():
         def small_cover(self, game, height=220):
             """The game's box art if this PC already has it (never fetched here)."""
             for path in (os.path.join(ART_DIR, game["id"], "card.png"),
-                         os.path.join(ART_DIR, game["id"], "libretro", "cover.png")):
-                if os.path.exists(path):
+                         cached_cover(game)):
+                if path and os.path.exists(path):
                     try:
                         return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, height, True)
                     except GLib.Error:
@@ -11053,14 +11388,9 @@ def ui_classes():
                 checked.add(game["id"])
                 src = self.covers.get(game["id"])
                 if src is None:
-                    cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
-                    src = game_pictures(game, online=False).get("cover") or \
-                        (cached if os.path.exists(cached) else None)
+                    src = game_pictures(game, online=False).get("cover") or cached_cover(game)
                 if src is None and is_on(config().get("GAMES_ART_ONLINE"), default=True):
-                    try:
-                        src = libretro_art(game).get("cover")
-                    except OSError:
-                        src = None
+                    src = online_art(game).get("cover")
                 if not src:
                     continue
                 self.covers[game["id"]] = src
@@ -11435,6 +11765,14 @@ def ui_classes():
                               f"{ctl.EMULATORS[emu_key].name} has more than one layout",
                               lambda: self.ask_buttons(game, emu_key, self.back_to(game),
                                                        self.back_to(game), force=True)))
+            if emu_key == "cemu":
+                pro = wiiu_controller(game["id"]) == "pro"
+                items.append((f"Controller: {'Pro Controller' if pro else 'Wii U GamePad'}",
+                              "+ opens the game's menus. Ⓐ: Wii U GamePad" if pro else
+                              "Menus on the GamePad's screen. Ⓐ: Pro Controller",
+                              lambda: (set_wiiu_controller(game["id"],
+                                                           "gamepad" if pro else "pro"),
+                                       self.open_game(game, focus="Controller"))))
             if emu_key in ONLINE_EMULATORS:
                 items.append(("Play online", ONLINE[emu_key][1], lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
@@ -11459,7 +11797,8 @@ def ui_classes():
                     "/".join(sorted(game_regions(x))) or x["stem"] for x in others),
                     lambda: self.pick_other(game, others)))
             items.append(("Back", None, lambda: self.show_grid(keep=game["id"])))
-            at = next((i for i, it in enumerate(items) if focus and it[0] == focus), 0)
+            at = next((i for i, it in enumerate(items) if focus and (
+                it[0] == focus or it[0].startswith(focus + ":"))), 0)
             self.choices(items, selected=at, box=right)
             right.pack_start(self.mode_label, False, False, 0)
             self.show_mode()
