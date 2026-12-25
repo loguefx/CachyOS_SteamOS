@@ -381,13 +381,30 @@ ALL_SETTINGS = (
                      "itself, and the two would overwrite each other. Otherwise: saves go "
                      "here after playing and newer ones come back before."),
     )),
+    ("expansions", "Decomps & PC ports", (
+        Setting("DECOMPS_AUTO_DOWNLOAD", "bool",
+                "Download new builds of ports for games on my NAS", "on",
+                hint="Once a day, the newest verified build of each port made from a game "
+                     "in your library goes to \"PC Ports\" on the NAS, checked against "
+                     "the catalog's checksum. Game files are never downloaded."),
+        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports installed on this PC", "on",
+                hint="A new build replaces the one installed here; saves and settings the "
+                     "port made itself are carried over, and the version before is kept "
+                     "until the new one has started once."),
+    )),
 )
+
+
+EXPANSIONS_HINT = ("Optional parts you can add to Cachy Console at any time. Each is "
+                   "downloaded to match the version of Cachy Console you have, and can be "
+                   "removed again; what it downloaded stays.")
 
 
 # The window's tabs, in order. Each group of settings above names its tab.
 TABS = (("video", "Video"), ("audio", "Audio"), ("controllers", "Controllers"),
         ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"),
-        ("emulators", "Emulators"), ("achievements", "Achievements"))
+        ("emulators", "Emulators"), ("achievements", "Achievements"),
+        ("expansions", "Expansions"))
 
 
 def groups_for(tab):
@@ -1066,6 +1083,8 @@ def run_gtk():
             self._settings(pages["emulators"], "emulators")
             self._settings(pages["achievements"], "achievements")
             self._achievements_rows(pages["achievements"])
+            self._expansions_rows(pages["expansions"])
+            self._settings(pages["expansions"], "expansions")
 
             # Steam: the button, the client, Decky, the couch tiles.
             page = pages["steam"]
@@ -1236,6 +1255,78 @@ def run_gtk():
                 self.ra_key.set_text(acct["key"])
             follow()
             self.refresh_ra_emulators()
+
+        def _expansions_rows(self, page):
+            """One row per expansion: what it is, and Download / Update / Remove."""
+            self._heading(page, "Expansions")
+            self._hint(page, EXPANSIONS_HINT)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            page.pack_start(box, False, False, 0)
+            tool = os.path.join(HERE, "cachy-console-expansions")
+
+            def show(items):
+                for child in box.get_children():
+                    box.remove(child)
+                if not items:
+                    self._hint(box, "The expansion tool is missing from this install.")
+                for e in items or []:
+                    frame = Gtk.Frame()
+                    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    inner.set_border_width(10)
+                    frame.add(inner)
+                    top = Gtk.Box(spacing=8)
+                    title = Gtk.Label(xalign=0)
+                    state = f"in, version {e['version']}" if e["installed"] else "not in"
+                    title.set_markup(f"<b>{GLib.markup_escape_text(e['title'])}</b>  "
+                                     f"<small>{GLib.markup_escape_text(state)}</small>")
+                    top.pack_start(title, True, True, 0)
+                    actions = (("Update", "update"), ("Remove", "remove")) if e["installed"] \
+                        else (("Download", "add"),)
+                    for label, verb in actions:
+                        b = Gtk.Button(label=label)
+                        if verb == "add":
+                            b.get_style_context().add_class("suggested-action")
+                        b.connect("clicked", lambda _b, v=verb, n=e["name"]: act(v, n))
+                        top.pack_end(b, False, False, 0)
+                    inner.pack_start(top, False, False, 0)
+                    about = Gtk.Label(label=e["about"], xalign=0)
+                    about.set_line_wrap(True)
+                    about.set_max_width_chars(64)
+                    about.get_style_context().add_class("dim-label")
+                    inner.pack_start(about, False, False, 0)
+                    box.pack_start(frame, False, False, 0)
+                box.show_all()
+
+            def listing():
+                try:
+                    out = subprocess.run([tool, "list", "--json"], capture_output=True,
+                                         text=True, timeout=30, check=False)
+                    return json.loads(out.stdout or "[]")
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    return []
+
+            def act(verb, name):
+                box.set_sensitive(False)
+                self.status.set_text({"add": "Downloading the expansion…",
+                                      "update": "Updating the expansion…",
+                                      "remove": "Removing the expansion…"}[verb])
+
+                def work():
+                    try:
+                        out = subprocess.run([tool, verb, name], capture_output=True,
+                                             text=True, timeout=600, check=False)
+                        text = (out.stdout + out.stderr).strip().splitlines()
+                        return text[-1] if text else ""
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        return str(exc)
+
+                def done(text):
+                    box.set_sensitive(True)
+                    self.status.set_text(text)
+                    in_background(listing, show, GLib.idle_add)
+                in_background(work, done, GLib.idle_add)
+
+            in_background(listing, show, GLib.idle_add)
 
         def refresh_ra_emulators(self):
             in_background(lambda: ra_emulator_text(ra().status()),
@@ -2135,6 +2226,50 @@ def run_tk():
 
     settings(pages["tv"], "tv")
     settings(pages["emulators"], "emulators")
+
+    page = pages["expansions"]
+    heading(page, "Expansions")
+    hint(page, EXPANSIONS_HINT)
+    exp_tool = os.path.join(HERE, "cachy-console-expansions")
+    exp_box = ttk.Frame(page)
+    exp_box.pack(fill="x")
+
+    def exp_list():
+        try:
+            out = subprocess.run([exp_tool, "list", "--json"], capture_output=True,
+                                 text=True, timeout=30, check=False)
+            return json.loads(out.stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return []
+
+    def exp_show(items):
+        for child in exp_box.winfo_children():
+            child.destroy()
+        for e in items:
+            line = ttk.Frame(exp_box)
+            line.pack(fill="x", pady=4)
+            state = f"in, version {e['version']}" if e["installed"] else "not in"
+            ttk.Label(line, text=f"{e['title']} ({state})").pack(side="left")
+            verbs = (("Remove", "remove"), ("Update", "update")) if e["installed"] \
+                else (("Download", "add"),)
+            for label, verb in verbs:
+                ttk.Button(line, text=label, command=lambda v=verb, n=e["name"]: exp_act(v, n)
+                           ).pack(side="right")
+            ttk.Label(exp_box, text=e["about"], wraplength=540, justify="left").pack(anchor="w")
+
+    def exp_act(verb, name):
+        status.set("Working on the expansion…")
+
+        def work():
+            out = subprocess.run([exp_tool, verb, name], capture_output=True, text=True,
+                                 timeout=600, check=False)
+            lines = (out.stdout + out.stderr).strip().splitlines()
+            return lines[-1] if lines else ""
+        in_background(work, lambda t: (status.set(t), in_background(
+            exp_list, exp_show, lambda f: root.after(0, f))), lambda f: root.after(0, f))
+
+    in_background(exp_list, exp_show, lambda f: root.after(0, f))
+    settings(page, "expansions")
 
     page = pages["steam"]
     settings(page, "steam", skip=("Advanced",))

@@ -15,7 +15,7 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.."
 
 scripts_with() {
     local pattern="$1" f
-    for f in bin/* share/root/* tools/* tests/* *.sh packaging/*.sh; do
+    for f in bin/* share/root/* tools/* tests/* *.sh packaging/*.sh expansions/*/*; do
         [[ -f "$f" ]] || continue
         grep -qE "$pattern" <<<"$(head -n1 -- "$f")" && printf '%s\n' "$f"
     done

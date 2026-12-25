@@ -22,7 +22,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
             cachy-console-games cachy-console-controllers cachy-console-achievements \
-            cachy-console-emulators; do
+            cachy-console-emulators cachy-console-expansions; do
     install_bin "$tool"
 done
 

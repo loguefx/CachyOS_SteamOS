@@ -1,0 +1,1004 @@
+#!/usr/bin/env python3
+"""Decomps & PC ports: native PC versions of your console games.
+
+  cachy-console-decomps catalog [--refresh]   fetch the catalog (once a day by itself)
+  cachy-console-decomps list [--owned] [--online] [--kind decomp|recomp|recreation]
+                             [--tag TAG] [--json]
+  cachy-console-decomps show SLUG [--json]    one port: tags, builds, the files it needs
+  cachy-console-decomps check SLUG [--json]   which of your NAS files it accepts
+  cachy-console-decomps download SLUG         the newest verified build, to the NAS
+  cachy-console-decomps sync [--quiet]        new builds for ports of games you own
+  cachy-console-decomps install SLUG          on this PC, with your game file in place
+  cachy-console-decomps play SLUG             start it (Windows builds run in Proton)
+  cachy-console-decomps uninstall SLUG        off this PC (saves are kept)
+  cachy-console-decomps status [--json]
+
+The port list comes from Quiver Launcher's public catalog (this works with
+Quiver Launcher; it is not part of it). Only builds the catalog verified are
+used, and every download is checked against the checksum it pinned. No game
+files are ever downloaded: each port is set up from your own copy on the NAS,
+and when the catalog names the exact dump a port needs, the file is checked
+against it first.
+
+Downloads go to "PC Ports/<port>/<version>/" in a NAS library folder, so every
+device shares them. Installs go to ~/.local/share/cachy-console/ports/<port>/.
+An update never loses a save: files the port made itself (saves, settings)
+are carried into the new version, and the old version is kept until the new
+one has started once.
+"""
+
+import fcntl
+import hashlib
+import importlib.machinery
+import importlib.util
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+API = os.environ.get("CACHY_DECOMPS_API") or "https://api.quiverlauncher.com/api/v1"
+XDG_CACHE = os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache")
+XDG_STATE = os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state")
+XDG_DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+XDG_CONFIG = os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config")
+CACHE = os.path.join(XDG_CACHE, NAME, "decomps")
+STATE = os.path.join(XDG_STATE, NAME, "decomps")
+PORTS = os.path.join(XDG_DATA, NAME, "ports")
+CATALOG = os.path.join(CACHE, "catalog.json")
+HASHES = os.path.join(CACHE, "hashes.json")
+INSTALLED = os.path.join(STATE, "installed.json")
+PORTS_FOLDER = "PC Ports"            # the same name cachy-console-games leaves out
+CATALOG_AGE = 86400
+KEEP_VERSIONS = 2                    # on the NAS, per port
+
+# Game Library system -> the catalog's console id.
+CONSOLES = {
+    "gc": "gcn", "n3ds": "3ds", "psx": "ps1", "xbox": "og xbox", "xbox360": "x360",
+    "genesis": "gen", "mastersystem": "sms", "gamegear": "gg", "sega32x": "32x",
+    "mame": "arcade", "fbneo": "arcade", "neogeo": "arcade", "psvita": "vita",
+    "amiga": "ami", "virtualboy": "vb",
+}
+ONLINE_TAGS = ("online multiplayer", "online co-op", "online coop", "netplay", "lan")
+KINDS = {
+    "decomp": ("decomp", "decompilation", "source port"),
+    "recomp": ("recomp", "recompilation", "static recompilation"),
+    "recreation": ("recreation", "remake", "reimplementation"),
+}
+ARCHIVES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
+            ".tar.zst")
+
+
+def say(*parts):
+    print(*parts, flush=True)
+
+
+def warn(msg):
+    print(f"cachy-console-decomps: {msg}", file=sys.stderr, flush=True)
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.{os.getpid()}.tmp"
+    with open(tmp, "w") as fh:
+        json.dump(data, fh, indent=1)
+    os.replace(tmp, path)
+
+
+# ---- the Game Library, borrowed -------------------------------------------
+
+_GAMES = None
+
+
+def games_module():
+    """cachy-console-games, loaded as a module: its library, config and NAS
+    helpers are the ones the rest of the app uses."""
+    global _GAMES
+    if _GAMES is None:
+        path = os.environ.get("CACHY_GAMES_TOOL") or shutil.which("cachy-console-games")
+        if not path:
+            here = os.path.dirname(os.path.realpath(__file__))
+            for p in (os.path.join(here, "..", "..", "bin", "cachy-console-games"),
+                      os.path.join(HOME, ".local", "bin", "cachy-console-games")):
+                if os.path.isfile(p):
+                    path = p
+                    break
+        if not path:
+            raise OSError("cachy-console-games is not installed")
+        loader = importlib.machinery.SourceFileLoader("ccgames", path)
+        spec = importlib.util.spec_from_loader("ccgames", loader)
+        _GAMES = importlib.util.module_from_spec(spec)
+        loader.exec_module(_GAMES)
+    return _GAMES
+
+
+def config():
+    try:
+        return games_module().config()
+    except Exception:            # noqa: BLE001 - a broken library must not stop ports
+        return {}
+
+
+def is_on(cfg, key, default=True):
+    v = str(cfg.get(key, "")).strip().lower()
+    if not v:
+        return default
+    return v in ("1", "on", "yes", "true")
+
+
+def library():
+    try:
+        return games_module().read_library()
+    except Exception:            # noqa: BLE001
+        return []
+
+
+def fold(text):
+    try:
+        return games_module().fold(text)
+    except Exception:            # noqa: BLE001
+        return re.sub(r"[^a-z0-9]", "", text.lower())
+
+
+def game_title(g):
+    try:
+        return games_module().art_title(g)
+    except Exception:            # noqa: BLE001
+        return g.get("title") or g.get("stem", "")
+
+
+# ---- the catalog ------------------------------------------------------------
+
+
+def api(path, params=None, timeout=30):
+    url = API.rstrip("/") + path
+    if params:
+        url += "?" + urllib.parse.urlencode(params)
+    req = urllib.request.Request(url, headers={"User-Agent": NAME,
+                                               "Accept": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.load(resp)
+    except urllib.error.HTTPError as e:
+        if e.code == 404:
+            return None
+        raise OSError(f"the catalog answered {e.code} for {path}") from e
+    except (urllib.error.URLError, TimeoutError) as e:
+        raise OSError(f"could not reach the catalog: {getattr(e, 'reason', e)}") from e
+    except ValueError as e:
+        raise OSError(f"the catalog's answer could not be read: {e}") from e
+
+
+def fetch_catalog():
+    items, cursor = [], None
+    for _ in range(200):
+        params = {"limit": 100, "projectTypes": "port", "platforms": "linux,windows"}
+        if cursor:
+            params["cursor"] = cursor
+        page = api("/apps", params) or {}
+        items.extend(page.get("items") or [])
+        cursor = page.get("nextCursor")
+        if page.get("isDone") or not cursor:
+            break
+    data = {"at": int(time.time()), "items": items}
+    write_json(CATALOG, data)
+    return items
+
+
+def catalog(refresh=False):
+    data = read_json(CATALOG)
+    if not refresh and data and time.time() - data.get("at", 0) < CATALOG_AGE:
+        return data["items"]
+    try:
+        return fetch_catalog()
+    except OSError as e:
+        if data:                  # offline: the last copy will do
+            warn(f"{e}; using the list from {time.strftime('%Y-%m-%d', time.localtime(data['at']))}")
+            return data["items"]
+        raise
+
+
+def find(slug, items=None):
+    for e in items if items is not None else catalog():
+        if e.get("slug") == slug:
+            return e
+    entry = (api(f"/apps/{urllib.parse.quote(slug)}") or {}).get("entry")
+    if not entry:
+        raise OSError(f"no port called {slug}")
+    return entry
+
+
+def tags(entry):
+    return [t.lower() for t in entry.get("tags") or []]
+
+
+def kinds(entry):
+    t = set(tags(entry))
+    found = [k for k, words in KINDS.items() if t & set(words)]
+    text = (entry.get("description") or "").lower()
+    if "rom hack" in text or "romhack" in text:
+        found.append("hack")
+    if "mod support" in t:
+        found.append("mods")
+    return found
+
+
+def online(entry):
+    t = tags(entry)
+    return any(o in t for o in ONLINE_TAGS)
+
+
+def summary(entry, owned=None):
+    return {
+        "slug": entry.get("slug"), "name": entry.get("name"),
+        "project": entry.get("projectName"), "console": console_of(entry),
+        "kinds": kinds(entry), "online": online(entry),
+        "linux": "linux" in (entry.get("supportedOS") or []),
+        "version": (entry.get("verified") or {}).get("version") or entry.get("lastReleaseVersion"),
+        "tags": entry.get("tags") or [], "description": entry.get("description", ""),
+        "art": (entry.get("libraryArt") or {}).get("capsule") or entry.get("artwork"),
+        "owned": [g["id"] for g in owned or []],
+    }
+
+
+def console_of(entry):
+    return (entry.get("basedOn") or {}).get("console") or (entry.get("consoles") or [""])[0]
+
+
+# ---- which ports are for games you have ------------------------------------
+
+
+def _title_keys(title):
+    """"Pokémon Red & Blue" -> fold of the whole and of each part, with and
+    without a leading "The" and a trailing "Version"."""
+    keys = set()
+    parts = [title] + re.split(r"\s+(?:\+|&|and|/)\s+", title)
+    for p in parts:
+        k = fold(p)
+        if not k:
+            continue
+        keys.add(k)
+        if k.startswith("the"):
+            keys.add(k[3:])
+        if k.endswith("version"):
+            keys.add(k[:-7])
+    return keys
+
+
+def owned_games(entry, games=None):
+    """The Game Library games this port is a version of."""
+    want = console_of(entry)
+    titles = set()
+    for g in entry.get("games") or []:
+        titles |= _title_keys(g.get("title") or "")
+    titles |= _title_keys(entry.get("name") or "")
+    found = []
+    for g in games if games is not None else library():
+        if CONSOLES.get(g["system"], g["system"]) != want:
+            continue
+        mine = _title_keys(game_title(g))
+        if mine & titles:
+            found.append(g)
+    return found
+
+
+def owned_ports(items=None, games=None):
+    games = library() if games is None else games
+    out = []
+    for e in items if items is not None else catalog():
+        have = owned_games(e, games)
+        if have:
+            out.append((e, have))
+    return out
+
+
+# ---- your game files against what a port accepts --------------------------
+
+
+def file_hashes(path):
+    """{"sha1": .., "sha256": ..}, remembered by path, size and time."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    memo = read_json(HASHES, {})
+    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}"
+    if key in memo:
+        return memo[key]
+    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            sha1.update(chunk)
+            sha256.update(chunk)
+    memo = read_json(HASHES, {})
+    memo[key] = {"sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
+    write_json(HASHES, memo)
+    return memo[key]
+
+
+def game_files(g):
+    root = os.path.join(g["root"], g["rel"])
+    if g.get("folder"):
+        return [os.path.join(root, f) for f in g.get("files") or []]
+    return [root]
+
+
+def launcher_of(entry, release=None):
+    base = dict(entry.get("launcher") or {})
+    base.update((release or {}).get("installationOverride") or {})
+    return base
+
+
+def check_setup(entry, games=None, release=None):
+    """[{slot, file, ok, why}] for each file the port needs, from your games."""
+    games = owned_games(entry) if games is None else games
+    out = []
+    for slot in launcher_of(entry, release).get("setupFiles") or []:
+        accepted = {(a.get("algo"), (a.get("value") or "").lower()): a.get("label", "")
+                    for a in slot.get("accepted") or []}
+        exts = tuple("." + x.lower().lstrip(".") for x in slot.get("extensions") or [])
+        result = {"slot": slot, "file": "", "ok": False, "label": "",
+                  "why": "none of your games is this one"}
+        if slot.get("kind") == "folder":
+            for g in games:
+                folder = os.path.join(g["root"], g["rel"])
+                need = slot.get("contains") or []
+                if os.path.isdir(folder) and all(
+                        os.path.exists(os.path.join(folder, n)) for n in need):
+                    result.update(file=folder, ok=True, why="")
+                    break
+            out.append(result)
+            continue
+        for g in games:
+            for path in game_files(g):
+                if exts and not path.lower().endswith(exts):
+                    continue
+                if not accepted:
+                    result.update(file=path, ok=True, why="")
+                    break
+                h = file_hashes(path)
+                for (algo, value), label in accepted.items():
+                    if h.get(algo) == value:
+                        result.update(file=path, ok=True, why="", label=label)
+                        break
+                else:
+                    labels = ", ".join(sorted({v for v in accepted.values() if v})) or "another dump"
+                    result.update(file=path, why=f"a different version; it needs {labels}")
+                if result["ok"]:
+                    break
+            if result["ok"]:
+                break
+        if not result["ok"] and slot.get("required") is False:
+            result["why"] = "optional"
+        out.append(result)
+    return out
+
+
+def setup_ready(checks):
+    return all(c["ok"] or c["slot"].get("required") is False for c in checks)
+
+
+# ---- builds -----------------------------------------------------------------
+
+
+def latest_release(entry):
+    page = api(f"/apps/{urllib.parse.quote(entry['slug'])}/releases", {"limit": 5}) or {}
+    for r in page.get("items") or []:
+        if not r.get("prerelease"):
+            return r
+    return (page.get("items") or [None])[0]
+
+
+def pick_asset(entry, release, linux_first=True):
+    """The build this PC runs: Linux x86-64 first, else Windows (in Proton)."""
+    filt = launcher_of(entry, release).get("releaseAssetFilter")
+    assets = [a for a in release.get("assets") or []
+              if a.get("checksum") and (a.get("architecture") or "x64") in ("x64", "x86_64",
+                                                                             "amd64", "")]
+    if filt:
+        try:
+            assets = [a for a in assets if re.search(filt, a.get("filename", ""))] or assets
+        except re.error:
+            pass
+
+    def usable(a):
+        name = a.get("filename", "").lower()
+        if a.get("os") == "linux":
+            return name.endswith(ARCHIVES) or name.endswith(".appimage") or "." not in name
+        if a.get("os") == "windows":
+            return name.endswith(ARCHIVES) or (name.endswith(".exe") and "setup" not in name
+                                               and "install" not in name)
+        return False
+
+    order = ("linux", "windows") if linux_first else ("windows", "linux")
+    for os_name in order:
+        for a in assets:
+            if a.get("os") == os_name and usable(a):
+                return a
+    return None
+
+
+def nas_ports_dirs(cfg=None):
+    try:
+        roots = games_module().library_roots(cfg or config())
+    except Exception:            # noqa: BLE001
+        roots = []
+    return [os.path.join(r, PORTS_FOLDER) for r in roots]
+
+
+def stored_versions(entry, cfg=None):
+    """[(version, folder, port.json)] already on the NAS, newest first."""
+    folder = launcher_of(entry).get("folderName") or entry["slug"]
+    found = []
+    for base in nas_ports_dirs(cfg):
+        meta = read_json(os.path.join(base, folder, "port.json"))
+        if not meta:
+            continue
+        for v in meta.get("versions") or []:
+            path = os.path.join(base, folder, v["version"], v["filename"])
+            if os.path.isfile(path):
+                found.append((v, path, meta))
+    found.sort(key=lambda x: x[0].get("releasedAt", 0), reverse=True)
+    return found
+
+
+def _free(path):
+    try:
+        st = os.statvfs(path)
+        return st.f_bavail * st.f_frsize
+    except OSError:
+        return 0
+
+
+def download(entry, force=False, log=say, cfg=None):
+    """The newest verified build onto the NAS. Returns its path."""
+    cfg = cfg or config()
+    release = latest_release(entry)
+    if not release:
+        raise OSError("it has no verified release")
+    asset = pick_asset(entry, release, is_on(cfg, "DECOMPS_LINUX_FIRST"))
+    if not asset:
+        raise OSError("no Linux or Windows build of it can be used here")
+    for v, path, _meta in stored_versions(entry, cfg):
+        if v["version"] == release["version"] and v["filename"] == asset["filename"] and not force:
+            return path
+    bases = [b for b in nas_ports_dirs(cfg) if os.path.isdir(os.path.dirname(b))]
+    if not bases:
+        raise OSError("no NAS library folder is reachable (GAMES_LIBRARY)")
+    need = int(asset.get("size") or 0) + (64 << 20)
+    bases.sort(key=lambda b: _free(os.path.dirname(b)), reverse=True)
+    base = bases[0]
+    if _free(os.path.dirname(base)) < need:
+        raise OSError("every NAS library drive is full")
+    folder = launcher_of(entry, release).get("folderName") or entry["slug"]
+    dest_dir = os.path.join(base, folder, release["version"])
+    dest = os.path.join(dest_dir, asset["filename"])
+    os.makedirs(dest_dir, exist_ok=True)
+    algo, _, want = (asset.get("checksum") or "").partition(":")
+    if algo not in ("sha256", "sha1", "sha512") or not want:
+        raise OSError("the build has no checksum to check it against")
+    h = hashlib.new(algo)
+    part = dest + ".part"
+    log(f"Downloading {entry.get('projectName') or entry['name']} {release['version']} "
+        f"({asset['filename']}, {int(asset.get('size') or 0) >> 20} MB)")
+    req = urllib.request.Request(asset["url"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            for chunk in iter(lambda: resp.read(1 << 20), b""):
+                h.update(chunk)
+                out.write(chunk)
+    except (urllib.error.URLError, OSError) as e:
+        _unlink(part)
+        raise OSError(f"the download failed: {getattr(e, 'reason', e)}") from e
+    if h.hexdigest() != want.lower():
+        _unlink(part)
+        raise OSError("the download is not the file the catalog checked; it was thrown away")
+    os.replace(part, dest)
+    meta_path = os.path.join(base, folder, "port.json")
+    meta = read_json(meta_path, {}) or {}
+    versions = [v for v in meta.get("versions") or [] if v["version"] != release["version"]]
+    versions.insert(0, {"version": release["version"], "filename": asset["filename"],
+                        "os": asset.get("os"), "checksum": asset["checksum"],
+                        "releasedAt": release.get("releasedAt", 0),
+                        "launcher": release.get("installationOverride") or {}})
+    for old in versions[KEEP_VERSIONS:]:
+        shutil.rmtree(os.path.join(base, folder, old["version"]), ignore_errors=True)
+    meta.update({"slug": entry["slug"], "name": entry.get("name"),
+                 "project": entry.get("projectName"), "console": console_of(entry),
+                 "tags": entry.get("tags") or [], "kinds": kinds(entry),
+                 "online": online(entry), "launcher": entry.get("launcher") or {},
+                 "description": entry.get("description", ""),
+                 "art": entry.get("libraryArt") or {}, "versions": versions[:KEEP_VERSIONS],
+                 "source": "Quiver Launcher catalog", "at": int(time.time())})
+    write_json(meta_path, meta)
+    log(f"  saved to {dest}")
+    return dest
+
+
+def _unlink(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+# ---- installing on this PC --------------------------------------------------
+
+
+def _within(base, path):
+    base = os.path.realpath(base)
+    return os.path.realpath(path) == base or os.path.realpath(path).startswith(base + os.sep)
+
+
+def unpack(archive, into):
+    name = archive.lower()
+    os.makedirs(into, exist_ok=True)
+    if name.endswith(".zip"):
+        with zipfile.ZipFile(archive) as z:
+            for info in z.infolist():
+                target = os.path.join(into, info.filename)
+                if not _within(into, target):
+                    raise OSError(f"the archive has a bad path: {info.filename}")
+                z.extract(info, into)
+                mode = info.external_attr >> 16
+                if mode & 0o111 and not info.is_dir():
+                    os.chmod(target, 0o755)
+    elif ".tar" in name or name.endswith((".tgz", ".txz")):
+        if name.endswith(".zst"):
+            subprocess.run(["tar", "--zstd", "-xf", archive, "-C", into], check=True)
+        else:
+            with tarfile.open(archive) as t:
+                t.extractall(into, filter="data")
+    elif name.endswith(".7z"):
+        tool = shutil.which("7z") or shutil.which("7za") or shutil.which("bsdtar")
+        if not tool:
+            raise OSError("unpacking a .7z needs 7zip (pacman -S 7zip)")
+        args = [tool, "-xf", archive, "-C", into] if tool.endswith("bsdtar") else \
+            [tool, "x", "-y", f"-o{into}", archive]
+        subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
+        for root, _dirs, files in os.walk(into):
+            for f in files:
+                if not _within(into, os.path.join(root, f)):
+                    raise OSError("the archive has a bad path")
+    else:                          # an AppImage, a bare program or a portable .exe
+        dest = os.path.join(into, os.path.basename(archive))
+        shutil.copy2(archive, dest)
+        os.chmod(dest, 0o755)
+    entries = [e for e in os.listdir(into) if not e.startswith(".")]
+    if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])):
+        inner = os.path.join(into, entries[0])
+        for e in os.listdir(inner):
+            os.replace(os.path.join(inner, e), os.path.join(into, e))
+        os.rmdir(inner)
+
+
+def file_list(folder):
+    out = {}
+    for root, _dirs, files in os.walk(folder):
+        for f in files:
+            p = os.path.join(root, f)
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out[os.path.relpath(p, folder)] = [st.st_size, int(st.st_mtime)]
+    return out
+
+
+def setup_root(root):
+    return {"data": XDG_DATA, "config": XDG_CONFIG, "localData": XDG_DATA}.get(root)
+
+
+def place_setup_files(entry, release, folder, checks):
+    """Copies of your game files where the port reads them. Returns the
+    command-line arguments and environment the others need."""
+    args, env, extra = [], {}, []
+    for c in checks:
+        slot = c["slot"]
+        if not c["ok"]:
+            if slot.get("required") is False:
+                continue
+            raise OSError(f"{slot.get('label', 'a game file')}: {c['why']}")
+        src = c["file"]
+        if slot.get("destination"):
+            base = setup_root(slot.get("root")) or folder
+            dest = os.path.join(base, slot["destination"])
+            if not _within(base, dest):
+                raise OSError("the catalog names a place outside the port's folder")
+        else:
+            dest = os.path.join(folder, "_game", os.path.basename(src))
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.isdir(src):
+            shutil.copytree(src, dest, dirs_exist_ok=True)
+        elif not (os.path.exists(dest) and os.path.getsize(dest) == os.path.getsize(src)):
+            shutil.copy2(src, dest + ".part")
+            os.replace(dest + ".part", dest)
+        extra.append(os.path.relpath(dest, folder) if _within(folder, dest) else dest)
+        if slot.get("positional"):
+            args.insert(0, dest)
+        elif slot.get("flag"):
+            flag = slot["flag"]
+            args += [flag + dest] if flag.endswith("=") else [flag, dest]
+        if slot.get("env"):
+            env[slot["env"]] = dest
+    return args, env, extra
+
+
+def find_program(entry, release, folder, os_name):
+    names = (launcher_of(entry, release).get("preferredExecutables") or {}).get(os_name) or []
+    if os_name == "linux" and not names:
+        setup = api(f"/apps/{urllib.parse.quote(entry['slug'])}/setup-file") or {}
+        try:
+            start = json.loads(setup.get("text") or "{}").get("start") or {}
+            names = start.get("program") or []
+            names = [names] if isinstance(names, str) else names
+        except ValueError:
+            names = []
+    for n in names:
+        for root, _dirs, files in os.walk(folder):
+            for f in files:
+                rel = os.path.relpath(os.path.join(root, f), folder)
+                if rel == n or f == os.path.basename(n):
+                    if os_name == "linux" and f.lower().endswith(".exe"):
+                        continue
+                    return rel
+    best = None
+    for root, _dirs, files in os.walk(folder):
+        if "_game" in os.path.relpath(root, folder).split(os.sep):
+            continue
+        for f in files:
+            p = os.path.join(root, f)
+            low = f.lower()
+            if os_name == "windows":
+                if not low.endswith(".exe") or re.search(r"unins|redist|crash|setup|vc_", low):
+                    continue
+            else:
+                try:
+                    with open(p, "rb") as fh:
+                        magic = fh.read(4)
+                except OSError:
+                    continue
+                if magic != b"\x7fELF" and not low.endswith(".appimage"):
+                    continue
+                if low.endswith(".so") or ".so." in low:
+                    continue
+            size = os.path.getsize(p)
+            if not best or size > best[0]:
+                best = (size, os.path.relpath(p, folder))
+    return best[1] if best else ""
+
+
+def installs():
+    return read_json(INSTALLED, {}) or {}
+
+
+def install(entry, log=say, cfg=None):
+    cfg = cfg or config()
+    stored = stored_versions(entry, cfg)
+    if not stored:
+        download(entry, log=log, cfg=cfg)
+        stored = stored_versions(entry, cfg)
+    if not stored:
+        raise OSError("the download is not on the NAS")
+    v, archive, _meta = stored[0]
+    release = {"version": v["version"], "installationOverride": v.get("launcher") or {}}
+    have = owned_games(entry)
+    checks = check_setup(entry, have, release)
+    if not setup_ready(checks):
+        bad = [c for c in checks if not c["ok"]]
+        raise OSError("; ".join(f"{c['slot'].get('label', 'game file')}: {c['why']}"
+                                for c in bad))
+    folder_name = launcher_of(entry, release).get("folderName") or entry["slug"]
+    folder = os.path.join(PORTS, folder_name)
+    record = installs().get(entry["slug"]) or {}
+    if record.get("version") == v["version"] and os.path.isdir(folder):
+        log(f"{entry.get('name')} {v['version']} is already on this PC.")
+        return folder
+    os.makedirs(PORTS, exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{folder_name}-", dir=PORTS)
+    try:
+        log(f"Unpacking {os.path.basename(archive)}")
+        unpack(archive, work)
+        shipped = file_list(work)
+        # Files the old version made itself -- saves, settings -- come along.
+        if os.path.isdir(folder):
+            old_shipped = set(record.get("files") or {})
+            for rel in file_list(folder):
+                if rel in old_shipped or rel.split(os.sep)[0] == "_game":
+                    continue
+                if rel in shipped:
+                    continue
+                dst = os.path.join(work, rel)
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                shutil.copy2(os.path.join(folder, rel), dst)
+        for f in launcher_of(entry, release).get("filesToAdd") or []:
+            p = os.path.join(work, f)
+            if _within(work, p) and not os.path.exists(p):
+                os.makedirs(os.path.dirname(p), exist_ok=True)
+                open(p, "a").close()
+        args, env, extra = place_setup_files(entry, release, work, checks)
+        os_name = v.get("os") or "linux"
+        program = find_program(entry, release, work, os_name)
+        if not program:
+            raise OSError("its folder holds no program to start")
+        os.chmod(os.path.join(work, program), 0o755)
+    except (OSError, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise OSError(f"could not set it up: {e}") from e
+    os.chmod(work, 0o755)
+    added = [f for f in launcher_of(entry, release).get("filesToAdd") or []]
+    ours = {**shipped, **{rel: [0, 0] for rel in extra + added if not os.path.isabs(rel)}}
+    previous = folder + ".previous"
+    if os.path.isdir(folder):
+        shutil.rmtree(previous, ignore_errors=True)
+        os.replace(folder, previous)
+    os.replace(work, folder)
+    all_installs = installs()
+    all_installs[entry["slug"]] = {
+        "slug": entry["slug"], "name": entry.get("name"), "project": entry.get("projectName"),
+        "version": v["version"], "os": os_name, "folder": folder, "program": program,
+        "args": args, "env": env, "files": ours, "game_files": extra,
+        "games": [g["id"] for g in have], "online": online(entry), "kinds": kinds(entry),
+        "previous": record.get("version", ""),
+        "at": int(time.time()), "started": False,
+    }
+    write_json(INSTALLED, all_installs)
+    log(f"{entry.get('name')} ({entry.get('projectName')}) {v['version']} is ready to play.")
+    return folder
+
+
+def uninstall(slug, log=say):
+    all_installs = installs()
+    rec = all_installs.pop(slug, None)
+    if not rec:
+        log("It is not on this PC.")
+        return
+    folder = rec["folder"]
+    # Saves the port made in its own folder are kept, never deleted.
+    keep = os.path.join(STATE, "kept", os.path.basename(folder) + time.strftime("-%Y%m%d-%H%M%S"))
+    shipped = set(rec.get("files") or {})
+    for rel in file_list(folder):
+        if rel in shipped or rel.split(os.sep)[0] == "_game":
+            continue
+        dst = os.path.join(keep, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        shutil.copy2(os.path.join(folder, rel), dst)
+    shutil.rmtree(folder, ignore_errors=True)
+    shutil.rmtree(folder + ".previous", ignore_errors=True)
+    write_json(INSTALLED, all_installs)
+    log(f"Removed {rec['name']}." + (f" Its saves and settings are in {keep}"
+                                       if os.path.isdir(keep) else ""))
+
+
+# ---- playing ----------------------------------------------------------------
+
+
+def proton():
+    """A Proton from Steam's library: Experimental first, else the newest."""
+    roots = [os.path.join(HOME, ".steam", "steam"), os.path.join(XDG_DATA, "Steam")]
+    found = []
+    for r in roots:
+        for sub in ("steamapps/common", "compatibilitytools.d"):
+            d = os.path.join(r, sub)
+            try:
+                names = os.listdir(d)
+            except OSError:
+                continue
+            for n in names:
+                if n.lower().startswith(("proton", "ge-proton")) and \
+                        os.path.isfile(os.path.join(d, n, "proton")):
+                    found.append((n, os.path.join(d, n)))
+    if not found:
+        return "", roots[0]
+    for n, path in found:
+        if n == "Proton - Experimental":
+            return path, roots[0]
+    return max(found)[1], roots[0]
+
+
+def command(rec):
+    exe = os.path.join(rec["folder"], rec["program"])
+    env = dict(os.environ)
+    env.update(rec.get("env") or {})
+    if rec.get("os") == "windows":
+        prefix = os.path.join(STATE, "prefixes", rec["slug"])
+        os.makedirs(prefix, exist_ok=True)
+        tool, client = proton()
+        env["STEAM_COMPAT_DATA_PATH"] = prefix
+        env["STEAM_COMPAT_CLIENT_INSTALL_PATH"] = client
+        if tool:
+            return [os.path.join(tool, "proton"), "run", exe, *rec.get("args", [])], env
+        if shutil.which("umu-run"):
+            env.update({"WINEPREFIX": os.path.join(prefix, "pfx"), "GAMEID": "umu-default"})
+            return ["umu-run", exe, *rec.get("args", [])], env
+        raise OSError("a Windows build needs Proton (install it from Steam) or umu-launcher")
+    return [exe, *rec.get("args", [])], env
+
+
+def play(slug):
+    rec = installs().get(slug)
+    if not rec:
+        entry = find(slug)
+        install(entry)
+        rec = installs()[slug]
+    argv, env = command(rec)
+    proc = subprocess.Popen(argv, cwd=os.path.dirname(os.path.join(rec["folder"], rec["program"])),
+                            env=env)
+    started = time.time()
+    code = proc.wait()
+    # The new version ran: the one before it is no longer needed.
+    if time.time() - started > 20 and code == 0:
+        all_installs = installs()
+        if slug in all_installs and not all_installs[slug].get("started"):
+            all_installs[slug]["started"] = True
+            write_json(INSTALLED, all_installs)
+            shutil.rmtree(rec["folder"] + ".previous", ignore_errors=True)
+    return code
+
+
+# ---- the daily run ----------------------------------------------------------
+
+
+def sync(quiet=False):
+    cfg = config()
+    log = (lambda *a: None) if quiet else say
+    if not is_on(cfg, "DECOMPS_AUTO_DOWNLOAD"):
+        log("Automatic downloads are off (DECOMPS_AUTO_DOWNLOAD).")
+        return 0
+    items = catalog(refresh=True)
+    failed = 0
+    for entry, _games in owned_ports(items):
+        if not pick_asset_ok(entry):
+            continue
+        try:
+            download(entry, log=log, cfg=cfg)
+        except OSError as e:
+            failed += 1
+            warn(f"{entry['slug']}: {e}")
+            continue
+        rec = installs().get(entry["slug"])
+        if rec and is_on(cfg, "DECOMPS_AUTO_UPDATE"):
+            try:
+                install(entry, log=log, cfg=cfg)
+            except OSError as e:
+                warn(f"{entry['slug']}: {e}")
+    return 1 if failed else 0
+
+
+def pick_asset_ok(entry):
+    return bool({"linux", "windows"} & set(entry.get("supportedOS") or []))
+
+
+def lock():
+    os.makedirs(STATE, exist_ok=True)
+    fh = open(os.path.join(STATE, "lock"), "w")
+    fcntl.flock(fh, fcntl.LOCK_EX)
+    return fh
+
+
+# ---- command line -----------------------------------------------------------
+
+
+def main(argv):
+    cmd = argv[0] if argv else "status"
+    args = argv[1:]
+    as_json = "--json" in args
+    pos = [a for a in args if not a.startswith("--")]
+    try:
+        if cmd in ("-h", "--help", "help"):
+            print(__doc__)
+            return 0
+        if cmd == "catalog":
+            items = catalog(refresh="--refresh" in args)
+            say(f"{len(items)} ports for Linux or Windows.")
+            return 0
+        if cmd == "list":
+            items = catalog()
+            games = library()
+            rows = []
+            kind = args[args.index("--kind") + 1] if "--kind" in args[:-1] else ""
+            tag = args[args.index("--tag") + 1].lower() if "--tag" in args[:-1] else ""
+            for e in items:
+                have = owned_games(e, games)
+                if "--owned" in args and not have:
+                    continue
+                if "--online" in args and not online(e):
+                    continue
+                if kind and kind not in kinds(e):
+                    continue
+                if tag and tag not in tags(e):
+                    continue
+                rows.append(summary(e, have))
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                for r in rows:
+                    marks = " ".join(filter(None, ["online" if r["online"] else "",
+                                                   *r["kinds"], "linux" if r["linux"] else "windows"]))
+                    say(f"{r['slug']:60} {r['console']:8} {marks}")
+                say(f"{len(rows)} ports.")
+            return 0
+        if cmd == "show" and pos:
+            e = find(pos[0])
+            s = summary(e, owned_games(e))
+            s["needs"] = [{"label": f.get("label"), "dumps": [a.get("label") for a in f.get("accepted") or []]}
+                          for f in launcher_of(e).get("setupFiles") or []]
+            if as_json:
+                print(json.dumps(s))
+            else:
+                for k, v in s.items():
+                    say(f"{k:12} {v}")
+            return 0
+        if cmd == "check" and pos:
+            e = find(pos[0])
+            checks = check_setup(e)
+            rows = [{"label": c["slot"].get("label"), "ok": c["ok"], "file": c["file"],
+                     "dump": c["label"], "why": c["why"]} for c in checks]
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                if not rows:
+                    say("It names no game file: the port asks for it itself when it starts.")
+                for r in rows:
+                    say(f"{'OK ' if r['ok'] else 'NO '} {r['label']}: "
+                        f"{r['file'] or '-'}{'  (' + r['why'] + ')' if r['why'] else ''}")
+            return 0 if setup_ready(checks) else 1
+        if cmd == "download" and pos:
+            with lock():
+                download(find(pos[0]), force="--force" in args)
+            return 0
+        if cmd == "sync":
+            with lock():
+                return sync(quiet="--quiet" in args)
+        if cmd == "install" and pos:
+            with lock():
+                install(find(pos[0]))
+            return 0
+        if cmd == "uninstall" and pos:
+            with lock():
+                uninstall(pos[0])
+            return 0
+        if cmd == "play" and pos:
+            return play(pos[0])
+        if cmd == "status":
+            data = read_json(CATALOG) or {}
+            inst = installs()
+            out = {"catalog_at": data.get("at", 0), "ports": len(data.get("items") or []),
+                   "installed": list(inst.values()), "nas": nas_ports_dirs()}
+            if as_json:
+                print(json.dumps(out))
+            else:
+                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(out["catalog_at"])) \
+                    if out["catalog_at"] else "never"
+                say(f"Catalog: {out['ports']} ports (fetched {when})")
+                say(f"NAS folders: {', '.join(out['nas']) or 'none set (GAMES_LIBRARY)'}")
+                for r in out["installed"]:
+                    say(f"  on this PC: {r['name']} ({r['project']}) {r['version']} [{r['os']}]")
+            return 0
+    except OSError as e:
+        warn(str(e))
+        return 1
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

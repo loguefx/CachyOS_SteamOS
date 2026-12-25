@@ -1,0 +1,7 @@
+{
+  "name": "decomps",
+  "version": "0.1.0",
+  "programs": ["cachy-console-decomps"],
+  "units": ["systemd/cachy-console-decomps.service", "systemd/cachy-console-decomps.timer"],
+  "enable": ["cachy-console-decomps.timer"]
+}

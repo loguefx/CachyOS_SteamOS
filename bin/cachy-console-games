@@ -490,6 +490,9 @@ DISPLAY = {
 }
 # Folders that hold no games: BIOS files, keys, firmware, and saves (ours too).
 SKIP_WORDS = ("bios", "saves", "save", "keys", "firmware", "prodkeys")
+# Where the Decomps & PC ports expansion keeps its downloads on the NAS: not
+# console games, so the scan leaves it to the expansion.
+PORTS_FOLDER = "PC Ports"
 # What to launch when a game folder holds several files: a playlist or cue
 # sheet names the rest, so it goes first.
 LAUNCH_ORDER = (".m3u", ".cue", ".gdi", ".ccd", ".toc", ".chd", ".rvz", ".iso", ".cso",
@@ -935,6 +938,8 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
                 continue
             rel = os.path.relpath(path, root)
             if rel.lower() in ignore or name.lower() in ignore:
+                continue
+            if level == 0 and name == PORTS_FOLDER:
                 continue
             key = norm(name)
             system = by_path.get(rel.lower()) or aliases.get(key)
@@ -1778,6 +1783,14 @@ def online_art(game):
 
 
 CARD_SIZE = (180, 270)
+SIDEBAR_WIDTH = 300
+PANEL_WIDTH = 440
+PANEL_GAMES = 8          # games in Home's achievements panel
+# What each place is called down the left, and its picture.
+PAGE_TITLES = {"On this PC": "Home"}
+NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Saves": "💾",
+             "Not recognised": "❔", "Check": "🩺"}
+NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
 
@@ -9115,7 +9128,7 @@ window.np-overlay { background-color: transparent; }
 .np-text { color: #ffffff; font-size: 20px; }
 window { background-color: #0e1116;
          background-image: linear-gradient(180deg, #141a23 0%, #0b0e13 100%); }
-.title { font-size: 34px; font-weight: bold; color: #ffffff; }
+.title { font-size: 38px; font-weight: bold; color: #ffffff; }
 .subtitle { font-size: 20px; color: #9aa4b2; }
 .hint { font-size: 18px; color: #9aa4b2; }
 .mode { font-size: 18px; color: #c9d1d9; }
@@ -9151,7 +9164,8 @@ flowboxchild:selected .card-title, flowboxchild:focus .card-title { color: #ffff
                                                                      font-weight: bold; }
 .card-badge { font-size: 13px; color: #8b949e; padding: 1px 10px; border-radius: 10px; }
 .card-here { color: #0d1117; background-color: #3fb950; font-weight: bold; }
-.cover { background-color: #161b22; border-radius: 10px; border: 3px solid transparent; }
+.cover { background-color: #161b22; border-radius: 12px; border: 3px solid transparent;
+         box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); }
 flowboxchild:selected .cover, flowboxchild:focus .cover {
     border-color: #ffffff; box-shadow: 0 0 22px rgba(88, 166, 255, 0.55); }
 .details { background-color: rgba(22, 27, 34, 0.92); border-radius: 14px;
@@ -9182,6 +9196,34 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
                  border: none; }
 .ach-bar progress { min-height: 8px; border-radius: 4px; background-color: #ffd25a;
                    background-image: none; border: none; }
+.sidebar { background-color: rgba(255, 255, 255, 0.035); border-radius: 22px;
+           padding: 24px 14px 18px 14px; border: 1px solid rgba(255, 255, 255, 0.05); }
+.brand { font-size: 26px; font-weight: bold; color: #ffffff; padding: 0 14px; }
+.brand-sub { font-size: 15px; color: #8b949e; padding: 2px 14px 6px 14px; }
+.nav-group { font-size: 12px; font-weight: bold; color: #6e7681; letter-spacing: 2px;
+             padding: 12px 14px 4px 14px; }
+.nav, .nav-on { padding: 7px 14px; border-radius: 12px; }
+.nav-on { background-image: linear-gradient(90deg, #2f81f7 0%, #1f6feb 100%);
+          box-shadow: 0 4px 16px rgba(31, 111, 235, 0.35); }
+.nav-icon { font-size: 18px; min-width: 26px; }
+.nav-text { font-size: 18px; color: #c9d1d9; }
+.nav-on .nav-text { color: #ffffff; font-weight: bold; }
+.nav-count { font-size: 15px; color: #6e7681; }
+.nav-on .nav-count { color: rgba(255, 255, 255, 0.8); }
+.nav-hint { font-size: 14px; color: #6e7681; padding: 10px 14px 0 14px; }
+.panel { background-color: rgba(22, 27, 34, 0.85); border-radius: 22px;
+         padding: 22px 20px; border: 1px solid rgba(255, 255, 255, 0.06); }
+.panel-title { font-size: 22px; font-weight: bold; color: #ffffff; }
+.panel-user { font-size: 22px; font-weight: bold; color: #ffffff; }
+.panel-sub { font-size: 15px; color: #ffd25a; }
+.panel-note { font-size: 16px; color: #ffd25a; }
+.panel-hint { font-size: 14px; color: #6e7681; }
+.panel-list row { padding: 10px 14px; margin: 3px 0; border-radius: 12px;
+                  background-color: rgba(255, 255, 255, 0.04); }
+.panel-list row:selected { background-color: #1f6feb; }
+.panel-row-title { font-size: 17px; color: #ffffff; }
+.panel-row-sub { font-size: 14px; color: #9aa4b2; }
+.panel-list row:selected .panel-row-sub { color: #ffffff; }
 """
 
 
@@ -9271,6 +9313,38 @@ def game_emulator(game, parsers=None):
     """The emulator key a game plays with, or None."""
     parser = pick_parser(game["system"], parsers if parsers is not None else load_parsers())
     return emulator_key(launcher_path(parser["exe"])) if parser else None
+
+
+def decomps_tool():
+    """The Decomps & PC ports expansion's program, when it is added."""
+    if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
+        return os.environ["CACHY_DECOMPS_TOOL"]
+    return shutil.which(f"{NAME}-decomps") or ""
+
+
+def port_facts(r):
+    kinds = {"decomp": "Decompilation", "recomp": "Recompilation", "recreation": "Recreation",
+             "hack": "ROM hack", "mods": "Mods"}
+    parts = [DISPLAY.get(next((k for k, v in PORT_CONSOLES.items() if v == r.get("console")),
+                              r.get("console", "")), r.get("console", "").upper())]
+    parts.append("Linux" if r.get("linux") else "Windows (Proton)")
+    if r.get("online"):
+        parts.append("Online play")
+    parts += [kinds[k] for k in r.get("kinds") or [] if k in kinds]
+    if r.get("installed"):
+        parts.append("On this PC")
+    return "  ·  ".join(p for p in parts if p)
+
+
+# Game Library system -> the port catalog's console id (the same table as the
+# expansion's; a system not here has the same id in both).
+PORT_CONSOLES = {
+    "gc": "gcn", "n3ds": "3ds", "psx": "ps1", "xbox": "og xbox", "xbox360": "x360",
+    "genesis": "gen", "mastersystem": "sms", "gamegear": "gg", "sega32x": "32x",
+    "mame": "arcade", "psvita": "vita", "amiga": "ami", "virtualboy": "vb",
+    **{k: k for k in ("nes", "snes", "n64", "gb", "gbc", "gba", "nds", "wii", "wiiu",
+                      "switch", "ps2", "ps3", "psp", "dreamcast", "saturn", "segacd")},
+}
 
 
 def ui_classes():
@@ -10245,8 +10319,12 @@ def ui_classes():
         def tabs(self):
             state = load_state()
             shown, self.versions = one_per_game(self.games, state)
-            out = [("On this PC", [g for g in self.games if is_installed(g, state)]),
-                   ("All games", shown)]
+            here = [g for g in self.games if is_installed(g, state)]
+            # Home: the game played last first, then the ones never played yet.
+            here.sort(key=lambda g: -state["games"].get(g["id"], {}).get("played", 0))
+            out = [("On this PC", here), ("All games", shown)]
+            if decomps_tool():
+                out.append(("PC Ports", self.port_rows()))
             systems = {}
             for g in shown:
                 systems.setdefault(g["system"], []).append(g)
@@ -10260,9 +10338,6 @@ def ui_classes():
             report = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
             if report:
                 out.append(("Not recognised", report))
-            if achievements_on():
-                # Next to All games, where it's found: not past every console.
-                out.insert(2, ("Achievements", getattr(self, "ach_games", None) or []))
             checks = getattr(self, "checks", None)
             out.append(("Check", [c for c in checks if c["level"] != "ok"]
                         if checks is not None else []))
@@ -10284,6 +10359,8 @@ def ui_classes():
             self.nas_mark = None
             GLib.timeout_add_seconds(LIBRARY_LOOK_EVERY, self.look_for_new_games)
             threading.Thread(target=self.read_saves, daemon=True).start()
+            if decomps_tool():
+                threading.Thread(target=self.load_ports, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
             threading.Thread(target=self.warm_covers, daemon=True).start()
             threading.Thread(target=self.tidy_tiles, daemon=True).start()
@@ -10553,89 +10630,6 @@ def ui_classes():
             self.show_grid()
 
         # -- RetroAchievements: your games, then one game's achievements
-        def achievements_page(self, scroll):
-            games = getattr(self, "ach_games", None)
-            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            scroll.add(inner)
-            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
-                                 b=self.quit)
-            if games is None:
-                self.label(getattr(self, "ach_error", "") or
-                           "Asking RetroAchievements for your games…", "facts", inner)
-                if not getattr(self, "ach_loading", False):
-                    self.ach_loading = True
-                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
-                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
-                self.win.show_all()
-                return
-            prof = getattr(self, "ach_profile", None) or {}
-            head = Gtk.Box(spacing=18)
-            pic = prof.get("pic_path", "")
-            if pic:
-                head.pack_start(self.ach_picture(pic, 64), False, False, 0)
-            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            who.set_valign(Gtk.Align.CENTER)
-            self.label(prof.get("User") or ach.load_account()["user"], "ach-user", who)
-            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
-                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
-            head.pack_start(who, True, True, 0)
-            inner.pack_start(head, False, False, 0)
-            signed = (prof.get("emulators") or {}).get("retroarch")
-            if not signed:
-                self.label("Your emulators aren't earning achievements yet: they need your "
-                           "RetroAchievements password once.", "ach-note", inner)
-            if not games:
-                self.label("None of the games on this PC have achievements yet. Every "
-                           "game's page has Achievements, to see a game's list before "
-                           "playing it.", "facts", inner)
-            self.list = Gtk.ListBox()
-            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-            self.list.connect("row-activated", lambda lb, row: row.callback())
-            if not signed:
-                row = Gtk.ListBoxRow()
-                row.callback = self.ach_signin
-                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-                self.label("Sign the emulators in", "choice", text, wrap=False)
-                self.label("RetroArch, Dolphin, PCSX2 and PPSSPP, with one password. "
-                           "It isn't kept anywhere.", "detail", text)
-                row.add(text)
-                self.list.add(row)
-            for g in games:
-                total = int(g.get("NumPossibleAchievements") or 0)
-                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
-                row = Gtk.ListBoxRow()
-                row.callback = lambda g=g: self.open_achievement_game(g)
-                box = Gtk.Box(spacing=18)
-                if g.get("icon_path"):
-                    box.pack_start(self.ach_picture(g["icon_path"], 64), False, False, 0)
-                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-                text.set_valign(Gtk.Align.CENTER)
-                self.label(g.get("Title", ""), "choice", text, wrap=False)
-                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements" +
-                           ("  ·  on this PC, not played yet" if g.get("on_pc") else
-                            f"  ·  {int(g.get('ScoreAchieved') or 0)} of "
-                            f"{int(g.get('PossibleScore') or 0)} points"), "detail", text)
-                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
-                bar.get_style_context().add_class("ach-bar")
-                text.pack_start(bar, False, False, 0)
-                box.pack_start(text, True, True, 0)
-                if total and got == total:
-                    done = Gtk.Label(label="★ Mastered")
-                    done.get_style_context().add_class("ach-mastered")
-                    box.pack_end(done, False, False, 0)
-                row.add(box)
-                self.list.add(row)
-            inner.pack_start(self.list, False, False, 0)
-            self.list.set_focus_vadjustment(scroll.get_vadjustment())
-            self.handlers["a"] = lambda: (self.list.get_selected_row()
-                                          and self.list.get_selected_row().callback())
-            self.label("Ⓐ see achievements    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
-            self.win.show_all()
-            row = self.list.get_row_at_index(0)
-            if row:
-                self.list.select_row(row)
-                row.grab_focus()
-
         def ach_signin(self):
             """The password, typed on the TV -> RetroArch signs in (hidden) and
             the others get its sign-in. The password is never kept."""
@@ -10715,9 +10709,8 @@ def ui_classes():
                 self.ach_profile, self.ach_error = prof, err
                 if games is not None:
                     self.ach_games = games
-                if self.tab_is("Achievements") and self.flow is None and \
-                        not getattr(self, "ach_open", None):
-                    self.show_grid()
+                if self.tab_is("On this PC") and not getattr(self, "ach_open", None):
+                    self.fill_panel()
                 return False
             GLib.idle_add(done)
 
@@ -10967,12 +10960,25 @@ def ui_classes():
                 self.art_gen += 1
             self.clear(wide=True)
             here = len(tabs[0][1])
+            self.in_panel, self.panel_list = False, None
+            # Left: where you are (a list that never runs off the screen).
+            # Right: that place's heading and contents.
+            shell = Gtk.Box(spacing=40)
+            self.box.pack_start(shell, True, True, 0)
+            shell.pack_start(self.sidebar(tabs, here), False, False, 0)
+            main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+            shell.pack_start(main, True, True, 0)
+            self.box = main
             top = Gtk.Box(spacing=24)
-            heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             top.pack_start(heading, True, True, 0)
-            self.label("Game Library", "title", heading)
-            self.status_label = self.label(f"{len(self.games)} games on your NAS  ·  {here} on this "
-                                           "PC", "subtitle", heading)
+            self.label(PAGE_TITLES.get(name, name), "title", heading)
+            sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
+                   if name == "On this PC" else
+                   f"{len(items)} native PC versions of games you own" if name == "PC Ports"
+                   else
+                   f"{len(items)} on your NAS" if name not in NOT_GAME_TABS else "")
+            self.status_label = self.label(sub, "subtitle", heading)
             prof = getattr(self, "ach_profile", None)
             if prof and achievements_on():
                 pts = Gtk.Label(label=f"🏆  {prof.get('User', '')}  ·  "
@@ -10985,34 +10991,18 @@ def ui_classes():
             self.badges = {}
             note = self.dl_text() or getattr(self, "ready_note", "")
             if note:
-                self.status_label.set_text(self.status_label.base + "  ·  " + note)
-            strip = Gtk.Box(spacing=8)
-            active = None
-            for i, (tname, titems) in enumerate(tabs):
-                # The count in brackets: "PlayStation 6" read as a console.
-                lab = Gtk.Label()
-                lab.set_markup(f"{GLib.markup_escape_text(tname)} "
-                               f"<span alpha='55%'>({len(titems)})</span>")
-                lab.get_style_context().add_class("tab-on" if i == self.tab else "tab")
-                strip.pack_start(lab, False, False, 0)
-                if i == self.tab:
-                    active = lab
-            scroll_tabs = Gtk.ScrolledWindow()
-
-            def reveal(*_):
-                # The selected tab scrolled into view: L/R past the edge of the strip.
-                if active is not None:
-                    a = active.get_allocation()
-                    scroll_tabs.get_hadjustment().clamp_page(a.x - 40, a.x + a.width + 40)
-            strip.connect("size-allocate", reveal)
-            # Scrolls with the selection, without a bar drawn over the names.
-            scroll_tabs.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
-            scroll_tabs.add(strip)
-            scroll_tabs.set_min_content_height(48)
-            self.box.pack_start(scroll_tabs, False, False, 0)
+                self.status_label.set_text(" · ".join(filter(None, [self.status_label.base,
+                                                                    note])))
             scroll = Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            self.box.pack_start(scroll, True, True, 0)
+            if name == "On this PC" and achievements_on():
+                # Home: your games, and beside them how far you are in each.
+                body = Gtk.Box(spacing=28)
+                body.pack_start(scroll, True, True, 0)
+                body.pack_end(self.ach_panel(), False, False, 0)
+                self.box.pack_start(body, True, True, 0)
+            else:
+                self.box.pack_start(scroll, True, True, 0)
             if name == "Saves":
                 self.flow = None
                 self.saves_page(scroll)
@@ -11027,9 +11017,10 @@ def ui_classes():
                 scroll.destroy()
                 self.check_page()
                 return False
-            if name == "Achievements":
+            if name == "PC Ports":
                 self.flow = None
-                self.achievements_page(scroll)
+                scroll.destroy()
+                self.ports_page(items)
                 return False
             if name == "Not recognised":
                 self.flow = None
@@ -11123,7 +11114,6 @@ def ui_classes():
             old = self.grid_scroll.get_child()
             if old is not None:
                 self.grid_scroll.remove(old)
-            systems = sorted({g["system"] for g in items}, key=lambda x: DISPLAY.get(x, x))
             self.flows, self.pending_cards = [], []
             if not items:
                 self.flow = self.new_flow()
@@ -11132,21 +11122,6 @@ def ui_classes():
                 self.label(f"No games here match “{self.query}”." if q else
                            "Nothing here yet.", "facts", inner)
                 inner.pack_start(self.flow, False, False, 0)
-            elif self.grid_name == "On this PC" and len(systems) > 1:
-                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                for system in systems:
-                    group = [g for g in items if g["system"] == system]
-                    head = Gtk.Label(xalign=0)
-                    head.set_markup(f"{GLib.markup_escape_text(DISPLAY.get(system, system))}"
-                                    f"  <span alpha='55%'>{len(group)}</span>")
-                    head.get_style_context().add_class("section")
-                    inner.pack_start(head, False, False, 0)
-                    self.flow = self.new_flow()
-                    for g in group:
-                        self.flow.add(self.make_card(g))
-                    self.flows.append(self.flow)
-                    inner.pack_start(self.flow, False, False, 0)
-                self.flow = self.flows[0]
             else:
                 self.flow = self.new_flow()
                 self.flows = [self.flow]
@@ -11274,12 +11249,14 @@ def ui_classes():
             card.pack_start(t, False, False, 0)
             busy = self.downloading and self.downloading["game"]["id"] == g["id"]
             here = is_installed(g, state)
+            home = getattr(self, "grid_name", "") == "On this PC"
             badge = Gtk.Label(label="Downloading" if busy else
                               "Waiting to download" if g["id"] in waiting else
+                              DISPLAY.get(g["system"], g["system"]) if home and here else
                               "On this PC" if here else human(g["size"]), xalign=0.5)
             self.badges[g["id"]] = badge
             badge.get_style_context().add_class("card-badge")
-            if here and not busy:
+            if here and not busy and not home:
                 badge.get_style_context().add_class("card-here")
             badge.set_halign(Gtk.Align.CENTER)
             card.pack_start(badge, False, False, 0)
@@ -11313,6 +11290,8 @@ def ui_classes():
             """Move the selection by cards and rows. Done here rather than by
             GTK's own cursor keys, which need keyboard focus that a window in
             the TV session does not always have."""
+            if getattr(self, "in_panel", False):
+                return self.panel_move(dx, dy)
             if not self.flow:
                 return
             if dy > 0 and self.pending_cards:
@@ -11328,6 +11307,8 @@ def ui_classes():
             width = kids[0].get_allocated_width() or 1
             cols = max(1, min(len(kids), self.flow.get_allocated_width() // width))
             j = i + dx + dy * cols
+            if dx > 0 and (j >= len(kids) or j // cols != i // cols) and self.panel_rows():
+                return self.panel_enter()       # past the last card of a row: the panel
             if dy and j >= len(kids) and i // cols < (len(kids) - 1) // cols:
                 j = len(kids) - 1          # down into a short last row
             if not 0 <= j < len(kids):
@@ -11345,9 +11326,309 @@ def ui_classes():
 
         def activate(self, focus=None):
             """A: the game's page. Start: the same page, on `focus` (Achievements)."""
+            if getattr(self, "in_panel", False):
+                row = self.panel_list.get_selected_row()
+                if row is not None:
+                    row.callback()
+                return
             sel = self.flow.get_selected_children() if self.flow else []
             if sel:
                 self.open_game(sel[0].game, focus=focus)
+
+        # -- PC Ports (the Decomps & PC ports expansion)
+        def load_ports(self):
+            tool = decomps_tool()
+            data = {"owned": [], "installed": [], "error": ""}
+            try:
+                out = subprocess.run([tool, "list", "--owned", "--json"], capture_output=True,
+                                     text=True, timeout=300)
+                data["owned"] = json.loads(out.stdout or "[]")
+                if out.returncode:
+                    data["error"] = out.stderr.strip().splitlines()[-1] if out.stderr else ""
+                out = subprocess.run([tool, "status", "--json"], capture_output=True,
+                                     text=True, timeout=60)
+                data["installed"] = json.loads(out.stdout or "{}").get("installed", [])
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                data["error"] = str(exc)
+
+            def done():
+                self.ports = data
+                if self.tab_is("PC Ports") and getattr(self, "port_open", None) is None:
+                    self.show_grid(keep=False)
+                return False
+            GLib.idle_add(done)
+
+        def port_rows(self):
+            data = getattr(self, "ports", None)
+            if not data:
+                return []
+            here = {r["slug"]: r for r in data["installed"]}
+            rows = [{**r, "installed": here.get(r["slug"])} for r in data["owned"]]
+            rows.sort(key=lambda r: (not r["installed"], not r["online"], r["name"] or "",
+                                     r["project"] or ""))
+            return rows
+
+        def ports_page(self, rows):
+            if getattr(self, "ports", None) is None:
+                self.label("Looking for ports of the games on your NAS…", "facts")
+            elif not rows:
+                self.label(self.ports.get("error") or "None of the games on your NAS has a PC "
+                           "port in the catalog yet.", "facts")
+            else:
+                self.choices([(f"{r['name']}  ·  {r['project']}", port_facts(r),
+                               lambda r=r: self.port_page(r)) for r in rows],
+                             selected=min(getattr(self, "port_sel", 0), len(rows) - 1))
+                self.list.connect("row-selected", lambda lb, row: setattr(
+                    self, "port_sel", row.get_index() if row else 0))
+            self.label("Ⓐ choose    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            if self.list:
+                row = self.list.get_selected_row() or self.list.get_row_at_index(0)
+                if row:
+                    self.list.select_row(row)
+                    row.grab_focus()
+
+        def list_move(self, step):
+            if not self.list:
+                return
+            row = self.list.get_selected_row()
+            i = (row.get_index() if row else 0) + step
+            nxt = self.list.get_row_at_index(max(0, i))
+            if nxt:
+                self.list.select_row(nxt)
+                nxt.grab_focus()
+
+        def port_page(self, r):
+            self.port_open = r
+            tool = decomps_tool()
+            back = self.ports_back
+            inst = r.get("installed")
+
+            def run_tool(verb, title, sub):
+                def work():
+                    out = subprocess.run([tool, verb, r["slug"]], capture_output=True,
+                                         text=True)
+                    lines = (out.stdout + out.stderr).strip().splitlines()
+                    return out.returncode == 0, lines[-1] if lines else ""
+
+                def done(result):
+                    ok, text = result
+                    self.ports = None
+                    threading.Thread(target=self.load_ports, daemon=True).start()
+                    self.message("Done" if ok else "Not done",
+                                 text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
+                                 back)
+                self.busy(title, sub, work, done)
+
+            def play():
+                def work():
+                    return subprocess.run([tool, "play", r["slug"]]).returncode
+
+                self.busy(f"Playing {r['name']}", "Close the game to come back here.", work,
+                          lambda code: back())
+
+            items = []
+            if inst:
+                items.append(("Play", f"Version {inst['version']}" +
+                              ("  ·  runs in Proton" if inst.get("os") == "windows" else ""),
+                              play))
+                items.append(("Update", "Get the newest verified build, saves kept",
+                              lambda: run_tool("install", "Updating…",
+                                               "Your saves and settings come along.")))
+                items.append(("Remove from this PC", "Its saves are kept",
+                              lambda: run_tool("uninstall", "Removing…", "")))
+            else:
+                items.append(("Install", "Downloads the build to your NAS, then sets it up "
+                              "here with your copy of the game",
+                              lambda: run_tool("install", "Setting it up…",
+                                               "Downloading the build and checking your "
+                                               "game file.")))
+            items.append(("Back", None, back))
+            desc = r.get("description") or ""
+            self.page(f"{r['name']}", f"{r['project']}  ·  {port_facts(r)}", "Ⓐ choose    Ⓑ back")
+            if desc:
+                self.label(desc, "facts")
+            self.choices(items)
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def ports_back(self):
+            self.port_open = None
+            self.show_grid(keep=False)
+
+        # -- Home's achievements panel
+        def ach_panel(self):
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel.get_style_context().add_class("panel")
+            panel.set_size_request(PANEL_WIDTH, -1)
+            self.label("Achievements", "panel-title", panel, wrap=False)
+            self.panel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel.pack_start(self.panel_box, True, True, 0)
+            self.fill_panel()
+            return panel
+
+        def fill_panel(self):
+            box = getattr(self, "panel_box", None)
+            if box is None:
+                return
+            for child in box.get_children():
+                box.remove(child)
+            self.panel_list = None
+            games = getattr(self, "ach_games", None)
+            if games is None:
+                self.label(getattr(self, "ach_error", "") or
+                           "Asking RetroAchievements…", "panel-note", box)
+                if not getattr(self, "ach_loading", False):
+                    self.ach_loading = True
+                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
+                box.show_all()
+                return
+            prof = getattr(self, "ach_profile", None) or {}
+            head = Gtk.Box(spacing=14)
+            if prof.get("pic_path"):
+                head.pack_start(self.ach_picture(prof["pic_path"], 56), False, False, 0)
+            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            who.set_valign(Gtk.Align.CENTER)
+            self.label(prof.get("User") or ach.load_account().get("user", ""), "panel-user",
+                       who, wrap=False)
+            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
+                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore",
+                       "panel-sub", who, wrap=False)
+            head.pack_start(who, True, True, 0)
+            box.pack_start(head, False, False, 0)
+            signed = (prof.get("emulators") or {}).get("retroarch")
+            self.panel_list = Gtk.ListBox()
+            self.panel_list.get_style_context().add_class("panel-list")
+            self.panel_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.panel_list.connect("row-activated", lambda lb, row: row.callback())
+            if not signed:
+                self.label("Your emulators aren't earning achievements yet.", "panel-note",
+                           box)
+                row = Gtk.ListBoxRow()
+                row.callback = self.ach_signin
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                self.label("Sign the emulators in", "panel-row-title", text, wrap=False)
+                self.label("One password, never kept", "panel-row-sub", text, wrap=False)
+                row.add(text)
+                self.panel_list.add(row)
+            # The games on this PC first, then what was played elsewhere.
+            ordered = sorted(games, key=lambda g: not g.get("on_pc"))
+            for g in ordered[:PANEL_GAMES]:
+                total = int(g.get("NumPossibleAchievements") or 0)
+                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
+                row = Gtk.ListBoxRow()
+                row.callback = lambda g=g: self.open_achievement_game(g)
+                line = Gtk.Box(spacing=12)
+                if g.get("icon_path"):
+                    line.pack_start(self.ach_picture(g["icon_path"], 44), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                text.set_valign(Gtk.Align.CENTER)
+                t = self.label(g.get("Title", ""), "panel-row-title", text, wrap=False)
+                t.set_ellipsize(3)
+                t.set_max_width_chars(26)
+                pct = int(100 * got / total) if total else 0
+                self.label(f"{got} of {total} achievements" +
+                           (f"  ·  {pct}%" if total else ""), "panel-row-sub", text,
+                           wrap=False)
+                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
+                bar.get_style_context().add_class("ach-bar")
+                text.pack_start(bar, False, False, 0)
+                line.pack_start(text, True, True, 0)
+                if total and got == total:
+                    star = Gtk.Label(label="★")
+                    star.get_style_context().add_class("ach-mastered")
+                    line.pack_end(star, False, False, 0)
+                row.add(line)
+                self.panel_list.add(row)
+            if not games:
+                self.label("None of your games here has achievements yet. ☰ on a game "
+                           "shows its list.", "panel-note", box)
+            box.pack_start(self.panel_list, False, False, 0)
+            if self.panel_rows():
+                self.label("→ from the last card to get here", "panel-hint", box,
+                           wrap=False)
+            box.show_all()
+
+        def panel_rows(self):
+            lb = getattr(self, "panel_list", None)
+            return lb.get_children() if lb is not None else []
+
+        def panel_enter(self):
+            rows = self.panel_rows()
+            if not rows:
+                return
+            self.in_panel = True
+            row = self.panel_list.get_selected_row() or rows[0]
+            self.panel_list.select_row(row)
+            row.grab_focus()
+            if getattr(self, "keys_label", None) is not None:
+                self.keys_label.set_text("Ⓐ open    ← back to your games    Ⓑ close")
+
+        def panel_move(self, dx, dy):
+            rows = self.panel_rows()
+            if dx < 0 or not rows:
+                self.in_panel = False
+                self.panel_list.unselect_all()
+                sel = self.flow.get_selected_children() if self.flow else []
+                if sel:
+                    self.select_card(self.flow, sel[0])
+                if getattr(self, "keys_label", None) is not None:
+                    self.keys_label.set_text(self.grid_keys())
+                return
+            if dy:
+                cur = self.panel_list.get_selected_row()
+                i = rows.index(cur) if cur in rows else 0
+                row = rows[max(0, min(len(rows) - 1, i + dy))]
+                self.panel_list.select_row(row)
+                row.grab_focus()
+
+        # -- the list of places down the left
+        def sidebar(self, tabs, here):
+            side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            side.get_style_context().add_class("sidebar")
+            side.set_size_request(SIDEBAR_WIDTH, -1)
+            self.label("Game Library", "brand", side, wrap=False)
+            self.label(f"{len(self.games)} games  ·  {here} on this PC", "brand-sub", side,
+                       wrap=False)
+            items = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            active = None
+            group = None
+            for i, (tname, titems) in enumerate(tabs):
+                g_name = ("Library" if tname in ("On this PC", "All games", "PC Ports") else
+                          "More" if tname in NOT_GAME_TABS else "Consoles")
+                if g_name != group:
+                    group = g_name
+                    self.label(group.upper(), "nav-group", items, wrap=False)
+                line = Gtk.Box(spacing=12)
+                line.get_style_context().add_class("nav-on" if i == self.tab else "nav")
+                icon = Gtk.Label(label=NAV_ICONS.get(tname, "🎮"))
+                icon.get_style_context().add_class("nav-icon")
+                line.pack_start(icon, False, False, 0)
+                text = Gtk.Label(label=PAGE_TITLES.get(tname, tname), xalign=0)
+                text.set_ellipsize(3)
+                text.get_style_context().add_class("nav-text")
+                line.pack_start(text, True, True, 0)
+                count = Gtk.Label(label=str(len(titems)) if titems else "")
+                count.get_style_context().add_class("nav-count")
+                line.pack_end(count, False, False, 0)
+                items.pack_start(line, False, False, 0)
+                if i == self.tab:
+                    active = line
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+            scroll.add(items)
+
+            def reveal(*_):
+                if active is not None:
+                    a = active.get_allocation()
+                    scroll.get_vadjustment().clamp_page(a.y - 60, a.y + a.height + 60)
+            items.connect("size-allocate", reveal)
+            side.pack_start(scroll, True, True, 0)
+            self.label("Ⓛ Ⓡ  move between these", "nav-hint", side, wrap=False)
+            return side
 
         def switch(self, step):
             self.searching, self.entry = False, None

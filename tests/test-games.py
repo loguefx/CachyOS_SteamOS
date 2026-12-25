@@ -3244,15 +3244,18 @@ def test_library_screen_and_achievements():
             seen["cards later"] = len(st.flow.get_children())
             seen["details"] = (st.detail_title.get_text(),
                                st.card_title(st.flow.get_selected_children()[0].game))
-            st.tab = [t[0] for t in st.tabs()].index("Achievements")
+            st.tab = 0
             st.show_grid(keep=False)
+            seen["sidebar"] = "Home" in texts(st.win) and "All games" in texts(st.win)
             GLib.timeout_add(300, ach_wait)
             return False
 
         def ach_wait():
-            if getattr(st, "ach_games", None) is None:
+            if getattr(st, "ach_games", None) is None or not st.panel_rows():
                 return True
             seen["games page"] = texts(st.win)
+            st.panel_enter()
+            seen["in panel"] = st.in_panel
             st.handlers["a"]()
             GLib.timeout_add(300, game_wait)
             return False
@@ -3263,7 +3266,7 @@ def test_library_screen_and_achievements():
                 return True
             seen["game page"] = words
             st.handlers["b"]()
-            seen["back"] = st.tab_is("Achievements")
+            seen["back"] = st.tab_is("On this PC")
             seen["finished"] = True
             Gtk.main_quit()
             return False
@@ -3277,9 +3280,10 @@ def test_library_screen_and_achievements():
         g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
         for k, v in orig.items():
             setattr(g.ach, k, v)
-    check("no Achievements tab while it's off, one when on, next to All games",
-          ("Achievements" in seen["tabs off"], seen["tabs on"].index("Achievements")),
-          (False, 2))
+    check("no Achievements tab: achievements are on Home, beside your games",
+          ("Achievements" in seen["tabs off"], "Achievements" in seen["tabs on"],
+           seen.get("sidebar"), seen.get("in panel")),
+          (False, False, True, True))
     check("Achievements on each game's page, with its count", seen["entry"], (True, True))
     check("a few cards at once, the rest soon after",
           (seen.get("cards at once"), seen.get("cards later")),
@@ -3419,7 +3423,7 @@ def test_save_watcher():
 
 
 def test_on_this_pc_sections_and_search():
-    print("On this PC: a section per console, and search")
+    print("Home: one grid of the games on this PC, each card naming its console, and search")
     if not broadway():
         print("  (skipped: no broadwayd)")
         return
@@ -3440,10 +3444,13 @@ def test_on_this_pc_sections_and_search():
         while Gtk.events_pending():
             Gtk.main_iteration_do(False)
         seen["sections"] = len(st.flows)
-        first = st.flows.index(st.flow)
-        for _ in range(3):
-            st.move(0, 1)
-        seen["moved on"] = st.flows.index(st.flow) > first
+        kids = st.flow.get_children()
+        seen["console on card"] = all(
+            g.DISPLAY.get(c.game["system"], c.game["system"]) in
+            [w.get_text() for w in c.get_child().get_children() if isinstance(w, Gtk.Label)]
+            for c in kids)
+        st.move(1, 0)
+        seen["moved on"] = kids.index(st.flow.get_selected_children()[0]) == 1
         st.on_action("select")
         seen["typing"] = st.entry is not None
         target = st.card_title(next(x for x in games if x["id"] in pick))
@@ -3460,13 +3467,14 @@ def test_on_this_pc_sections_and_search():
         st.win.destroy()
     finally:
         g.is_installed = orig
-    check("a section per console", seen["sections"], len(systems))
-    check("↓ moves on into the next console's section", seen["moved on"], True)
+    check("one grid, each card naming its console", (seen["sections"],
+                                                       seen["console on card"]), (1, True))
+    check("→ moves to the next card", seen["moved on"], True)
     check("the View button opens the search", seen["typing"], True)
     check("the list narrows to what's typed", target in seen["found"] and
           all(g.norm(target) in g.norm(t) for t in seen["found"]), True)
     check("Ⓐ goes back to the cards, the search kept", seen["kept"], (True, target))
-    check("Ⓑ clears it", seen["cleared"], ("", len(systems)))
+    check("Ⓑ clears it", seen["cleared"], ("", 1))
 
 
 def test_without_emudeck():

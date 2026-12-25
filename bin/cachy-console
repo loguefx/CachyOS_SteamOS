@@ -104,6 +104,8 @@ CFG = {
     "EMUDECK": "ask",
     "EMUDECK_UPDATE_GAMES": "on",
     "EMULATOR_UPDATES": "on",
+    "DECOMPS_AUTO_DOWNLOAD": "on",
+    "DECOMPS_AUTO_UPDATE": "on",
     "EMUDECK_ROMS_FROM": "",
     "EMUDECK_SAVES_TO": "",
     "GAMES_LIBRARY": "",
