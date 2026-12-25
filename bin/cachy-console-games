@@ -1792,6 +1792,8 @@ NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Onl
              "Achievements": "🏆", "Saves": "💾",
              "Not recognised": "❔", "Check": "🩺"}
 NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
+HINT_KEYS = {"Ⓐ": "a", "Ⓑ": "b", "Ⓧ": "x", "Ⓨ": "y", "Ⓛ": "lb", "Ⓡ": "rb", "☰": "start",
+             "Ⓥ": "select"}
 ONLINE_FRESH = 30        # seconds a look at the lobbies is shown before looking again
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
@@ -9256,6 +9258,12 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
                                margin: 0; }
 .online-game label { font-size: 22px; font-weight: bold; color: #ffffff; }
 .online-closed .choice { color: #8b949e; }
+button.hint-button { padding: 2px 10px; min-height: 0; border-radius: 8px;
+                     background-image: none; box-shadow: none; border: none; }
+button.hint-button label { color: #8b949e; font-size: 18px; }
+button.hint-button:hover { background-color: rgba(88, 166, 255, 0.16); }
+button.hint-button:hover label { color: #ffffff; }
+.nav:hover { background-color: rgba(255, 255, 255, 0.06); }
 """
 
 
@@ -9671,6 +9679,9 @@ def ui_classes():
             self.win.set_default_size(1280, 720)
             self.win.connect("destroy", lambda *_: self.quit())
             self.win.connect("key-press-event", self.on_key)
+            # A mouse's own Back button does what Ⓑ does.
+            self.win.connect("button-release-event", lambda _w, ev: ev.button == 8 and (
+                self.on_action("b") or True))
             self.outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
             self.win.add(self.outer)
             self.box = None
@@ -9701,7 +9712,53 @@ def ui_classes():
                 self.outer.pack_start(self.box, True, True, 0)
             self.footer = []
 
+        def hint_bar(self, text):
+            """A hint line ("Ⓐ choose    Ⓑ back") as buttons a mouse can press:
+            each does what its controller button does."""
+            bar = Gtk.Box(spacing=6)
+            bar.get_style_context().add_class("hint")
+            for part in re.split(r"\s{3,}", text.strip()):
+                keys = [HINT_KEYS[ch] for ch in part if ch in HINT_KEYS]
+                if not keys:
+                    lab = Gtk.Label(label=part, xalign=0)
+                    lab.get_style_context().add_class("hint")
+                    bar.pack_start(lab, False, False, 0)
+                    continue
+                if len(keys) == 2 and keys == ["lb", "rb"]:
+                    words = part.replace("Ⓛ", "").replace("Ⓡ", "").strip()
+                    for key, glyph in (("lb", "Ⓛ"), ("rb", "Ⓡ")):
+                        bar.pack_start(self.hint_button(f"{glyph} {words if key == 'rb' else ''}"
+                                                        .strip(), key), False, False, 0)
+                    continue
+                bar.pack_start(self.hint_button(part, keys[0]), False, False, 0)
+            return bar
+
+        def live_hints(self, text):
+            """Hint buttons whose words change: .set_text() redraws them."""
+            holder = Gtk.Box()
+
+            def set_text(words):
+                for child in holder.get_children():
+                    holder.remove(child)
+                holder.pack_start(self.hint_bar(words), False, False, 0)
+                holder.show_all()
+            holder.set_text = set_text
+            set_text(text)
+            return holder
+
+        def hint_button(self, text, key):
+            button = Gtk.Button(label=text)
+            button.set_relief(Gtk.ReliefStyle.NONE)
+            button.set_can_focus(False)         # the controller's focus stays put
+            button.get_style_context().add_class("hint-button")
+            button.connect("clicked", lambda *_: self.on_action(key))
+            return button
+
         def label(self, text, css, box=None, wrap=True, xalign=0):
+            if css == "hint" and any(ch in HINT_KEYS for ch in text):
+                bar = self.hint_bar(text)
+                (box or self.box).pack_start(bar, False, False, 0)
+                return bar
             lab = Gtk.Label(label=text, xalign=xalign)
             lab.get_style_context().add_class(css)
             lab.set_line_wrap(wrap)
@@ -9736,9 +9793,7 @@ def ui_classes():
                 self.show_mode()
                 self.handlers["y"] = self.toggle_mode
             if hint:
-                h = Gtk.Label(label=hint, xalign=0)
-                h.get_style_context().add_class("hint")
-                self.footer.append(h)
+                self.footer.append(self.hint_bar(hint))
 
         def finish_page(self):
             for widget in self.footer:
@@ -11471,9 +11526,8 @@ def ui_classes():
             words.pack_start(self.detail_title, False, False, 0)
             words.pack_start(self.detail_facts, False, False, 0)
             bar.pack_start(words, True, True, 0)
-            keys = Gtk.Label(label=self.grid_keys())
+            keys = self.live_hints(self.grid_keys())
             self.keys_label = keys
-            keys.get_style_context().add_class("hint")
             keys.set_valign(Gtk.Align.CENTER)
             bar.pack_end(keys, False, False, 0)
             self.box.pack_start(bar, False, False, 0)
@@ -12201,11 +12255,16 @@ def ui_classes():
                 count = Gtk.Label(label=str(len(titems)) if titems else "")
                 count.get_style_context().add_class("nav-count")
                 line.pack_end(count, False, False, 0)
-                items.pack_start(line, False, False, 0)
+                click = Gtk.EventBox()
+                click.set_visible_window(False)
+                click.add(line)
+                click.connect("button-release-event",
+                              lambda _w, ev, i=i: ev.button == 1 and self.go_tab(i))
+                items.pack_start(click, False, False, 0)
                 if i == self.tab:
                     active = line
             scroll = Gtk.ScrolledWindow()
-            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             scroll.add(items)
 
             def reveal(*_):
@@ -12216,6 +12275,14 @@ def ui_classes():
             side.pack_start(scroll, True, True, 0)
             self.label("Ⓛ Ⓡ  move between these", "nav-hint", side, wrap=False)
             return side
+
+        def go_tab(self, i):
+            """A sidebar line clicked with the mouse."""
+            self.searching, self.entry = False, None
+            self.in_panel = False
+            self.tab = i % len(self.tabs())
+            self.show_grid(keep=False)
+            return True
 
         def switch(self, step):
             self.searching, self.entry = False, None
