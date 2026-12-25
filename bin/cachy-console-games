@@ -3192,7 +3192,41 @@ def watch_saves_once(memory, now, cfg=None, log=say):
                 sent.append(game["title"])
             except OSError as exc:
                 log(f"{game['title']}: saved here; not sent yet ({exc}).")
+    ports = port_saves()
+    if ports is not None:
+        # PC ports: the same rules, each port's save files its own.
+        try:
+            sent += ports.watch_once(memory.setdefault("ports", {}), now, cfg, log)
+        except Exception as exc:  # noqa: BLE001 -- never stops the emulators' saves
+            log(f"PC ports' saves: {exc}")
     return sent
+
+
+_PORTS_MOD = []
+
+
+def port_saves():
+    """The Decomps expansion's save hooks, sharing this module (its library,
+    state and NAS code), or None when it isn't added."""
+    if _PORTS_MOD:
+        return _PORTS_MOD[0]
+    tool = decomps_tool()
+    if not tool:
+        return None
+    try:
+        loader = importlib.machinery.SourceFileLoader("cc_decomps", tool)
+        mod = importlib.util.module_from_spec(importlib.util.spec_from_loader("cc_decomps",
+                                                                              loader))
+        loader.exec_module(mod)
+        # This module as it runs (loaded by path it may not be in sys.modules):
+        # the same functions and the same EMULATORS table.
+        mod._GAMES = sys.modules.get(__name__) or types.SimpleNamespace(**globals())
+    except (OSError, SyntaxError, ImportError):
+        return None
+    if not (hasattr(mod, "watch_once") and hasattr(mod, "fetch_once")):
+        return None             # an expansion from before its saves were watched
+    _PORTS_MOD.append(mod)
+    return mod
 
 
 def cmd_saves_watch(_args):
@@ -3267,6 +3301,12 @@ def fetch_ahead(cfg=None, log=say):
             continue
         done.append(game["title"])
         log(f"{game['title']}: {owner}'s newest save is on this device.")
+    ports = port_saves()
+    if ports is not None:
+        try:
+            done += ports.fetch_once(cfg, log)
+        except Exception as exc:  # noqa: BLE001 -- never stops the emulators' saves
+            log(f"PC ports' saves: {exc}")
     return done
 
 

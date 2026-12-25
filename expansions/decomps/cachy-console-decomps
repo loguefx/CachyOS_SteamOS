@@ -1216,6 +1216,143 @@ def push_pending(log=say):
     return code
 
 
+# ---- the same as every emulator's saves, between games ----------------------
+# The Game Library's save watcher and fetch-ahead call these, so a port's
+# save reaches the NAS soon after the port writes it (however it was
+# started), under its player, and the newest save is on this PC ahead of
+# the next game.
+
+def port_running(rec):
+    """Is this port open now (its own program, or Proton running it)?"""
+    folder = os.path.realpath(rec["folder"])
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if folder in cmd and "cachy-console" not in cmd.split(" ")[0]:
+            return True
+    return False
+
+
+def port_player(gm, game, cfg):
+    """Whose save this is: the player who last played it on this PC, else
+    this device's player."""
+    rec = gm.load_state()["games"].get(game["id"]) or {}
+    return rec.get("owner") or default_player(gm, cfg)
+
+
+def watch_once(memory, now, cfg=None, log=lambda *a: None):
+    """One look at every port's save files, as the emulators' watcher does:
+    a save that changed and then stayed the same for the watcher's settle
+    time goes to the NAS as its player's. Returns the titles sent."""
+    cfg = cfg or config()
+    sent = []
+    for slug, rec in installs().items():
+        try:
+            gm, game, places, roots = save_setup(rec)
+        except (OSError, KeyError, AttributeError):
+            continue
+        snap = gm.snapshot(roots)
+        view = {k: snap[k] for k in save_keys(snap, places, rec)}
+        seen = memory.get(slug)
+        if seen is None:
+            memory[slug] = {"snap": view, "changed": set(), "when": 0}
+            continue
+        diff = {k for k in set(view) | set(seen["snap"]) if view.get(k) != seen["snap"].get(k)}
+        seen["snap"] = view
+        if diff:
+            seen["changed"] |= diff
+            seen["when"] = now
+            continue
+        if not seen["changed"] or now - seen["when"] < gm.SAVE_SETTLE or not view:
+            continue
+        seen["changed"] = set()
+        player = port_player(gm, game, cfg)
+        state = gm.load_state()
+        mine = state["games"].get(game["id"])
+        if mine is None:
+            # Played outside Cachy Console before it ever synced here: never
+            # over a save the player already has on the NAS (both kept).
+            try:
+                nas = gm.read_save(player, game, cfg)
+            except OSError:
+                nas, player = "unknown", None
+            if nas == "unknown":
+                continue                    # the NAS is away: looked at again later
+            if nas:
+                gm.keep_conflict(player, game, EMU_KEY,
+                                 {k: gm.key_path(k, roots) for k in view},
+                                 gm.device_name(), 0, cfg)
+                state = gm.load_state()
+                state["games"][game["id"]] = {"owner": player, "emulator": EMU_KEY,
+                                              "files": sorted(view), "known": sorted(view)}
+                gm.save_state(state)
+                log(f"{game['title']}: this PC's save and {player}'s on the NAS are both "
+                    "kept; pick one on the TV.")
+                continue
+            mine = {}
+        mine = state["games"].setdefault(game["id"], mine)
+        mine.update(owner=player, emulator=EMU_KEY, files=sorted(view), pending=True)
+        mine["known"] = sorted(set(mine.get("known", [])) | set(view))
+        gm.save_state(state)
+        if not gm.saves_root(cfg) or not gm.reachable(gm.saves_root(cfg)):
+            log(f"{game['title']}: saved; sent when the NAS is back.")
+            continue
+        try:
+            gm.push_saves(game, player, EMU_KEY, roots, sorted(view), cfg, log)
+            sent.append(game["title"])
+        except OSError as e:
+            log(f"{game['title']}: saved here; not sent yet ({e}).")
+    return sent
+
+
+def fetch_once(cfg=None, log=lambda *a: None):
+    """While the NAS is here: each port's player's newest save on this PC,
+    as fetch-ahead does for emulator games. Never at the cost of a save: one
+    changed here since it last synced goes up instead; an open port waits."""
+    cfg = cfg or config()
+    done = []
+    for rec in installs().values():
+        try:
+            gm, game, places, roots = save_setup(rec)
+        except (OSError, KeyError, AttributeError):
+            continue
+        mine = gm.load_state()["games"].get(game["id"]) or {}
+        owner = mine.get("owner")
+        if not owner or mine.get("pending") or "synced_version" not in mine:
+            continue
+        if port_running(rec):
+            continue
+        try:
+            nas = gm.read_save(owner, game, cfg)
+        except OSError:
+            continue
+        if not nas or nas.get("emulator") != EMU_KEY or \
+                gm.save_version(nas) <= mine["synced_version"]:
+            continue
+        here = {k: gm.key_path(k, roots) for k in mine.get("files", [])
+                if gm.key_path(k, roots) and os.path.isfile(gm.key_path(k, roots))}
+        if mine.get("synced_hash") is not None and here and \
+                gm.save_hash(here) != mine["synced_hash"]:
+            try:
+                gm.push_saves(game, owner, EMU_KEY, roots, mine.get("files", []), cfg, log)
+            except OSError as e:
+                log(f"{game['title']}: {e}")
+            continue
+        try:
+            gm.prepare_saves(game, owner, "continue", EMU_KEY, roots, cfg, log=lambda m: None)
+        except OSError as e:
+            log(f"{game['title']}: newest save not fetched ({e})")
+            continue
+        done.append(game["title"])
+        log(f"{game['title']}: {owner}'s newest save is on this PC.")
+    return done
+
+
 def play(slug, player=None, choice="continue", log=say):
     rec = installs().get(slug)
     if not rec:

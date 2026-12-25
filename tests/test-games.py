@@ -28,6 +28,7 @@ import time
 
 HOME = tempfile.mkdtemp(prefix="cc-games-")
 os.environ["HOME"] = HOME
+os.environ["CACHY_DECOMPS_TOOL"] = ""    # never the expansion added on this PC
 os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
 os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
 os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own

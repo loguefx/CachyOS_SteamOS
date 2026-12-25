@@ -481,6 +481,90 @@ def test_port_saves():
     check("a port the catalog says nothing about: what it made in its folder, "
           "not its settings", plain_rec["files"], ["app/saves/a.sav"])
 
+    # Played outside Cachy Console: the save watcher sends it all the same.
+    plain_dir = os.path.join(ROOT, "data", "cachy-console", "ports", "PlainKart")
+    plain_nas = os.path.join(SAVES, "n64", "PlainKart", "Alex", "port", "app", "saves",
+                             "a.sav")
+    release("third-kart", "v1", SAVE_PROGRAM)
+    third = port("third-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "ThirdKart")
+    ROUTES["/apps"] = {"items": [kart, plain, third], "isDone": True, "nextCursor": None}
+    real("catalog", "--refresh")
+    real("install", "third-kart")
+    third_dir = os.path.join(ROOT, "data", "cachy-console", "ports", "ThirdKart")
+    r = games_hooks("watch", lambda: (run_port(plain_dir), run_port(third_dir)))
+    check("the watcher ran", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+    check("a port played outside Cachy Console: its save reaches the NAS by itself",
+          open(plain_nas).read() if os.path.isfile(plain_nas) else None, "yy")
+    third_nas = os.path.join(SAVES, "n64", "ThirdKart", "Alex", "port", "app", "saves",
+                             "a.sav")
+    check("one never played through it goes up as this PC's player",
+          open(third_nas).read() if os.path.isfile(third_nas) else None, "y")
+
+    # Another PC moved Alex's save on: brought here ahead of the next game.
+    meta = os.path.join(SAVES, "n64", "PlainKart", "Alex", "save.json")
+    rec = json.load(open(meta))
+    with open(plain_nas, "w") as fh:
+        fh.write("FROM THE OTHER PC")
+    rec.update(version=rec["version"] + 1, base=rec["version"], hash="elsewhere")
+    with open(meta, "w") as fh:
+        json.dump(rec, fh)
+    r = games_hooks("fetch")
+    check("the newest save from another PC is on this one before it's played",
+          (r.returncode, open(os.path.join(plain_dir, "saves", "a.sav")).read()),
+          (0, "FROM THE OTHER PC"))
+
+
+def run_port(folder):
+    subprocess.run(["sh", os.path.join(folder, "game")], cwd=folder, check=True,
+                   env={**os.environ, "HOME": ROOT, "XDG_DATA_HOME": os.path.join(ROOT, "data")},
+                   capture_output=True)
+
+
+HOOKS = """
+import importlib.machinery, importlib.util, json, sys
+loader = importlib.machinery.SourceFileLoader("g", sys.argv[1])
+g = importlib.util.module_from_spec(importlib.util.spec_from_loader("g", loader))
+loader.exec_module(g)
+if sys.argv[2] == "watch":
+    memory = {}
+    g.watch_saves_once(memory, 1000)
+    print("RUN", flush=True)
+    sys.stdin.readline()
+    g.watch_saves_once(memory, 1010)
+    print(g.watch_saves_once(memory, 1011 + g.SAVE_SETTLE))
+else:
+    print(g.fetch_ahead())
+"""
+
+
+def games_hooks(what, between=None):
+    """The Game Library's save watcher or fetch-ahead, in the throwaway home."""
+    script = os.path.join(ROOT, "hooks.py")
+    with open(script, "w") as fh:
+        fh.write(HOOKS)
+    env = base_env(CACHY_DECOMPS_API=URL,
+                   CACHY_GAMES_TOOL=os.path.join(REPO, "bin", "cachy-console-games"),
+                   CACHY_DECOMPS_TOOL=DECOMPS, CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="")
+    proc = subprocess.Popen([sys.executable, script, os.path.join(REPO, "bin",
+                                                                   "cachy-console-games"),
+                             what], env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    if between:
+        line = proc.stdout.readline()
+        if line.strip() == "RUN":
+            between()
+        else:
+            print("  hooks said:", line, proc.stderr.read()[-2000:])
+        try:
+            proc.stdin.write("\n")
+            proc.stdin.flush()
+        except BrokenPipeError:
+            pass
+    out, err = proc.communicate(timeout=120)
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err)
+
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
              test_builds_and_unpacking, test_port_saves):
