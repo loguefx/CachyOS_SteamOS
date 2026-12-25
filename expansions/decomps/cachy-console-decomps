@@ -771,8 +771,21 @@ def install(entry, log=say, cfg=None):
         "at": int(time.time()), "started": False,
     }
     write_json(INSTALLED, all_installs)
+    steam_tile("add", entry["slug"])
     log(f"{entry.get('name')} ({entry.get('projectName')}) {v['version']} is ready to play.")
     return folder
+
+
+def steam_tile(action, slug):
+    """Its tile in Steam's library now, when Steam is open (else at the next
+    start of console mode, with the other tiles)."""
+    tool = os.environ.get("CACHY_GAMES_TOOL") or shutil.which("cachy-console-games")
+    if not tool or not os.access(tool, os.X_OK):
+        return
+    try:
+        subprocess.run([tool, "port-tile", action, slug], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
 
 
 def uninstall(slug, log=say):
@@ -802,6 +815,7 @@ def uninstall(slug, log=say):
     shutil.rmtree(folder, ignore_errors=True)
     shutil.rmtree(folder + ".previous", ignore_errors=True)
     write_json(INSTALLED, all_installs)
+    steam_tile("remove", slug)
     log(f"Removed {rec['name']}." + (f" Its saves and settings are in {keep}"
                                        if os.path.isdir(keep) else ""))
 

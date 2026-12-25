@@ -42,7 +42,8 @@ def base_env(**extra):
                XDG_CACHE_HOME=os.path.join(ROOT, "cache"),
                XDG_STATE_HOME=os.path.join(ROOT, "state"),
                XDG_BIN_HOME=os.path.join(ROOT, "bin"),
-               CACHY_EXPANSIONS_NO_SYSTEMD="1", PATH=os.environ.get("PATH", ""))
+               CACHY_EXPANSIONS_NO_SYSTEMD="1", CACHY_NO_STEAM="1",
+               PATH=os.environ.get("PATH", ""))
     env.update(extra)
     return env
 

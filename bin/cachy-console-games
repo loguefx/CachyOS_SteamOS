@@ -1788,9 +1788,11 @@ PANEL_WIDTH = 440
 PANEL_GAMES = 8          # games in Home's achievements panel
 # What each place is called down the left, and its picture.
 PAGE_TITLES = {"On this PC": "Home"}
-NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Saves": "💾",
+NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Online": "🌐",
+             "Achievements": "🏆", "Saves": "💾",
              "Not recognised": "❔", "Check": "🩺"}
 NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
+ONLINE_FRESH = 30        # seconds a look at the lobbies is shown before looking again
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
 
@@ -5163,7 +5165,7 @@ def tiled_games(games, state=None):
     return [g for g in games if is_installed(g, state)]
 
 
-def steam_entries(games, exe, store=True, setup=False):
+def steam_entries(games, exe, store=True, setup=False, ports=()):
     """The store tile, the EmuDeck question while it is open, then one tile per
     game passed in."""
     out = []
@@ -5186,16 +5188,22 @@ def steam_entries(games, exe, store=True, setup=False):
         entry["LaunchOptions"] = f"play {g['id']}"
         entry["tags"] = {"0": COLLECTION, "1": DISPLAY.get(g["system"], g["system"])}
         out.append(entry)
+    for rec in ports:
+        entry = shortcut.build_entry(exe, port_tile_name(rec))
+        entry["StartDir"] = f'"{HOME}/"'
+        entry["LaunchOptions"] = f"port {rec['slug']}"
+        entry["tags"] = {"0": COLLECTION, "1": "PC Ports"}
+        out.append(entry)
     return out
 
 
-def sync_shortcuts(obj, games, exe, store=True, setup=False):
+def sync_shortcuts(obj, games, exe, store=True, setup=False, ports=()):
     """Make our tiles in one shortcuts.vdf match `games` (plus the store).
     A tile that is kept keeps its appid -- Steam may have numbered it itself
     when it was added live -- and with it its art and play time. Returns
     (added, removed)."""
     shortcuts = obj.setdefault("shortcuts", {})
-    want = {e["LaunchOptions"]: e for e in steam_entries(games, exe, store, setup)}
+    want = {e["LaunchOptions"]: e for e in steam_entries(games, exe, store, setup, ports)}
     kept, removed = [], 0
     for _, entry in sorted(shortcuts.items(), key=lambda kv: int(kv[0])):
         if is_ours(entry):
@@ -5251,6 +5259,10 @@ def art_for_options(options, games):
     if options == SETUP_OPTIONS:
         return title_card("emudeck-setup", SETUP_TITLE, "Use its emulators with Cachy Console",
                           (120, 60, 170))
+    if options.startswith("port "):
+        rec = next((r for r in installed_ports() if r["slug"] == options.split(" ", 1)[1]),
+                   None)
+        return port_art(rec, games) if rec else {}
     if options.startswith("play "):
         game = find_game(options.split(" ", 1)[1], games)
         if game:
@@ -5336,7 +5348,7 @@ def cmd_steam_sync(args):
         obj = shortcut.load(path)
         before = shortcut.dumps(obj)
         added, removed = sync_shortcuts(obj, tiles, exe, store=bool(library_root()),
-                                        setup=emudeck_pending())
+                                        setup=emudeck_pending(), ports=installed_ports())
         if shortcut.dumps(obj) != before:
             with open(os.devnull, "w") as quiet:
                 old, sys.stdout = sys.stdout, quiet
@@ -5376,6 +5388,8 @@ ASSET = {"capsule": 0, "hero": 1, "logo": 2, "wide": 3}
 
 
 def steam_page(wait=2):
+    if os.environ.get("CACHY_NO_STEAM"):
+        return None             # tests: never the real Steam
     try:
         pads = _load("cc_pads", f"{NAME}-pads")
         return pads.connect(wait)
@@ -9235,6 +9249,13 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
 .panel-row-title { font-size: 17px; color: #ffffff; }
 .panel-row-sub { font-size: 14px; color: #9aa4b2; }
 .panel-list row:selected .panel-row-sub { color: #ffffff; }
+.online-list row.online-emu { background-color: transparent; padding: 18px 6px 4px 6px;
+                              margin: 0; }
+.online-emu label { font-size: 15px; font-weight: bold; color: #58a6ff; letter-spacing: 2px; }
+.online-list row.online-game { background-color: transparent; padding: 8px 6px 2px 6px;
+                               margin: 0; }
+.online-game label { font-size: 22px; font-weight: bold; color: #ffffff; }
+.online-closed .choice { color: #8b949e; }
 """
 
 
@@ -9324,6 +9345,272 @@ def game_emulator(game, parsers=None):
     """The emulator key a game plays with, or None."""
     parser = pick_parser(game["system"], parsers if parsers is not None else load_parsers())
     return emulator_key(launcher_path(parser["exe"])) if parser else None
+
+
+# ---- playing online: every lobby, by emulator and game --------------------------------
+
+DOLPHIN_LOBBY = "https://lobby.dolphin-emu.org/v0/list"
+EDEN_WEB_API = "https://api.ynet-fun.xyz"
+LOBBY_GAME_RE = re.compile(r"\(([A-Z0-9]{6})(?:, Revision (\d+))?\)\s*$")
+GAME_CODES = os.path.join(STATE_DIR, "game-codes.json")
+
+
+def fetch_json(url, timeout=10):
+    import urllib.request
+    req = urllib.request.Request(url, headers={"User-Agent": NAME})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def dolphin_lobbies():
+    """Dolphin's public NetPlay lobby: who is hosting what. Addresses are left
+    out; only traversal games (a host code) can be joined from here."""
+    out = []
+    for x in (fetch_json(DOLPHIN_LOBBY) or {}).get("sessions") or []:
+        m = LOBBY_GAME_RE.search(x.get("game") or "")
+        out.append({"name": str(x.get("name") or "")[:60], "region": x.get("region") or "",
+                    "game": LOBBY_GAME_RE.sub("", x.get("game") or "").strip(),
+                    "id": m.group(1) if m else "",
+                    "revision": int(m.group(2)) if m and m.group(2) else 0,
+                    "players": int(x.get("player_count") or 0),
+                    "in_game": bool(x.get("in_game")), "password": bool(x.get("password")),
+                    "version": str(x.get("version") or ""),
+                    "code": str(x.get("server_id") or "") if x.get("method") == "traversal"
+                    else ""})
+    return out
+
+
+def eden_web_api():
+    try:
+        text = open(os.path.join(ctl.conf_dir("eden"), "qt-config.ini"), errors="replace").read()
+        m = re.search(r"^web_api_url=(\S+)", text, re.M)
+        if m and m.group(1).startswith("http"):
+            return m.group(1).rstrip("/")
+    except (OSError, AttributeError, KeyError):
+        pass
+    return EDEN_WEB_API
+
+
+def eden_rooms():
+    out = []
+    for r in (fetch_json(eden_web_api() + "/lobby") or {}).get("rooms") or []:
+        out.append({"name": str(r.get("name") or "")[:60],
+                    "game": str(r.get("preferredGameName") or ""),
+                    "players": len(r.get("players") or []),
+                    "max": int(r.get("maxPlayers") or 0),
+                    "password": bool(r.get("hasPassword")),
+                    "description": str(r.get("description") or "")[:80]})
+    return out
+
+
+def game_codes(games):
+    """{game id: disc ID} for GameCube and Wii games, read once per file."""
+    memo = read_json(GAME_CODES, {})
+    out, changed = {}, False
+    for g in games:
+        if g["system"] not in ("gc", "wii"):
+            continue
+        key = f"{g['id']}:{g.get('size', 0)}"
+        if key not in memo:
+            try:
+                memo[key] = game_code(g)
+            except OSError:
+                continue
+            changed = True
+        if memo[key]:
+            out[g["id"]] = memo[key]
+    if changed:
+        write_json(GAME_CODES, memo)
+    return out
+
+
+def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=None,
+                   version=""):
+    """[{"emu", "title", "groups": [{"game", "title", "rows": [...]}]}], each
+    emulator's games with something to play online: open lobbies first, then
+    the games on this PC (to host, or open the rooms)."""
+    codes = codes or {}
+    by_code = {}
+    for g in games:
+        if codes.get(g["id"]):
+            by_code.setdefault(codes[g["id"]], g)
+    out = []
+
+    groups = {}
+    for lob in dolphin or []:
+        g = by_code.get(lob["id"])
+        if not g:
+            continue
+        why = ("needs a password from the host" if lob["password"] else
+               "already playing" if lob["in_game"] else
+               "can't be joined from here (no host code)" if not lob["code"] else
+               f"needs Dolphin {lob['version']} (you have {version})"
+               if version and lob["version"] and lob["version"] != version else "")
+        groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
+            {"kind": "lobby", "lobby": lob, "ok": not why, "why": why})
+    for g in games:
+        if g["system"] in ("gc", "wii") and g["id"] in installed:
+            groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append({"kind": "host"})
+    if groups:
+        out.append({"emu": "dolphin", "title": "Dolphin NetPlay  ·  GameCube and Wii",
+                    "groups": sorted(groups.values(), key=lambda x: (
+                        -sum(r["kind"] == "lobby" for r in x["rows"]), x["game"]["title"]))})
+
+    groups = {}
+    switch = [g for g in games if g["system"] == "switch"]
+    for room in eden or []:
+        want = fold(room["game"])
+        g = next((x for x in switch if want and fold(x["title"]) == want), None)
+        if g:
+            groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
+                {"kind": "room", "room": room, "ok": not room["password"],
+                 "why": "needs a password" if room["password"] else ""})
+    for g in switch:
+        if g["id"] in installed:
+            groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
+                {"kind": "eden"})
+    if groups:
+        out.append({"emu": "eden", "title": "Eden rooms  ·  Nintendo Switch",
+                    "groups": sorted(groups.values(), key=lambda x: (
+                        -sum(r["kind"] == "room" for r in x["rows"]), x["game"]["title"]))})
+
+    rows = [p for p in ports if p.get("online")]
+    if rows:
+        out.append({"emu": "ports", "title": "PC ports with online play", "groups": [
+            {"game": None, "title": port_tile_name(p), "rows": [{"kind": "port", "port": p}]}
+            for p in sorted(rows, key=port_tile_name)]})
+    for emu in out:
+        for grp in emu["groups"]:
+            if grp["game"] is not None:
+                grp["title"] = grp["game"]["title"]
+    return out
+
+
+# ---- PC ports in Steam --------------------------------------------------------------
+
+def ports_file():
+    return os.path.join(os.path.dirname(STATE_DIR), "decomps", "installed.json")
+
+
+def installed_ports():
+    """The ports the Decomps & PC ports expansion installed on this PC."""
+    if not decomps_tool():
+        return []
+    data = read_json(ports_file(), {})
+    return list(data.values()) if isinstance(data, dict) else []
+
+
+def port_tile_name(rec):
+    name, project = rec.get("name") or "", rec.get("project") or ""
+    if fold(name) and fold(name) in fold(project):
+        return project
+    return f"{name} ({project})" if project else name
+
+
+def port_row(rec):
+    """A port as the Library's PC Ports list has it, from its install record."""
+    return {"slug": rec["slug"], "name": rec.get("name"), "project": rec.get("project"),
+            "console": rec.get("console", ""), "owned": rec.get("games") or [],
+            "online": rec.get("online"), "kinds": rec.get("kinds") or [],
+            "linux": rec.get("os") != "windows", "installed": rec}
+
+
+def port_art(rec, games=None):
+    games = games if games is not None else read_library()
+    for gid in rec.get("games") or []:
+        g = find_game(gid, games)
+        if g:
+            try:
+                return steam_art(g)
+            except OSError:
+                break
+    return title_card(f"port-{rec['slug']}", rec.get("name") or "", rec.get("project") or "",
+                      (40, 110, 90))
+
+
+def live_add_port_tile(rec, page=None):
+    import base64
+    own = page is None
+    page = page or steam_page()
+    if page is None:
+        return None
+    try:
+        state = load_state()
+        old = state.setdefault("ports", {}).get(rec["slug"], {}).get("appid")
+        if isinstance(old, int) and page.evaluate(EXISTS_JS % old):
+            return old
+        appid = page.evaluate(ADD_JS % {
+            "name": json.dumps(port_tile_name(rec)), "exe": json.dumps(launcher_exe()),
+            "dir": json.dumps(HOME), "opts": json.dumps(f"port {rec['slug']}"),
+            "coll": json.dumps(COLLECTION)})
+        if not isinstance(appid, int):
+            return None
+        for kind, path in port_art(rec).items():
+            if kind in ASSET:
+                with open(path, "rb") as fh:
+                    data = base64.b64encode(fh.read()).decode()
+                page.evaluate(ART_JS % (appid, json.dumps(data), ASSET[kind]))
+        state = load_state()
+        state.setdefault("ports", {})[rec["slug"]] = {"appid": appid}
+        save_state(state)
+        return appid
+    except Exception as exc:  # noqa: BLE001 -- the tile then comes at the next start
+        warn(f"could not add the tile now ({exc})")
+        return None
+    finally:
+        if own:
+            page.close()
+
+
+def live_remove_port_tile(slug, page=None):
+    appid = load_state().get("ports", {}).get(slug, {}).get("appid")
+    if not appid:
+        return False
+    own = page is None
+    page = page or steam_page()
+    if page is None:
+        return False
+    try:
+        page.evaluate(f"SteamClient.Apps.RemoveShortcut({int(appid)})")
+        state = load_state()
+        state.setdefault("ports", {}).pop(slug, None)
+        save_state(state)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        if own:
+            page.close()
+
+
+def cmd_port_tile(args):
+    if args.action == "remove":
+        live_remove_port_tile(args.slug)
+        return 0
+    rec = next((r for r in installed_ports() if r["slug"] == args.slug), None)
+    if not rec:
+        warn(f"{args.slug} is not installed")
+        return 1
+    if live_add_port_tile(rec) is None:
+        say("Steam isn't open: the tile is added the next time console mode starts.")
+    return 0
+
+
+def cmd_port(args):
+    """A port's Steam tile: who's playing, which save, then the port."""
+    rec = next((r for r in installed_ports() if r["slug"] == args.slug), None)
+    tool = decomps_tool()
+    if not rec or not tool:
+        warn(f"{args.slug} is not installed")
+        return 1
+    if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+        return subprocess.run([tool, "play", args.slug]).returncode
+    _, Store, _ = ui_classes()
+    from gi.repository import GLib, Gtk
+    store = Store()
+    GLib.idle_add(lambda: store.port_play(port_row(rec), store.quit) and False)
+    Gtk.main()
+    return store.result
 
 
 def port_game(folder, system, title):
@@ -10343,6 +10630,9 @@ def ui_classes():
             out = [("On this PC", here), ("All games", shown)]
             if decomps_tool():
                 out.append(("PC Ports", self.port_rows()))
+            out.append(("Online", self.online_count()))
+            if achievements_on():
+                out.append(("Achievements", getattr(self, "ach_games", None) or []))
             systems = {}
             for g in shown:
                 systems.setdefault(g["system"], []).append(g)
@@ -10648,6 +10938,89 @@ def ui_classes():
             self.show_grid()
 
         # -- RetroAchievements: your games, then one game's achievements
+        def achievements_page(self, scroll):
+            games = getattr(self, "ach_games", None)
+            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            scroll.add(inner)
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit)
+            if games is None:
+                self.label(getattr(self, "ach_error", "") or
+                           "Asking RetroAchievements for your games…", "facts", inner)
+                if not getattr(self, "ach_loading", False):
+                    self.ach_loading = True
+                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
+                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+                self.win.show_all()
+                return
+            prof = getattr(self, "ach_profile", None) or {}
+            head = Gtk.Box(spacing=18)
+            pic = prof.get("pic_path", "")
+            if pic:
+                head.pack_start(self.ach_picture(pic, 64), False, False, 0)
+            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            who.set_valign(Gtk.Align.CENTER)
+            self.label(prof.get("User") or ach.load_account()["user"], "ach-user", who)
+            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
+                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
+            head.pack_start(who, True, True, 0)
+            inner.pack_start(head, False, False, 0)
+            signed = (prof.get("emulators") or {}).get("retroarch")
+            if not signed:
+                self.label("Your emulators aren't earning achievements yet: they need your "
+                           "RetroAchievements password once.", "ach-note", inner)
+            if not games:
+                self.label("None of the games on this PC have achievements yet. Every "
+                           "game's page has Achievements, to see a game's list before "
+                           "playing it.", "facts", inner)
+            self.list = Gtk.ListBox()
+            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.list.connect("row-activated", lambda lb, row: row.callback())
+            if not signed:
+                row = Gtk.ListBoxRow()
+                row.callback = self.ach_signin
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                self.label("Sign the emulators in", "choice", text, wrap=False)
+                self.label("RetroArch, Dolphin, PCSX2 and PPSSPP, with one password. "
+                           "It isn't kept anywhere.", "detail", text)
+                row.add(text)
+                self.list.add(row)
+            for g in games:
+                total = int(g.get("NumPossibleAchievements") or 0)
+                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
+                row = Gtk.ListBoxRow()
+                row.callback = lambda g=g: self.open_achievement_game(g)
+                box = Gtk.Box(spacing=18)
+                if g.get("icon_path"):
+                    box.pack_start(self.ach_picture(g["icon_path"], 64), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                text.set_valign(Gtk.Align.CENTER)
+                self.label(g.get("Title", ""), "choice", text, wrap=False)
+                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements" +
+                           ("  ·  on this PC, not played yet" if g.get("on_pc") else
+                            f"  ·  {int(g.get('ScoreAchieved') or 0)} of "
+                            f"{int(g.get('PossibleScore') or 0)} points"), "detail", text)
+                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
+                bar.get_style_context().add_class("ach-bar")
+                text.pack_start(bar, False, False, 0)
+                box.pack_start(text, True, True, 0)
+                if total and got == total:
+                    done = Gtk.Label(label="★ Mastered")
+                    done.get_style_context().add_class("ach-mastered")
+                    box.pack_end(done, False, False, 0)
+                row.add(box)
+                self.list.add(row)
+            inner.pack_start(self.list, False, False, 0)
+            self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            self.label("Ⓐ see achievements    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.win.show_all()
+            row = self.list.get_row_at_index(0)
+            if row:
+                self.list.select_row(row)
+                row.grab_focus()
+
         def ach_signin(self):
             """The password, typed on the TV -> RetroArch signs in (hidden) and
             the others get its sign-in. The password is never kept."""
@@ -10729,6 +11102,9 @@ def ui_classes():
                     self.ach_games = games
                 if self.tab_is("On this PC") and not getattr(self, "ach_open", None):
                     self.fill_panel()
+                elif self.tab_is("Achievements") and self.flow is None and \
+                        not getattr(self, "ach_open", None):
+                    self.show_grid()
                 return False
             GLib.idle_add(done)
 
@@ -10994,6 +11370,8 @@ def ui_classes():
             sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
                    if name == "On this PC" else
                    f"{len(items)} native PC versions of games you own" if name == "PC Ports"
+                   else "Open lobbies for your games, by emulator" if name == "Online"
+                   else "How far you are in each game" if name == "Achievements"
                    else
                    f"{len(items)} on your NAS" if name not in NOT_GAME_TABS else "")
             self.status_label = self.label(sub, "subtitle", heading)
@@ -11039,6 +11417,15 @@ def ui_classes():
                 self.flow = None
                 scroll.destroy()
                 self.ports_page(items)
+                return False
+            if name == "Online":
+                self.flow = None
+                scroll.destroy()
+                self.online_page()
+                return False
+            if name == "Achievements":
+                self.flow = None
+                self.achievements_page(scroll)
                 return False
             if name == "Not recognised":
                 self.flow = None
@@ -11413,11 +11800,16 @@ def ui_classes():
             if not self.list:
                 return
             row = self.list.get_selected_row()
-            i = (row.get_index() if row else 0) + step
-            nxt = self.list.get_row_at_index(max(0, i))
-            if nxt:
-                self.list.select_row(nxt)
-                nxt.grab_focus()
+            i = row.get_index() if row else 0
+            while True:
+                i += step
+                nxt = self.list.get_row_at_index(i) if i >= 0 else None
+                if nxt is None:
+                    return
+                if nxt.get_selectable():
+                    self.list.select_row(nxt)
+                    nxt.grab_focus()
+                    return
 
         def port_page(self, r):
             self.port_open = r
@@ -11441,28 +11833,8 @@ def ui_classes():
                                  back)
                 self.busy(title, sub, work, done)
 
-            pgame = port_game(os.path.basename(inst["folder"]) if inst else "",
-                              next((g["system"] for gid in r.get("owned") or []
-                                    for g in [find_game(gid, self.games)] if g),
-                                   r.get("console", "")),
-                              f"{r['name']} ({r['project']})")
-
             def play():
-                self.ask_player(pgame, chose, lambda: self.port_page(r))
-
-            def chose(player):
-                if save_conflicts(player, pgame):
-                    return self.ask_conflict(pgame, player, lambda: start(player),
-                                             lambda: self.port_page(r))
-                start(player)
-
-            def start(player):
-                def work():
-                    return subprocess.run([tool, "play", r["slug"], "--player",
-                                           player]).returncode
-
-                self.busy(f"Playing {r['name']}", f"{player}'s save comes from the NAS and "
-                          "goes back there when you close the game.", work, lambda code: back())
+                self.port_play(r, back, lambda: self.port_page(r))
 
             items = []
             if inst:
@@ -11488,6 +11860,185 @@ def ui_classes():
             self.choices(items)
             self.handlers["b"] = back
             self.finish_page()
+
+        def port_play(self, r, done, back=None):
+            """Who's playing, which save if it changed in two places, then the
+            port: the player's save from the NAS before, back there after."""
+            tool = decomps_tool()
+            inst = r.get("installed") or {}
+            back = back or done
+            pgame = port_game(os.path.basename(inst.get("folder", "")),
+                              next((g["system"] for gid in r.get("owned") or []
+                                    for g in [find_game(gid, self.games)] if g),
+                                   r.get("console", "")),
+                              f"{r['name']} ({r['project']})")
+
+            def chose(player):
+                if save_conflicts(player, pgame):
+                    return self.ask_conflict(pgame, player, lambda: start(player), back)
+                start(player)
+
+            def start(player):
+                def work():
+                    return subprocess.run([tool, "play", r["slug"], "--player",
+                                           player]).returncode
+
+                self.busy(f"Playing {r['name']}", f"{player}'s save comes from the NAS and "
+                          "goes back there when you close the game.", work, lambda code: done())
+            self.ask_player(pgame, chose, back)
+
+        # -- Online: every lobby, by emulator, then by game
+        def online_count(self):
+            data = getattr(self, "online", None)
+            if not data:
+                return []
+            return [r for emu in data["listing"] for grp in emu["groups"] for r in grp["rows"]
+                    if r["kind"] in ("lobby", "room")]
+
+        def load_online(self):
+            data = {"at": time.time(), "errors": []}
+            state = load_state()
+            installed = {g["id"] for g in self.games if is_installed(g, state)}
+            try:
+                dolphin = dolphin_lobbies()
+            except (OSError, ValueError) as exc:
+                dolphin = []
+                data["errors"].append(f"Dolphin's lobby didn't answer ({exc})")
+            try:
+                eden = eden_rooms()
+            except (OSError, ValueError) as exc:
+                eden = []
+                data["errors"].append(f"Eden's lobby didn't answer ({exc})")
+            version = data["version"] = dolphin_version()
+            data["listing"] = online_listing(self.games, installed, installed_ports(),
+                                             dolphin, eden, game_codes(self.games), version)
+
+            def done():
+                self.online_loading = False
+                self.online = data
+                if self.tab_is("Online") and self.flow is None:
+                    self.show_grid(keep=False)
+                return False
+            GLib.idle_add(done)
+
+        def online_page(self):
+            data = getattr(self, "online", None)
+            stale = not data or time.time() - data["at"] > ONLINE_FRESH
+            if stale and not getattr(self, "online_loading", False):
+                self.online_loading = True
+                threading.Thread(target=self.load_online, daemon=True).start()
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1), y=self.refresh_online)
+            if not data:
+                self.label("Looking for open lobbies…", "facts")
+                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+                self.win.show_all()
+                return
+            for err in data["errors"]:
+                self.label(err, "ach-note")
+            if not data["listing"]:
+                self.label("Nothing to play online yet: GameCube and Wii games (Dolphin "
+                           "NetPlay), Switch games (Eden rooms) and PC ports with online "
+                           "play show up here.", "facts")
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            self.list = Gtk.ListBox()
+            self.list.get_style_context().add_class("online-list")
+            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.list.connect("row-activated", lambda lb, row: row.callback())
+            for emu in data["listing"]:
+                self.online_header(emu["title"], "online-emu")
+                for grp in emu["groups"]:
+                    if emu["emu"] != "ports":
+                        self.online_header(grp["title"], "online-game")
+                    for r in grp["rows"]:
+                        self.online_row(emu, grp, r)
+            scroll.add(self.list)
+            self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.box.pack_start(scroll, True, True, 0)
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            self.label("Ⓐ choose    Ⓨ look again    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.win.show_all()
+            first = next((r for r in self.list.get_children() if r.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
+
+        def online_header(self, text, css):
+            row = Gtk.ListBoxRow()
+            row.set_selectable(False)
+            row.set_activatable(False)
+            row.set_can_focus(False)
+            row.callback = lambda: None
+            row.get_style_context().add_class(css)
+            row.add(Gtk.Label(label=text, xalign=0))
+            self.list.add(row)
+
+        def online_row(self, emu, grp, r):
+            g = grp["game"]
+            kind = r["kind"]
+            if kind == "lobby":
+                lob = r["lobby"]
+                title = f"{'🔒 ' if lob['password'] else ''}{lob['name'] or 'A NetPlay game'}"
+                facts = [f"{lob['players']} playing", lob["region"],
+                         f"Dolphin {lob['version']}"]
+                if r["why"]:
+                    facts.append(r["why"])
+                callback = (lambda: self.join_lobby(g, lob)) if r["ok"] else \
+                    (lambda: self.message("Can't join this one", f"It {r['why']}.", 0,
+                                          self.show_grid))
+            elif kind == "host":
+                title, facts = "Host a game", ["Friends join with the code you get"]
+                callback = lambda: self.play_online(g)
+            elif kind == "room":
+                room = r["room"]
+                title = f"{'🔒 ' if room['password'] else ''}{room['name'] or 'A room'}"
+                facts = [f"{room['players']} of {room['max']} in the room"]
+                if room["description"]:
+                    facts.append(room["description"])
+                if r["why"]:
+                    facts.append(r["why"])
+                callback = lambda: self.eden_online(g)
+            elif kind == "eden":
+                title, facts = "Open Eden's rooms", ["Join a room or make your own"]
+                callback = lambda: self.eden_online(g)
+            else:
+                p = r["port"]
+                title = port_tile_name(p)
+                facts = ["Host or join inside the game",
+                         "Linux" if p.get("os") != "windows" else "Windows (Proton)"]
+                callback = lambda: self.port_play(port_row(p), self.show_grid)
+            row = Gtk.ListBoxRow()
+            row.callback = callback
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            self.label(title, "choice", box, wrap=False)
+            self.label("  ·  ".join(x for x in facts if x), "detail", box, wrap=False)
+            if kind in ("lobby", "room") and not r.get("ok", True):
+                row.get_style_context().add_class("online-closed")
+            row.add(box)
+            self.list.add(row)
+
+        def refresh_online(self):
+            self.online = None
+            self.show_grid(keep=False)
+
+        def join_lobby(self, game, lob):
+            """A lobby picked on the TV: who's playing, the game on this PC, then
+            Dolphin joins with the lobby's host code."""
+            try:
+                session = Session(game, log=lambda m: print(m, flush=True))
+            except LookupError as exc:
+                return self.message("This game can't start", str(exc), 1, self.show_grid)
+            launcher = launcher_path(session.parser["exe"])
+            version = (getattr(self, "online", None) or {}).get("version") or dolphin_version()
+
+            def chose(player):
+                self.copy(game, session, lambda: self.run_netplay(
+                    game, launcher, player, None, version, code=lob["code"]),
+                    self.show_grid)
+            self.ask_player(game, chose, self.show_grid)
 
         def ports_back(self):
             self.port_open = None
@@ -11631,7 +12182,9 @@ def ui_classes():
             active = None
             group = None
             for i, (tname, titems) in enumerate(tabs):
-                g_name = ("Library" if tname in ("On this PC", "All games", "PC Ports") else
+                g_name = ("Games" if tname in ("On this PC", "All games", "PC Ports") else
+                          "Online" if tname == "Online" else
+                          "Achievements" if tname == "Achievements" else
                           "More" if tname in NOT_GAME_TABS else "Consoles")
                 if g_name != group:
                     group = g_name
@@ -12414,6 +12967,13 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
     sub.add_parser("status").set_defaults(func=cmd_status)
     sub.add_parser("store").set_defaults(func=cmd_store)
+    p = sub.add_parser("port", help="a PC port's tile: who's playing, then the port")
+    p.add_argument("slug")
+    p.set_defaults(func=cmd_port)
+    p = sub.add_parser("port-tile", help="add or remove a PC port's Steam tile now")
+    p.add_argument("action", choices=("add", "remove"))
+    p.add_argument("slug")
+    p.set_defaults(func=cmd_port_tile)
     sub.add_parser("scan").set_defaults(func=cmd_scan)
     p = sub.add_parser("list")
     p.add_argument("--json", action="store_true")

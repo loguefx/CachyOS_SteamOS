@@ -217,7 +217,13 @@ later in **Cachy Console → Expansions**:
   Quiver Launcher's catalog; only builds it verified are used, each checked
   against its pinned checksum. You bring the games: no game files are ever
   downloaded, and when a port needs one exact dump, your file is checked
-  against it first.
+  against it first. Each installed port gets its own tile in Steam, and its
+  saves sync to the NAS per player like every other game's.
+
+The Game Library's sidebar is split into **Games**, **Online** and
+**Achievements**. Online lists the open public lobbies for games you have,
+grouped by emulator (Dolphin NetPlay, Eden rooms, PC ports with online play)
+and then by game: join one with Ⓐ, or host your own.
 
 ```bash
 cachy-console-expansions add decomps     # or: list, update, remove

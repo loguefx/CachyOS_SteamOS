@@ -3280,10 +3280,10 @@ def test_library_screen_and_achievements():
         g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
         for k, v in orig.items():
             setattr(g.ach, k, v)
-    check("no Achievements tab: achievements are on Home, beside your games",
+    check("achievements beside your games on Home, and a tab of their own when on",
           ("Achievements" in seen["tabs off"], "Achievements" in seen["tabs on"],
            seen.get("sidebar"), seen.get("in panel")),
-          (False, False, True, True))
+          (False, True, True, True))
     check("Achievements on each game's page, with its count", seen["entry"], (True, True))
     check("a few cards at once, the rest soon after",
           (seen.get("cards at once"), seen.get("cards later")),
@@ -3301,6 +3301,67 @@ def test_library_screen_and_achievements():
            any("1 of 2 unlocked" in t for t in gm)),
           (True, True, True))
     check("Ⓑ back to the list", seen.get("back"), True)
+
+
+def test_online_lobbies():
+    print("Online: every open lobby for your games, by emulator, then by game")
+    games = [{"id": "ww", "title": "Wind Waker", "system": "gc", "rel": "gc/ww.rvz"},
+             {"id": "mk", "title": "Mario Kart Wii", "system": "wii", "rel": "wii/mk.rvz"},
+             {"id": "pm", "title": "Paper Mario", "system": "gc", "rel": "gc/pm.rvz"},
+             {"id": "sm", "title": "Super Smash Bros. Ultimate", "system": "switch",
+              "rel": "switch/s.nsp"},
+             {"id": "zz", "title": "Zelda", "system": "snes", "rel": "snes/z.sfc"}]
+    codes = {"ww": "GZLE01", "mk": "RMCE01", "pm": "G8ME01"}
+    dolphin = [
+        {"name": "Kai", "region": "NA", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 2, "in_game": False, "password": False,
+         "version": "2609b", "code": "1a2b3c4d"},
+        {"name": "Lin", "region": "EU", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 3, "in_game": False, "password": True,
+         "version": "2609b", "code": "5e6f7a8b"},
+        {"name": "Old", "region": "EU", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 1, "in_game": False, "password": False,
+         "version": "2603", "code": "9c9c9c9c"},
+        {"name": "x", "region": "NA", "game": "Melee", "id": "GALE01", "revision": 0,
+         "players": 2, "in_game": True, "password": False, "version": "2609b", "code": "x"}]
+    eden = [{"name": "smash", "game": "Super Smash Bros. Ultimate", "players": 1, "max": 8,
+             "password": False, "description": ""},
+            {"name": "mh", "game": "Monster Hunter Rise", "players": 3, "max": 4,
+             "password": False, "description": ""}]
+    ports = [{"slug": "sm64coop", "name": "Super Mario 64", "project": "sm64coopdx",
+              "online": True, "os": "linux"},
+             {"slug": "sm64", "name": "Super Mario 64", "project": "Super Mario 64 Recompiled",
+              "online": False}]
+    out = g.online_listing(games, {"ww", "sm"}, ports, dolphin, eden, codes, "2609b")
+    check("by emulator: Dolphin, Eden, then PC ports",
+          [e["emu"] for e in out], ["dolphin", "eden", "ports"])
+    dol = out[0]["groups"]
+    check("Dolphin: a game with lobbies first, then one you can host; not a game you lack",
+          [x["title"] for x in dol], ["Mario Kart Wii", "Wind Waker"])
+    mk = {r["lobby"]["name"]: r for r in dol[0]["rows"]}
+    check("open lobby joinable; a password or another Dolphin version said",
+          (mk["Kai"]["ok"], mk["Lin"]["why"], mk["Old"]["why"]),
+          (True, "needs a password from the host", "needs Dolphin 2603 (you have 2609b)"))
+    check("Wind Waker on this PC: host it", [r["kind"] for r in dol[1]["rows"]], ["host"])
+    check("Eden: rooms matched to your Switch games by name",
+          [(x["title"], [r["kind"] for r in x["rows"]]) for x in out[1]["groups"]],
+          [("Super Smash Bros. Ultimate", ["room", "eden"])])
+    check("ports: only those with online play", [x["title"] for x in out[2]["groups"]],
+          ["Super Mario 64 (sm64coopdx)"])
+    check("nothing to play online: nothing listed", g.online_listing(games, set()), [])
+    check("a tile's name: the project, or the game and project",
+          (g.port_tile_name({"name": "Zelda", "project": "Zelda64 Recompiled"}),
+           g.port_tile_name({"name": "Super Mario 64", "project": "sm64coopdx"})),
+          ("Zelda64 Recompiled", "Super Mario 64 (sm64coopdx)"))
+    entries = g.steam_entries([], "/x/cachy-console-games", store=False,
+                              ports=[{"slug": "sm64coop", "name": "Super Mario 64",
+                                      "project": "sm64coopdx"}])
+    check("a port gets a Steam tile of its own, in the collection",
+          [(e["AppName"], e["LaunchOptions"], e["tags"]["1"]) for e in entries],
+          [("Super Mario 64 (sm64coopdx)", "port sm64coop", "PC Ports")])
+    obj = {"shortcuts": {"0": {**entries[0], "appid": 1234}}}
+    g.sync_shortcuts(obj, [], "/x/cachy-console-games", store=False, ports=[])
+    check("and goes when the port is removed", obj["shortcuts"], {})
 
 
 def test_device_player_and_fetch_ahead():
@@ -3556,7 +3617,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_cover_sources, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):
