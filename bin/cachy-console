@@ -56,6 +56,8 @@ back out of, not a different way to boot the machine.
   cachy-console shortcut     add Discord / Spotify (or another couch tile)
   cachy-console first-run    the setup guide (--terminal asks here instead)
   cachy-console restart-steam  bring the desktop Steam client back
+  cachy-console heal         put back anything a console session left changed on the
+                             desktop (a restart mid-session, say)
   cachy-console report       save a bug report (status, versions, recent logs) to a file
   cachy-console version      which version is installed (also --version)
   cachy-console update       update to the latest release (--check only looks)
@@ -102,6 +104,8 @@ CFG = {
     "EMUDECK": "ask",
     "EMUDECK_UPDATE_GAMES": "on",
     "EMULATOR_UPDATES": "on",
+    "DECOMPS_AUTO_DOWNLOAD": "on",
+    "DECOMPS_AUTO_UPDATE": "on",
     "EMUDECK_ROMS_FROM": "",
     "EMUDECK_SAVES_TO": "",
     "GAMES_LIBRARY": "",
@@ -755,10 +759,8 @@ _RELAUNCH_LOCK = None
 # lock is what keeps two survivors from starting two clients.
 def restart_desktop_steam():
     global _RELAUNCH_LOCK
-    restore_player_one()
+    heal_leftovers(ending=True)
     finish_emudeck()
-    finish_game_fixes()
-    restore_leftover_hdr()
     if not is_on(CFG["RESTART_STEAM"]) or not have("steam"):
         return
 
@@ -1124,6 +1126,83 @@ def restore_leftover_hdr():
         say(f"HDR back off for {connector}: the last console mode session did "
             "not get to do it.")
         hdr_note("")
+
+
+# ---- leftovers ------------------------------------------------------------
+
+# Everything a session changes outside its own window is written down before
+# it is changed, each in its own small file, and the file goes once it is put
+# back. A session that never got to clean up -- the PC restarted or slept for
+# good in console mode, the reaper took this process down -- leaves those files
+# behind, and with them the change: a PlayStation controller setting stayed on
+# the session's value for two days after a restart mid-session. heal puts back
+# whatever such files say, and only that; each step is a no-op without its
+# file, so it is safe to run at any time no session is up. It runs when a
+# session ends (from both survivors), at login from the watcher, and after a
+# TV wake that failed half way.
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME")
+                         or os.path.expanduser("~/.local/state"), NAME)
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+
+
+def leftover_files():
+    """[(what, path)] for every change a session made that is not back yet."""
+    found = []
+    for what, path in (
+            ("PlayStation controllers' Steam Input setting",
+             os.path.join(STATE_DIR, "ps-support-saved")),
+            ("controllers switched off for player one",
+             os.path.join(STATE_DIR, "hidden-controllers")),
+            ("HDR switched on", HDR_NOTE),
+            ("SDR brightness changed", SDR_NOTE),
+            ("TV switched or powered on",
+             os.path.join(RUNTIME_DIR, NAME, "screen-wake.json")),
+            ("audio moved to the TV",
+             os.path.join(RUNTIME_DIR, "cachy-console-audio-route.json"))):
+        if os.path.exists(path):
+            found.append((what, path))
+    return found
+
+
+def heal_leftovers(ending=False):
+    """Put back what a session left. With a session up it does nothing, unless
+    that session is the one `ending`: its gamescope can still be going down."""
+    if not ending and session_running():
+        return False
+    # These wait by themselves for the session's client and games to be gone.
+    restore_player_one()
+    finish_game_fixes()
+    restore_leftover_hdr()
+    # These act at once, so never under a session still up.
+    if not session_running():
+        run([HELPER_DISPLAY, "audio-restore"], stdin=DEVNULL, stdout=sys.stderr)
+        run([HELPER_DISPLAY, "screen-sleep"], stdin=DEVNULL, stdout=sys.stderr)
+    return True
+
+
+def status_leftovers():
+    """The status row for leftovers; 1 when there are some, as a warning."""
+    left = [] if session_running() else leftover_files()
+    if not left:
+        row("left from a session", "nothing")
+        return 0
+    row("left from a session", ", ".join(what for what, _ in left))
+    say(f"     Console mode did not get to put these back. Fix with: {NAME} heal")
+    return 1
+
+
+def heal_command():
+    before = leftover_files()
+    if not heal_leftovers():
+        say("console mode is running; its changes are put back when it ends")
+        return 0
+    if not before:
+        say("nothing left over from console mode")
+    for what, _ in before:
+        say(f"putting back: {what}")
+    if any(p.endswith(("ps-support-saved", "hidden-controllers")) for _, p in before):
+        say("  (the controller settings go back once the desktop Steam client answers)")
+    return 0
 
 
 # ---- Quick Access → Performance -----------------------------------------
@@ -1658,7 +1737,9 @@ def start_player_one():
 def restore_player_one():
     helper = sibling(f"{NAME}-pads")
     if helper:
-        spawn([helper, "restore"], stdin=DEVNULL, stdout=DEVNULL, stderr=DEVNULL,
+        # What it says goes where ours does (the session log, or the watcher's
+        # journal): a restore that failed used to leave no trace at all.
+        spawn([helper, "restore"], stdin=DEVNULL, stdout=sys.stderr, stderr=sys.stderr,
               start_new_session=True)
 
 
@@ -1964,10 +2045,39 @@ function target() {
         if (screens[i].name === OUTPUT) return screens[i];
     return null;
 }
+// Console mode is only ever on the saved screen. When that screen goes away
+// -- the TV switched off or asleep, or its HDMI not coming back after a GPU
+// reset -- KWin moves its windows to a screen that is left, and Big Picture
+// went fullscreen over the desk's main monitor. Hidden instead, and brought
+// back onto the TV, fullscreen, the moment it is there again.
+let hidden = false;
 function place(w) {
     if (busy || !ours(w)) return;
     const o = target();
-    if (!o) return;
+    if (!o) {
+        if (!w.minimized) {
+            busy = true;
+            try {
+                if (!hidden)
+                    print("cachy-console: " + OUTPUT + " is gone; console mode hidden until it is back");
+                hidden = true;
+                w.minimized = true;
+            } finally {
+                busy = false;
+            }
+        }
+        return;
+    }
+    if (w.minimized && hidden) {
+        busy = true;
+        try {
+            w.minimized = false;
+        } finally {
+            busy = false;
+        }
+        hidden = false;
+        print("cachy-console: " + OUTPUT + " is back; console mode is on it again");
+    }
     if (w.output === o && w.fullScreen) return;
     busy = true;
     try {
@@ -1991,6 +2101,8 @@ function watch(w) {
     w.outputChanged.connect(function () { place(w); });
     w.fullScreenChanged.connect(function () { place(w); });
     w.frameGeometryChanged.connect(function () { place(w); });
+    // Opened again from the taskbar while the TV is gone: hidden again.
+    w.minimizedChanged.connect(function () { place(w); });
 }
 workspace.windowAdded.connect(watch);
 workspace.screensChanged.connect(function () { workspace.windowList().forEach(place); });
@@ -2698,7 +2810,8 @@ def setup():
 # What first-run switches on: the services, and the timers that start the rest.
 USER_UNITS = ("cachy-console-watch.service", "cachy-console-audio.service",
               "cachy-console-pocket.service", "cachy-console-saves.service",
-              "cachy-console-games-sync.timer", "cachy-console-emulators.timer")
+              "cachy-console-games-sync.timer", "cachy-console-emulators.timer",
+              "cachy-console-achievements.service")
 
 
 def retire_home_install():
@@ -3092,6 +3205,7 @@ def status():
 
     say("== system ==")
     row("version", version())
+    warnings += status_leftovers()
     row("session", os.environ.get("XDG_SESSION_TYPE") or "unknown")
     row("desktop", os.environ.get("XDG_CURRENT_DESKTOP") or "unknown")
     row("config", CONFIG_FILE if os.access(CONFIG_FILE, os.R_OK)
@@ -3915,7 +4029,7 @@ COMMANDS = frozenset(("start", "setup", "settings", "status", "check", "displays
                       "shortcut", "first-run", "restart-steam", "steam-in-session",
                       "decky", "screen", "version", "report", "party-check", "emudeck",
                       "games",
-                      "update", "restore-hdr", "cpu-power", "realtime"))
+                      "update", "restore-hdr", "cpu-power", "realtime", "heal"))
 
 
 def exec_helper(name, args=()):
@@ -4014,6 +4128,8 @@ def main(argv):
     if command == "realtime":
         return realtime_command(args)
     # The watcher runs this at login, for a session that died with HDR on.
+    if command == "heal":
+        return heal_command()
     if command == "restore-hdr":
         restore_leftover_hdr()
         return 0

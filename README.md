@@ -206,6 +206,25 @@ The Game Library and every player's saves, shared with your other devices
 through the NAS; Steam's Game Mode stays as it is. See
 [docs/using.md](docs/using.md#on-a-steam-deck-or-another-device).
 
+### Expansions
+
+Optional parts you can add when installing (`./install.sh` asks) or any time
+later in **Cachy Console → Expansions**:
+
+- **Decomps & PC ports**: native PC versions of the console games on your NAS
+  (decompilations, recompilations and ports), matched to your games, kept up
+  to date, and started from the Game Library's **PC Ports** list. Works with
+  Quiver Launcher's catalog; only builds it verified are used, each checked
+  against its pinned checksum. You bring the games: no game files are ever
+  downloaded, and when a port needs one exact dump, your file is checked
+  against it first.
+
+```bash
+cachy-console-expansions add decomps     # or: list, update, remove
+cachy-console-decomps list --owned       # ports of games you have (--online, --kind decomp)
+cachy-console-decomps install SLUG       # build to the NAS, set up here with your game file
+```
+
 ## Using it
 
 Press the Steam, PlayStation, Xbox or Home button twice on a controller. That

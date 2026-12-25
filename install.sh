@@ -69,6 +69,41 @@ ask_emulator_updates() {
     fi
 }
 
+# Expansions: optional parts downloaded on top of the app. Asked once; an
+# update refreshes the ones that are in so they match the new version, and
+# never asks again about one that was turned down (Settings -> Expansions
+# adds it later).
+ask_expansions() {
+    local asked="$LIB_DIR/expansions-asked"
+    mkdir -p "$LIB_DIR"
+    if "$BIN_DIR/cachy-console-expansions" installed decomps; then
+        say
+        say "== expansions =="
+        "$BIN_DIR/cachy-console-expansions" update || warn "could not update the expansions."
+        return
+    fi
+    [[ -e "$asked" ]] && return
+    (( UPDATING )) && return
+    say
+    say "== expansion: Decomps & PC ports =="
+    say "  Native PC versions of console games you own (decompilations, recompilations"
+    say "  and ports): matched to the games on your NAS, kept up to date, and started"
+    say "  from the Game Library. Works with Quiver Launcher's catalog. You bring the"
+    say "  games; no game files are ever downloaded."
+    if [[ ! -t 0 ]]; then
+        say "  (no terminal to ask in; add it later in Cachy Console -> Expansions)"
+        return
+    fi
+    ask "  Download the Decomps expansion? [y/N] "
+    : > "$asked"
+    if [[ "${reply,,}" == y* ]]; then
+        "$BIN_DIR/cachy-console-expansions" add decomps ||
+            warn "could not add it; try again in Cachy Console -> Expansions."
+    else
+        say "  skipped. Add it any time in Cachy Console -> Expansions."
+    fi
+}
+
 EMUDECK_SETTINGS="${XDG_CONFIG_HOME:-$HOME/.config}/EmuDeck/settings.sh"
 
 # Is there anything here for the Game Library to play with? EmuDeck, or any
@@ -189,7 +224,7 @@ if (( GAMES_ONLY )); then
     for tool in cachy-console-games cachy-console-emudeck cachy-console-shortcut \
                 cachy-console-controllers cachy-console-art cachy-console-pads \
                 cachy-console-achievements cachy-console-emulators \
-                cachy-console-display; do
+                cachy-console-display cachy-console-expansions; do
         install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
         printf '  %s -> %s\n' "$tool" "$BIN_DIR"
     done
@@ -216,21 +251,26 @@ if (( GAMES_ONLY )); then
         [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
         new_emus=0
         [[ -e "$UNIT_DIR/cachy-console-emulators.timer" ]] || new_emus=1
+        new_ach=0
+        [[ -e "$UNIT_DIR/cachy-console-achievements.service" ]] || new_ach=1
         for unit in cachy-console-pocket.service cachy-console-games-sync.service \
                     cachy-console-games-sync.timer cachy-console-saves.service \
-                    cachy-console-emulators.service cachy-console-emulators.timer; do
+                    cachy-console-emulators.service cachy-console-emulators.timer \
+                    cachy-console-achievements.service; do
             install -m644 "$SRC/systemd/$unit" "$UNIT_DIR/$unit"
             printf '  %s -> %s\n' "$unit" "$UNIT_DIR"
         done
         systemctl --user daemon-reload
         if (( UPDATING )); then
-            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service
+            systemctl --user try-restart cachy-console-pocket.service cachy-console-saves.service \
+                cachy-console-achievements.service
             (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
             (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
+            (( new_ach )) && systemctl --user enable --now cachy-console-achievements.service
         else
             systemctl --user enable --now cachy-console-pocket.service \
                 cachy-console-games-sync.timer cachy-console-saves.service \
-                cachy-console-emulators.timer
+                cachy-console-emulators.timer cachy-console-achievements.service
             say "  enabled: an Analogue Pocket card is synced when it goes in, each save"
             say "           goes to the NAS once the game wrote it, and saves that could"
             say "           not reach the NAS are sent every few minutes."
@@ -239,6 +279,7 @@ if (( GAMES_ONLY )); then
 
     (( UPDATING )) || setup_emulators
     (( UPDATING )) || "$BIN_DIR/cachy-console-games" background >/dev/null 2>&1 || true
+    ask_expansions
 
     say
     say "Installed. Next:"
@@ -323,7 +364,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
             cachy-console-games cachy-console-controllers cachy-console-achievements \
-            cachy-console-emulators; do
+            cachy-console-emulators cachy-console-expansions; do
     install -m755 "$SRC/bin/$tool" "$BIN_DIR/$tool"
     printf '  %s -> %s\n' "$tool" "$BIN_DIR"
 done
@@ -432,8 +473,10 @@ if (( WITH_SERVICES )); then
     [[ -e "$UNIT_DIR/cachy-console-pocket.service" ]] || new_pocket=1
     new_saves=0
     [[ -e "$UNIT_DIR/cachy-console-saves.service" ]] || new_saves=1
+    new_ach=0
+    [[ -e "$UNIT_DIR/cachy-console-achievements.service" ]] || new_ach=1
     for unit in cachy-console-watch cachy-console-audio cachy-console-pocket \
-                cachy-console-saves; do
+                cachy-console-saves cachy-console-achievements; do
         install -m644 "$SRC/systemd/$unit.service" "$UNIT_DIR/$unit.service"
         printf '  %s -> %s\n' "$unit.service" "$UNIT_DIR"
     done
@@ -451,8 +494,10 @@ if (( WITH_SERVICES )); then
         # An update keeps whatever was chosen: a service someone switched off
         # stays off. Running ones are restarted onto the new code.
         systemctl --user try-restart cachy-console-watch.service cachy-console-audio.service \
-            cachy-console-pocket.service cachy-console-saves.service
+            cachy-console-pocket.service cachy-console-saves.service \
+            cachy-console-achievements.service
         (( new_pocket )) && systemctl --user enable --now cachy-console-pocket.service
+        (( new_ach )) && systemctl --user enable --now cachy-console-achievements.service
         (( new_saves )) && systemctl --user enable --now cachy-console-saves.service
         (( new_sync )) && systemctl --user enable --now cachy-console-games-sync.timer
         (( new_emus )) && systemctl --user enable --now cachy-console-emulators.timer
@@ -464,6 +509,7 @@ if (( WITH_SERVICES )); then
         systemctl --user enable --now cachy-console-saves.service
         systemctl --user enable --now cachy-console-games-sync.timer
         systemctl --user enable --now cachy-console-emulators.timer
+        systemctl --user enable --now cachy-console-achievements.service
         say "  enabled: the Steam button opens console mode, and only the game you"
         say "           are looking at is audible."
     fi
@@ -608,6 +654,7 @@ fi
 
 # On an update the save timer does this, a few minutes from now.
 (( UPDATING )) || setup_emulators
+ask_expansions
 
 # Not on an update: tiles someone removed, or declined in the setup guide,
 # must not come back every time a new version is installed.

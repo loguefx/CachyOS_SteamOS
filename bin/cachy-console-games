@@ -162,6 +162,49 @@ def is_on(value, default=False):
 RA_EMULATORS = ("retroarch", "dolphin", "pcsx2", "ppsspp", "duckstation")
 
 
+def ra_when(text):
+    """RetroAchievements' time (UTC, "2024-05-01 18:02:11") as this PC's local
+    date and time; the text as it is if it can't be read."""
+    import calendar as _cal
+    try:
+        t = _cal.timegm(time.strptime(text[:19], "%Y-%m-%d %H:%M:%S"))
+    except (TypeError, ValueError):
+        return (text or "")[:16]
+    return time.strftime("%b %-d %Y, %-I:%M %p", time.localtime(t))
+
+
+ACH_KINDS = {"progression": "Progression: part of finishing the game",
+             "win_condition": "Win condition: beating the game",
+             "missable": "Missable: can be passed by for good"}
+
+
+def achievement_facts(a, game):
+    """[(text, style)] for one achievement's details page."""
+    out = [(a.get("Title", ""), "game-title"), (a.get("Description", ""), "saves")]
+    pts = int(a.get("Points") or 0)
+    ratio = int(a.get("TrueRatio") or 0)
+    out.append((f"{pts} point{'s' if pts != 1 else ''}" +
+                (f"  ·  worth {ratio} in RetroPoints (rarer = more)" if ratio else ""), "facts"))
+    if ACH_KINDS.get(a.get("type") or ""):
+        out.append((ACH_KINDS[a["type"]], "facts"))
+    hard, soft = a.get("DateEarnedHardcore"), a.get("DateEarned")
+    if hard:
+        out.append((f"Unlocked in hardcore {ra_when(hard)}", "save-yes"))
+    elif soft:
+        out.append((f"Unlocked {ra_when(soft)}", "save-yes"))
+    else:
+        out.append(("Not unlocked yet", "ach-locked"))
+    players = int(game.get("NumDistinctPlayers") or game.get("NumDistinctPlayersCasual") or 0)
+    if players:
+        got = int(a.get("NumAwarded") or 0)
+        hc = int(a.get("NumAwardedHardcore") or 0)
+        out.append((f"Unlocked by {100 * got / players:.1f}% of {players:,} players"
+                    f"  ·  {100 * hc / players:.1f}% in hardcore", "detail"))
+    if a.get("Author"):
+        out.append((f"Made by {a['Author']}", "detail"))
+    return out
+
+
 def achievements_on(cfg=None):
     """RetroAchievements switched on in Settings, with an account that works."""
     cfg = config() if cfg is None else cfg
@@ -447,6 +490,9 @@ DISPLAY = {
 }
 # Folders that hold no games: BIOS files, keys, firmware, and saves (ours too).
 SKIP_WORDS = ("bios", "saves", "save", "keys", "firmware", "prodkeys")
+# Where the Decomps & PC ports expansion keeps its downloads on the NAS: not
+# console games, so the scan leaves it to the expansion.
+PORTS_FOLDER = "PC Ports"
 # What to launch when a game folder holds several files: a playlist or cue
 # sheet names the rest, so it goes first.
 LAUNCH_ORDER = (".m3u", ".cue", ".gdi", ".ccd", ".toc", ".chd", ".rvz", ".iso", ".cso",
@@ -893,6 +939,8 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
             rel = os.path.relpath(path, root)
             if rel.lower() in ignore or name.lower() in ignore:
                 continue
+            if level == 0 and name == PORTS_FOLDER:
+                continue
             key = norm(name)
             system = by_path.get(rel.lower()) or aliases.get(key)
             if system and system in parsers:
@@ -1132,6 +1180,10 @@ def _system_games(root, folder, system, system_parsers):
     for name in names:
         path = os.path.join(folder, name)
         if name.startswith(".") or not os.path.isdir(path):
+            continue
+        # Keys, firmware and BIOS kept beside the games ("Switch Eden Keys")
+        # are not a game, even with an .nca or .bin inside.
+        if any(w in re.split(r"[\W_]+", name.lower()) for w in SKIP_WORDS):
             continue
         launch = None
         for pat in inside:
@@ -1441,11 +1493,11 @@ def _libretro_index(repo):
 
 
 def _best_libretro_name(game, names):
-    want = norm(nice_title(game["stem"]))
+    want = fold(art_title(game))
     region = re.findall(r"\(([^)]*)\)", game["stem"])
     best, score = None, -1
     for n in names:
-        if norm(nice_title(n)) != want:
+        if fold(nice_title(n.replace("_", "&"))) != want:    # file names have "_" for "&"
             continue
         s = sum(r in n for r in region)
         if s > score:
@@ -1485,7 +1537,260 @@ def libretro_art(game):
     return out
 
 
+# GameTDB: box art for Nintendo's newer consoles (and PS3), the source Dolphin
+# itself uses, by the ID printed on the disc or cartridge (read from the file)
+# or, failing that, by the game's name in GameTDB's list of every game.
+GAMETDB_DB = "https://www.gametdb.com/{db}tdb.zip?LANG=ORIG{extra}"
+GAMETDB_ART = "https://art.gametdb.com/{plat}/{kind}/{region}/{id}.{ext}"
+GAMETDB = {   # system: (list, extra list options, picture folder, file type, sizes best first)
+    "gc": ("wii", "&WIIWARE=1&GAMECUBE=1", "wii", "png", ("cover",)),
+    "wii": ("wii", "&WIIWARE=1&GAMECUBE=1", "wii", "png", ("cover",)),
+    "wiiu": ("wiiu", "", "wiiu", "jpg", ("coverHQ", "coverM", "cover")),
+    "n3ds": ("3ds", "", "3ds", "jpg", ("coverHQ", "coverM", "cover")),
+    "nds": ("ds", "", "ds", "jpg", ("coverHQ", "coverM", "cover")),
+    "switch": ("switch", "", "switch", "jpg", ("coverHQ", "coverM", "cover")),
+    "ps3": ("ps3", "", "ps3", "jpg", ("coverHQ", "coverM", "cover")),
+}
+# The region letter of a disc ID -> GameTDB's picture folder.
+GAMETDB_REGIONS = {"E": "US", "N": "US", "J": "JA", "K": "KO", "W": "ZH", "C": "ZH",
+                   "P": "EN", "X": "EN", "Y": "EN", "Z": "EN", "D": "DE", "F": "FR",
+                   "S": "ES", "I": "IT", "H": "NL", "U": "AU", "R": "RU"}
+NAME_REGIONS = {"usa": "US", "us": "US", "america": "US", "japan": "JA", "ja": "JA",
+                "europe": "EN", "eu": "EN", "uk": "EN", "australia": "AU", "korea": "KO",
+                "germany": "DE", "france": "FR", "spain": "ES", "italy": "IT"}
+
+
+def fold(name):
+    """A name for comparing: accents, punctuation and case left out ("Pokémon
+    Legends: Arceus" = "Pokemon Legends Arceus"), "&" read as "and"."""
+    import unicodedata
+    name = unicodedata.normalize("NFKD", name.replace("&amp;", "&").replace("&", " and "))
+    return norm("".join(c for c in name if not unicodedata.combining(c)))
+
+
+def art_title(game):
+    """The game's name for finding its picture: as shown, less a scene
+    release number in front ("0339 - Sonic Advance")."""
+    title = re.sub(r"^\d{3,4}\s*-\s*", "", nice_title(game["stem"]))
+    return re.sub(r"\s*#\s*\w+$", "", title)          # "Avatar # GBA"
+
+
+def _gametdb_index(db, extra=""):
+    """{"ids": {id: [names]}} from GameTDB's list, fetched once a month."""
+    path = os.path.join(ART_DIR, "gametdb", f"{db}.json")
+    data = read_json(path, None)
+    if data and time.time() - data.get("at", 0) < 30 * 86400:
+        return data["ids"]
+    import io
+    import urllib.request
+    import xml.etree.ElementTree as ET
+    import zipfile
+    try:
+        req = urllib.request.Request(GAMETDB_DB.format(db=db, extra=extra),
+                                     headers={"User-Agent": "cachy-console"})
+        with urllib.request.urlopen(req, timeout=60) as res:
+            blob = res.read()
+        z = zipfile.ZipFile(io.BytesIO(blob))
+        ids = {}
+        for _, el in ET.iterparse(z.open(z.namelist()[0])):
+            if el.tag != "game":
+                continue
+            gid = (el.findtext("id") or "").strip()
+            names = [re.sub(r"(\s*\([^)]*\))+\s*$", "", el.get("name") or "")]
+            names += [t.findtext("title") or "" for t in el.findall("locale")]
+            names = sorted({n.strip() for n in names if n and n.strip()})
+            if gid and names:
+                ids[gid] = names
+            el.clear()
+    except (OSError, ValueError, zipfile.BadZipFile, ET.ParseError):
+        return data["ids"] if data else {}
+    write_json(path, {"at": time.time(), "ids": ids})
+    return ids
+
+
+def _read_at(path, offset, size):
+    with open(path, "rb") as fh:
+        fh.seek(offset)
+        return fh.read(size)
+
+
+def game_code(game, path=None):
+    """The ID a game's disc or cartridge carries (GZLE01, ABJE, AMKE, BLUS30443),
+    read straight from the file's header; "" when this format doesn't show it
+    without unpacking."""
+    import struct
+    path = path or os.path.join(game.get("root") or library_root(), game["rel"])
+    system = game["system"]
+    try:
+        if game.get("folder") and system == "wiiu":
+            with open(os.path.join(path, "meta", "meta.xml"), encoding="utf-8",
+                      errors="replace") as fh:
+                meta = fh.read()
+            code = re.search(r"<product_code[^>]*>WUP-[A-Z]-(\w{4})<", meta)
+            company = re.search(r"<company_code[^>]*>\d*(\w\w)<", meta)
+            return code.group(1) + (company.group(1) if company else "") if code else ""
+        if game.get("folder") and system == "ps3":
+            for sfo in (os.path.join(path, "PS3_GAME", "PARAM.SFO"),
+                        os.path.join(path, "PARAM.SFO")):
+                if os.path.isfile(sfo):
+                    m = re.search(rb"[A-Z]{4}\d{5}", open(sfo, "rb").read())
+                    return m.group(0).decode() if m else ""
+            return ""
+        if game.get("folder"):
+            path = os.path.join(path, game["launch"])
+        ext = os.path.splitext(path)[1].lower()
+        if system in ("gc", "wii"):
+            head = _read_at(path, 0, 4)
+            if head in (b"RVZ\x01", b"WIA\x01"):
+                raw = _read_at(path, 0x58, 6)
+            elif head == b"WBFS":
+                raw = _read_at(path, 0x200, 6)
+            elif head == b"CISO":
+                raw = _read_at(path, 0x8000, 6)
+            elif ext in (".iso", ".gcm", ".ciso", ".nkit"):
+                raw = _read_at(path, 0, 6)
+            else:
+                return ""
+            text = raw.decode("ascii", "replace")
+            return text if re.fullmatch(r"[A-Z0-9]{6}", text) else ""
+        if system == "wiiu" and ext in (".wud", ".wux"):
+            raw = _read_at(path, 0, 10)
+            if raw[:4] == b"WUX0":
+                sector, = struct.unpack("<I", _read_at(path, 8, 4))
+                total, = struct.unpack("<Q", _read_at(path, 0x10, 8))
+                if not sector or sector & (sector - 1):
+                    return ""
+                count = -(-total // sector)
+                first, = struct.unpack("<I", _read_at(path, 0x20, 4))
+                data_at = -(-(0x20 + count * 4) // sector) * sector
+                raw = _read_at(path, data_at + first * sector, 10)
+            m = re.fullmatch(rb"WUP-[A-Z]-(\w{4})", raw)
+            return m.group(1).decode() if m else ""
+        if system == "nds" and ext in (".nds", ".dsi"):
+            code = _read_at(path, 0x0C, 4).decode("ascii", "replace")
+            return code if re.fullmatch(r"[A-Z0-9]{4}", code) else ""
+        if system == "n3ds" and ext in (".3ds", ".cci"):
+            if _read_at(path, 0x100, 4) != b"NCSD":
+                return ""
+            first, = struct.unpack("<I", _read_at(path, 0x120, 4))
+            raw = _read_at(path, first * 0x200 + 0x150, 10)
+            m = re.fullmatch(rb"CTR-[A-Z]-(\w{4})", raw)
+            return m.group(1).decode() if m else ""
+        if system == "ps3":
+            m = re.search(r"[A-Z]{4}-?\d{5}", game["stem"])
+            return m.group(0).replace("-", "") if m else ""
+    except (OSError, struct.error, UnicodeDecodeError):
+        return ""
+    return ""
+
+
+def gametdb_match(game, ids, found_id=""):
+    """GameTDB's ID for the game: the one its file carries (a Wii U disc names
+    only the first four letters), else the one whose name is the game's."""
+    if found_id in ids:
+        return found_id
+    if found_id:
+        near = sorted(i for i in ids if i.startswith(found_id))
+        if near:
+            return next((i for i in near if i.endswith("01")), near[0])
+    want = fold(art_title(game))
+    if not want:
+        return ""
+    hits = [i for i, names in ids.items() if any(fold(n) == want for n in names)]
+    if not hits:
+        return ""
+    # The file's own region first ("(USA)", "[US]"), then the game for every region.
+    tags = {t.strip().lower() for t in re.findall(r"[(\[]([^)\]]*)[)\]]", game["stem"])
+            for t in t.split(",")}
+    want_region = next((NAME_REGIONS[t] for t in tags if t in NAME_REGIONS), "US")
+
+    def score(i):
+        letter = i[3] if len(i) >= 4 and game["system"] != "switch" else ""
+        return (GAMETDB_REGIONS.get(letter) == want_region, i.endswith("A"), -len(i))
+    return max(sorted(hits), key=score)
+
+
+def gametdb_regions(game, gid):
+    first = []
+    if game["system"] == "ps3":
+        first = ["US" if gid[2:3] == "U" else "JA" if gid[2:3] in "JP" else "EN"]
+    elif len(gid) >= 4 and game["system"] != "switch":
+        first = [GAMETDB_REGIONS.get(gid[3], "US")]
+    tags = {t.strip().lower() for t in re.findall(r"[(\[]([^)\]]*)[)\]]", game["stem"])
+            for t in t.split(",")}
+    first += [NAME_REGIONS[t] for t in tags if t in NAME_REGIONS]
+    out = []
+    for r in first + ["US", "EN", "JA", "AU", "KO", "ZH"]:
+        if r not in out:
+            out.append(r)
+    return out
+
+
+def gametdb_art(game):
+    """Box art from GameTDB for one game, cached: {"cover": path} or {}."""
+    spec = GAMETDB.get(game["system"])
+    if not spec:
+        return {}
+    db, extra, plat, ext, kinds = spec
+    folder = os.path.join(ART_DIR, game["id"], "gametdb")
+    dest = os.path.join(folder, f"cover.{ext}")
+    if os.path.exists(dest):
+        return {"cover": dest}
+    none = os.path.join(folder, "none")
+    if os.path.exists(none) and time.time() - os.path.getmtime(none) < 30 * 86400:
+        return {}
+    ids = _gametdb_index(db, extra)
+    if not ids:
+        return {}                         # offline: ask again next time
+    gid = gametdb_match(game, ids, game_code(game))
+    for kind in kinds if gid else ():
+        for region in gametdb_regions(game, gid):
+            got = _fetch(GAMETDB_ART.format(plat=plat, kind=kind, region=region, id=gid,
+                                            ext=ext), os.path.join(folder, f"{kind}-{region}.{ext}"))
+            if got is None:
+                return {}                 # the network went: try again later
+            if got:
+                os.replace(os.path.join(folder, f"{kind}-{region}.{ext}"), dest)
+                return {"cover": dest}
+    os.makedirs(folder, exist_ok=True)
+    open(none, "w").close()
+    return {}
+
+
+def cached_cover(game):
+    """A box art picture already fetched for the game (never downloads)."""
+    for path in (os.path.join(ART_DIR, game["id"], "libretro", "cover.png"),
+                 os.path.join(ART_DIR, game["id"], "gametdb", "cover.jpg"),
+                 os.path.join(ART_DIR, game["id"], "gametdb", "cover.png")):
+        if os.path.exists(path):
+            return path
+    return None
+
+
+def online_art(game):
+    """libretro's pictures, and GameTDB's box art where libretro has none."""
+    out = {}
+    try:
+        out.update(libretro_art(game))
+    except OSError:
+        pass
+    if "cover" not in out:
+        try:
+            out.update(gametdb_art(game))
+        except OSError:
+            pass
+    return out
+
+
 CARD_SIZE = (180, 270)
+SIDEBAR_WIDTH = 300
+PANEL_WIDTH = 440
+PANEL_GAMES = 8          # games in Home's achievements panel
+# What each place is called down the left, and its picture.
+PAGE_TITLES = {"On this PC": "Home"}
+NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Saves": "💾",
+             "Not recognised": "❔", "Check": "🩺"}
+NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
 
@@ -1511,7 +1816,7 @@ def card_picture(game, src):
 
 
 def game_pictures(game, online=True):
-    """The best picture of each kind: the NAS first, then libretro."""
+    """The best picture of each kind: the NAS first, then libretro, then GameTDB."""
     pics = {}
     try:
         pics.update(nas_art(game))
@@ -1519,11 +1824,8 @@ def game_pictures(game, online=True):
         pass
     if online and is_on(config().get("GAMES_ART_ONLINE"), default=True) and \
             any(k not in pics for k in ("cover", "hero", "logo")):
-        try:
-            for kind, path in libretro_art(game).items():
-                pics.setdefault(kind, path)
-        except OSError:
-            pass
+        for kind, path in online_art(game).items():
+            pics.setdefault(kind, path)
     return pics
 
 
@@ -2788,8 +3090,12 @@ def push_pending(cfg=None, log=say):
     state = load_state()
     games = read_library()
     code = 0
+    ports = False
     for gid, rec in state["games"].items():
         if not rec.get("pending") or not rec.get("owner"):
+            continue
+        if gid.startswith("port-"):
+            ports = True            # the expansion knows where a port keeps them
             continue
         game = find_game(gid, games)
         if not game:
@@ -2800,6 +3106,13 @@ def push_pending(cfg=None, log=say):
                        cfg, log)
         except OSError as exc:
             warn(f"{game['title']}: saves still not sent ({exc})")
+            code = 1
+    tool = decomps_tool() if ports else ""
+    if tool:
+        try:
+            if subprocess.run([tool, "push-pending", "--quiet"], timeout=600).returncode:
+                code = 1
+        except (OSError, subprocess.TimeoutExpired):
             code = 1
     return code
 
@@ -3669,8 +3982,8 @@ def fix_dolphin_pads(folder, pads):
             player = int(m.group(1)) - 1
             body = m.group(2)
             dev = re.search(r"^Device = (.*)$", body, re.M)
-            if not dev or not dev.group(1).startswith("SDL/") or dev.group(1) in devices or \
-                    player >= len(devices):
+            if not dev or not dev.group(1).startswith("SDL/") or player >= len(devices) or \
+                    dev.group(1) == devices[player]:
                 return m.group(0)
             return f"[{prefix}{m.group(1)}]" + body[:dev.start(1)] + devices[player] + \
                 body[dev.end(1):]
@@ -3693,7 +4006,7 @@ def fix_ryujinx_pads(path, pads):
             if not m or not str(entry.get("backend", "")).startswith("GamepadSDL"):
                 continue
             player = int(m.group(1)) - 1
-            if entry.get("id") in ids or player >= len(ids):
+            if player >= len(ids) or entry.get("id") == ids[player]:
                 continue
             entry["id"] = ids[player]
             entry["name"] = f"{pads[player]['name']} ({ids[player].split('-', 1)[0]})"
@@ -3710,16 +4023,283 @@ def fix_cemu_pads(folder, pads):
     changed = False
     for player in range(min(8, len(pads))):
         def change(text, player=player):
-            api = re.search(r"<api>([^<]*)</api>", text)
-            uuid = re.search(r"<uuid>([^<]*)</uuid>", text)
-            if not api or api.group(1) != "SDLController" or not uuid or \
-                    uuid.group(1) in uuids:
+            # A profile can list several controllers (EmuDeck's put a DSU
+            # entry first): change the first SDL one, leave the others.
+            for block in re.finditer(r"<controller>.*?</controller>", text, re.S):
+                api = re.search(r"<api>([^<]*)</api>", block.group(0))
+                if api and api.group(1) == "SDLController":
+                    break
+            else:
                 return None
-            text = text[:uuid.start(1)] + uuids[player] + text[uuid.end(1):]
-            return re.sub(r"<display_name>[^<]*</display_name>",
-                          f"<display_name>{pads[player]['name']}</display_name>", text, count=1)
+            start, body = block.start(), block.group(0)
+            uuid = re.search(r"<uuid>([^<]*)</uuid>", body)
+            # Player N gets the Nth controller in Cachy Console's order (the
+            # primary controller first), even when another connected one was set.
+            if not uuid or uuid.group(1) == uuids[player]:
+                return None
+            body = body[:uuid.start(1)] + uuids[player] + body[uuid.end(1):]
+            body = re.sub(r"<display_name>[^<]*</display_name>",
+                          f"<display_name>{pads[player]['name']}</display_name>", body, count=1)
+            return text[:start] + body + text[block.end():]
         changed |= _swap_file(os.path.join(folder, f"controller{player}.xml"), change)
     return changed
+
+
+def cemu_held_dir():
+    return os.path.join(STATE_DIR, "cemu-unused-players")
+
+
+def hold_cemu_players(folder, players, held=None, log=say):
+    """Cemu tells a game a controller is plugged in for every player that has
+    a controllerN.xml, whether that controller is there or not, so Wind Waker
+    HD offers "Pro Controller" and then listens to a pad nobody holds. For the
+    game, the players past the ones playing are set aside; put_back_cemu_players
+    returns them. Player 1 is never set aside, nor anything when no controller
+    was found. Returns the files set aside."""
+    held = held or cemu_held_dir()
+    put_back_cemu_players(folder, held, log)   # left over from a game that never finished
+    if players < 1:
+        return []
+    moved = []
+    for n in range(max(1, players), 8):
+        path = os.path.join(folder, f"controller{n}.xml")
+        if os.path.isfile(path):
+            os.makedirs(held, exist_ok=True)
+            shutil.move(path, os.path.join(held, os.path.basename(path)))
+            moved.append(os.path.basename(path))
+    if moved:
+        log(f"Cemu: only the {players} player{'s' if players > 1 else ''} playing are "
+            f"plugged in for this game ({len(moved)} more set aside until it closes).")
+    return moved
+
+
+# Wii U games where player 1 holds a Pro Controller instead of the GamePad
+# (kept with the other per-game controller choices, so on the NAS too).
+WIIU_PAD_KEY = "wiiu-controller"
+# Cemu's GamePad button numbers -> its Pro Controller's: the same up to −, then
+# the Pro Controller has Home where the GamePad has the D-pad; no Mic or Screen.
+VPAD_TO_PRO = {**{n: n for n in range(1, 11)}, **{n: n + 1 for n in range(11, 25)}, 27: 11}
+
+
+def wiiu_controller(game_id):
+    """"pro" or "gamepad": what player 1 holds in this Wii U game."""
+    return "pro" if ctl.load_choices().get(game_id, {}).get(WIIU_PAD_KEY) == "pro" \
+        else "gamepad"
+
+
+def set_wiiu_controller(game_id, kind):
+    ctl.set_game_layout(game_id, WIIU_PAD_KEY, "pro" if kind == "pro" else None)
+
+
+def pro_controller_xml(text):
+    """A Cemu GamePad player as a Pro Controller with the same buttons (the
+    GamePad's motion source, which a Pro Controller doesn't have, left out),
+    or None when the player isn't a GamePad."""
+    import xml.etree.ElementTree as ET
+    root = ET.fromstring(text)
+    kind = root.find("type")
+    if kind is None or kind.text != "Wii U GamePad":
+        return None
+    kind.text = "Wii U Pro Controller"
+    for ctrl in list(root.findall("controller")):
+        if (ctrl.findtext("api") or "") == "DSUController":
+            root.remove(ctrl)
+            continue
+        maps = ctrl.find("mappings")
+        for entry in list(maps) if maps is not None else []:
+            new = VPAD_TO_PRO.get(int(entry.findtext("mapping") or 0))
+            if new is None:
+                maps.remove(entry)
+            else:
+                entry.find("mapping").text = str(new)
+    if not root.findall("controller"):
+        return None
+    ET.indent(root, "\t")
+    return '<?xml version="1.0" encoding="UTF-8"?>\n' + ET.tostring(root, "unicode") + "\n"
+
+
+def cemu_pro_controller(folder, held=None, log=say):
+    """Player 1 as a Pro Controller for this game (its + opens the menu that
+    the GamePad shows on its touch screen). The GamePad setup is kept aside and
+    put back by put_back_cemu_players."""
+    held = held or cemu_held_dir()
+    path = os.path.join(folder, "controller0.xml")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+        pro = pro_controller_xml(text)
+    except (OSError, ValueError, SyntaxError) as exc:
+        log(f"Cemu: player 1 stays as it is ({exc}).")
+        return False
+    if pro is None:
+        return False
+    os.makedirs(held, exist_ok=True)
+    shutil.copy2(path, os.path.join(held, "gamepad-controller0.xml"))
+    write_json(os.path.join(held, "gamepad-controller0.json"),
+               {"wrote": hashlib.sha256(pro.encode()).hexdigest()})
+    tmp = path + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        fh.write(pro)
+    os.replace(tmp, path)
+    log("Cemu: player 1 holds a Pro Controller in this game.")
+    return True
+
+
+def put_back_cemu_players(folder, held=None, log=say):
+    held = held or cemu_held_dir()
+    kept = os.path.join(held, "gamepad-controller0.xml")
+    if os.path.isfile(kept):
+        dst = os.path.join(folder, "controller0.xml")
+        wrote = read_json(os.path.join(held, "gamepad-controller0.json"), {}).get("wrote")
+        try:
+            with open(dst, "rb") as fh:
+                now = hashlib.sha256(fh.read()).hexdigest()
+        except OSError:
+            now = None
+        if now is not None and now != wrote:
+            # Changed in Cemu during the game: that stays, the GamePad one is kept.
+            shutil.move(kept, dst + f".before-{time.strftime('%Y%m%d-%H%M%S')}")
+        else:
+            os.replace(kept, dst)
+        try:
+            os.remove(os.path.join(held, "gamepad-controller0.json"))
+        except OSError:
+            pass
+    try:
+        names = sorted(n for n in os.listdir(held) if re.fullmatch(r"controller\d\.xml", n))
+    except OSError:
+        return
+    for name in names:
+        src, dst = os.path.join(held, name), os.path.join(folder, name)
+        if os.path.exists(dst):
+            # Set up in Cemu during the game: the new one stays, the old one is kept.
+            shutil.move(src, dst + f".before-{time.strftime('%Y%m%d-%H%M%S')}")
+        else:
+            os.makedirs(folder, exist_ok=True)
+            shutil.move(src, dst)
+
+
+PLUGGED_STATE = os.path.join(STATE_DIR, "plugged-players.json")
+GC_STANDARD, WIIMOTE_EMULATED = "6", "1"
+
+
+def _ini_get(text, section, key):
+    span = _ini_section(text, section)
+    if not span:
+        return None
+    m = re.search(rf"^{re.escape(key)}[ \t]*=[ \t]*(.*?)[ \t]*$", text[span[0]:span[1]], re.M)
+    return m.group(1) if m else None
+
+
+def _ini_put(text, section, key, value, spaced, qt_default=False):
+    """key set to value (None = taken out) in one section; Qt's key\\default
+    line goes with it where the emulator writes one."""
+    sep = " = " if spaced else "="
+    dflt = key + "\\default"
+    if value is None:
+        names, lines = {key, dflt}, []
+    elif qt_default and _ini_get(text, section, dflt) is None:
+        names, lines = {key}, [f"{dflt}=false", f"{key}{sep}{value}"]
+    else:
+        names, lines = {key}, [f"{key}{sep}{value}"]
+    return _replace_lines(text, section,
+                          lambda ln: re.split(r"[ \t]*=", ln, 1)[0] in names, lines)
+
+
+def plug_plan(emu, players):
+    """[(file, section, key, value, spaced, qt_default)]: what plugs in exactly
+    the players playing. Only seats that have a controller mapped (Dolphin) or
+    are Eden's controllers are touched; a real Wii Remote, a GameCube adapter or
+    any other choice of the player's own is left as it is."""
+    plan = []
+    if emu in ("dolphin", "primehack"):
+        folder = ctl.DOLPHIN if emu == "dolphin" else ctl.PRIMEHACK
+        try:
+            gc = open(os.path.join(folder, "GCPadNew.ini"), encoding="utf-8").read()
+            wii = open(os.path.join(folder, "WiimoteNew.ini"), encoding="utf-8").read()
+            core = open(os.path.join(folder, "Dolphin.ini"), encoding="utf-8").read()
+        except OSError:
+            return []
+        for n in range(4):
+            on = n < players
+            if (_ini_get(gc, f"GCPad{n + 1}", "Device") or "").startswith("SDL/"):
+                have = _ini_get(core, "Core", f"SIDevice{n}") or (GC_STANDARD if n == 0 else "0")
+                if on and have == "0":
+                    plan.append(("Dolphin.ini", "Core", f"SIDevice{n}", GC_STANDARD, True, False))
+                elif not on and have == GC_STANDARD:
+                    plan.append(("Dolphin.ini", "Core", f"SIDevice{n}", "0", True, False))
+            if (_ini_get(wii, f"Wiimote{n + 1}", "Device") or "").startswith("SDL/"):
+                have = _ini_get(wii, f"Wiimote{n + 1}", "Source") or \
+                    (WIIMOTE_EMULATED if n == 0 else "0")
+                if on and have == "0":
+                    plan.append(("WiimoteNew.ini", f"Wiimote{n + 1}", "Source",
+                                 WIIMOTE_EMULATED, True, False))
+                elif not on and have == WIIMOTE_EMULATED:
+                    plan.append(("WiimoteNew.ini", f"Wiimote{n + 1}", "Source", "0", True, False))
+        return [(os.path.join(folder, f), *rest) for f, *rest in plan]
+    if emu == "eden":
+        path = os.path.join(ctl.CONFIG_HOME, "eden", "qt-config.ini")
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            return []
+        for n in range(8):
+            key = f"player_{n}_connected"
+            want = "true" if n < players else "false"
+            have = _ini_get(text, "Controls", key)
+            if n < players and "engine:sdl" not in (_ini_get(text, "Controls",
+                                                              f"player_{n}_button_a") or ""):
+                continue        # a player SDL couldn't map: left as it is
+            if (have or "false") != want:
+                plan.append((path, "Controls", key, want, False, True))
+    return plan
+
+
+def plug_players(emu, players, state=None, log=say):
+    """Before a game: exactly the players playing plugged in. What was there
+    before is noted (in a file, so a game that never finished is put right at
+    the next one) and put back by unplug_players."""
+    state = state or PLUGGED_STATE
+    unplug_players(state, log)
+    if players < 1:
+        return []
+    done = []
+    for path, section, key, value, spaced, qt in plug_plan(emu, players):
+        try:
+            text = open(path, encoding="utf-8").read()
+        except OSError:
+            continue
+        before = _ini_get(text, section, key)
+        done.append({"path": path, "section": section, "key": key, "before": before,
+                     "set": value, "spaced": spaced, "qt": qt})
+        write_json(state, done)                   # noted before the change is made
+        _swap_file(path, lambda t: _ini_put(t, section, key, value, spaced, qt))
+    if done:
+        log(f"Only the {players} player{'s' if players > 1 else ''} playing are plugged in "
+            "for this game.")
+    return done
+
+
+def unplug_players(state=None, log=say):
+    """After a game: the plugged-in players as they were before it. A setting
+    changed in the emulator during the game is kept."""
+    state = state or PLUGGED_STATE
+    try:
+        done = json.load(open(state, encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    for d in reversed(done if isinstance(done, list) else []):
+        def back(text, d=d):
+            if _ini_get(text, d["section"], d["key"]) != d["set"]:
+                return None
+            return _ini_put(text, d["section"], d["key"], d["before"], d["spaced"], d["qt"])
+        try:
+            _swap_file(d["path"], back)
+        except OSError as exc:
+            log(f"A controller setting could not be put back: {exc}")
+            return
+    with contextlib.suppress(OSError):
+        os.remove(state)
 
 
 def fix_qt_pads(path, pads, per_player):
@@ -3733,7 +4313,10 @@ def fix_qt_pads(path, pads, per_player):
             player = int(m.group(1)) if per_player and m.group(1) else 0
             value = m.group(0)
             g = re.search(r"guid:([0-9a-f]{32})", value)
-            if "engine:sdl" not in value or not g or g.group(1) in guids or player >= len(guids):
+            if "engine:sdl" not in value or not g or player >= len(guids):
+                return value
+            port = re.search(r"port:(\d+)", value)
+            if g.group(1) == guids[player] and (not port or int(port.group(1)) == ports[player]):
                 return value
             value = value.replace(g.group(0), f"guid:{guids[player]}")
             return re.sub(r"port:\d+", f"port:{ports[player]}", value)
@@ -3936,13 +4519,312 @@ def eden_online_setup(player, path=None):
     return nick
 
 
-def netplay_command(launcher, player):
-    """Dolphin opened for NetPlay: the player's name as the nickname, and the
-    traversal server (a code to share, no router setup). Only for this run:
-    Dolphin's own settings are left as they were."""
+NETPLAY_PORT = 2626                  # Dolphin's own NetPlay port, on Windows too
+DOLPHIN_DOWNLOAD = "https://dolphin-emu.org/download/"
+
+
+def netplay_command(launcher, player, code=None):
+    """Dolphin opened for NetPlay: the player's name as the nickname, the
+    traversal server (a code to share, no router setup: what Dolphin on Windows
+    uses too), always the same port (so a firewall rule can let it in), and a
+    friend's code already typed when joining. Only for this run: Dolphin's own
+    settings are left as they were."""
     nick = player.replace("=", "").strip() or "Player"     # Dolphin stops a value at "="
-    return [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
-            "-C", "Dolphin.NetPlay.TraversalChoice=traversal"]
+    argv = [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
+            "-C", "Dolphin.NetPlay.TraversalChoice=traversal",
+            "-C", "Dolphin.NetPlay.UseListenPort=True",
+            "-C", f"Dolphin.NetPlay.ListenPort={NETPLAY_PORT}"]
+    if code:
+        argv += ["-C", f"Dolphin.NetPlay.HostCode={code}"]
+    return argv
+
+
+def netplay_code(text):
+    """A host code as typed (spaces, any case) -> Dolphin's 8 hex digits, or None."""
+    code = re.sub(r"[\s-]", "", text or "").lower()
+    return code if re.fullmatch(r"[0-9a-f]{8}", code) else None
+
+
+def dolphin_version(flatpak_id="org.DolphinEmu.dolphin-emu"):
+    """The version Dolphin calls itself ("2609b"): what friends must have too."""
+    try:
+        res = subprocess.run(["flatpak", "info", flatpak_id], capture_output=True, text=True,
+                             timeout=20)
+        m = re.search(r"^\s*Version:\s*(\S+)", res.stdout, re.M)
+        if m:
+            return m.group(1)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    for exe in ("dolphin-emu", "dolphin-emu-nogui"):
+        path = shutil.which(exe)
+        if path:
+            try:
+                out = subprocess.run([path, "--version"], capture_output=True, text=True,
+                                     timeout=20).stdout
+            except (OSError, subprocess.TimeoutExpired):
+                continue
+            m = re.search(r"Dolphin\s+(\S+)", out)
+            if m:
+                return m.group(1)
+    return ""
+
+
+def disc_header(path, flatpak_id="org.DolphinEmu.dolphin-emu"):
+    """{"id", "revision", "name"} of a GameCube/Wii disc (any format Dolphin
+    reads), from Dolphin's own tool; {} when it can't be read."""
+    tool = shutil.which("dolphin-tool")
+    argv = [tool] if tool else ["flatpak", "run", "--command=dolphin-tool", flatpak_id]
+    try:
+        out = subprocess.run(argv + ["header", "-i", path], capture_output=True, text=True,
+                             timeout=60).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return {}
+    got = dict(re.findall(r"^([A-Za-z ]+):\s*(.*?)\s*$", out, re.M))
+    if not got.get("Game ID"):
+        return {}
+    return {"id": got["Game ID"], "revision": got.get("Revision", "0"),
+            "name": got.get("Internal Name", "")}
+
+
+def netplay_firewall(rules="/etc/ufw/user.rules", active=None):
+    """'blocked' when ufw is on and nothing lets Dolphin's port in, 'open',
+    or '' (no ufw, or its rules can't be read)."""
+    try:
+        if active is None:
+            active = not subprocess.run(["systemctl", "is-active", "--quiet", "ufw"]).returncode
+        if not active:
+            return ""
+        text = open(rules, encoding="utf-8").read()
+    except OSError:
+        return ""
+    for m in re.finditer(r"^-A ufw-user-input (.*)$", text, re.M):
+        rule = m.group(1)
+        if "-j ACCEPT" not in rule or "-s " in rule or "-p tcp" in rule:
+            continue
+        ports = re.search(r"--dports? (\S+)", rule)
+        if not ports:
+            return "open"
+        for part in ports.group(1).split(","):
+            lo, _, hi = part.partition(":")
+            if lo.isdigit() and int(lo) <= NETPLAY_PORT <= int(hi or lo):
+                return "open"
+    return "blocked"
+
+
+class DolphinNetplay:
+    """Dolphin's NetPlay windows driven the way a screen reader would (AT-SPI):
+    Host, Join, the lobby and Start pressed for the player, so all of it works
+    from a controller. Dolphin must run with QT_LINUX_ACCESSIBILITY_ALWAYS_ON=1."""
+
+    def __init__(self, which=max):
+        import gi
+        gi.require_version("Atspi", "2.0")
+        from gi.repository import Atspi
+        self.A = Atspi
+        self.which = which          # several Dolphins open: the newest (max) or oldest
+
+    def app(self):
+        desk = self.A.get_desktop(0)
+        found = [desk.get_child_at_index(i) for i in range(desk.get_child_count())]
+        found = [a for a in found if a is not None and a.get_name() == "dolphin-emu"]
+        return self.which(found, key=lambda a: a.get_process_id()) if found else None
+
+    def find(self, node, role, name=None, depth=0):
+        if node is None:
+            return None
+        try:
+            if node.get_role_name() == role and (name is None or (
+                    name(node.get_name() or "") if callable(name) else
+                    (node.get_name() or "") == name)):
+                return node
+            count = node.get_child_count()
+        except Exception:  # noqa: BLE001 -- a window closing under us
+            return None
+        if depth > 18:
+            return None
+        for i in range(count):
+            hit = self.find(node.get_child_at_index(i), role, name, depth + 1)
+            if hit:
+                return hit
+        return None
+
+    def all(self, node, role, out=None, depth=0):
+        out = [] if out is None else out
+        try:
+            if node.get_role_name() == role:
+                out.append(node)
+            count = node.get_child_count()
+        except Exception:  # noqa: BLE001
+            return out
+        if depth <= 18:
+            for i in range(count):
+                child = node.get_child_at_index(i)
+                if child is not None:
+                    self.all(child, role, out, depth + 1)
+        return out
+
+    def wait(self, look, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            hit = look()
+            if hit:
+                return hit
+            time.sleep(0.5)
+        return None
+
+    def press(self, node):
+        return bool(node) and node.get_action_iface().do_action(0)
+
+    def dialog(self, name):
+        return self.find(self.app(), "dialog", name)
+
+    def setup(self):
+        """Tools -> Start NetPlay..., once Dolphin's window is up."""
+        if not self.wait(lambda: self.find(self.app(), "menu item", "Start NetPlay..."), 90):
+            raise RuntimeError("Dolphin didn't open (or can't be read).")
+        if not self.dialog("NetPlay Setup"):
+            self.press(self.find(self.app(), "menu item", "Start NetPlay..."))
+        dlg = self.wait(lambda: self.dialog("NetPlay Setup"), 15)
+        if not dlg:
+            raise RuntimeError("Dolphin's NetPlay window didn't open.")
+        return dlg
+
+    def tab(self, dlg, name):
+        tabs = self.find(dlg, "page tab list")
+        sel = tabs.get_selection_iface()
+        for i in range(tabs.get_child_count()):
+            if tabs.get_child_at_index(i).get_name() == name:
+                sel.select_child(i)
+                time.sleep(0.5)
+                return True
+        return False
+
+    def host(self, game_id):
+        dlg = self.setup()
+        self.tab(dlg, "Host")
+        ending = f"({game_id})"
+        for lst in self.all(dlg, "list"):
+            sel = lst.get_selection_iface()
+            for i in range(lst.get_child_count()):
+                if (lst.get_child_at_index(i).get_name() or "").endswith(ending):
+                    sel.select_child(i)
+                    self.press(self.find(dlg, "button", "Host"))
+                    if not self.wait(lambda: self.dialog("NetPlay"), 20):
+                        raise RuntimeError(self.alert() or "Dolphin didn't start hosting.")
+                    return True
+        raise RuntimeError(f"Dolphin's game list doesn't have this game ({game_id}).")
+
+    def join(self, code):
+        dlg = self.setup()
+        self.tab(dlg, "Connect")
+        fields = self.all(dlg, "text")
+        if len(fields) >= 2:
+            self.A.EditableText.set_text_contents(fields[1], code)
+        self.press(self.find(dlg, "button", "Connect"))
+        if not self.wait(lambda: self.dialog("NetPlay") or self.alert(peek=True), 30) or \
+                not self.dialog("NetPlay"):
+            raise RuntimeError(self.alert() or "Couldn't reach that game. Check the code.")
+        return True
+
+    def alert(self, peek=False):
+        """The words of a message Dolphin is showing (e.g. "the host is using a
+        different Dolphin version"), closed unless peek; or ""."""
+        app = self.app()
+        box = self.find(app, "alert") or self.find(
+            app, "dialog", lambda n: n not in ("NetPlay", "NetPlay Setup", ""))
+        if not box:
+            return ""
+        words = " ".join(l.get_name() for l in self.all(box, "label") if l.get_name())
+        if not peek:
+            self.press(self.find(box, "button", lambda n: n.replace("&", "") in
+                                 ("OK", "Close", "Ok")))
+        return words.strip() or "Dolphin showed a message."
+
+    def lobby(self):
+        """{"players": [{"name", "status", "ping", "ports", "version"}],
+        "code": the host code or address, "host": hosting?}, or None."""
+        dlg = self.dialog("NetPlay")
+        if not dlg:
+            return None
+        cells = [c.get_name() or "" for c in self.all(dlg, "table cell")]
+        players = [dict(zip(("name", "status", "ping", "ports", "version"), cells[i:i + 5]))
+                   for i in range(0, len(cells) - len(cells) % 5, 5)]
+        labels = [l.get_name() or "" for l in self.all(dlg, "label")]
+        code = next((t for t in labels if re.fullmatch(r"[0-9a-f]{8}", t)), "") or \
+            next((t for t in labels if re.fullmatch(r"[\d.]+:\d+", t)), "")
+        kick = self.find(dlg, "button", "Kick Player")
+        return {"players": players, "code": code, "host": bool(kick)}
+
+    def start(self):
+        return self.press(self.find(self.dialog("NetPlay"), "button", "Start"))
+
+    @staticmethod
+    def playing(display_name=None):
+        """Is a game running in Dolphin? Its window's title says so ("Dolphin
+        2609b | JIT64 SC | ... | Game (ID)"); asked of X, not of Dolphin, which
+        may be too busy emulating to answer the accessibility bus."""
+        try:
+            from Xlib import display as xdisplay
+            d = xdisplay.Display(display_name)
+        except Exception:  # noqa: BLE001
+            return False
+        try:
+            names = (d.intern_atom("_NET_WM_NAME"), d.intern_atom("WM_NAME"))
+            todo = [d.screen().root]
+            while todo:
+                w = todo.pop()
+                for atom in names:
+                    try:
+                        prop = w.get_full_property(atom, 0)
+                    except Exception:  # noqa: BLE001
+                        prop = None
+                    if prop is not None:
+                        v = prop.value
+                        title = v.decode("utf-8", "replace") if isinstance(v, bytes) else str(v)
+                        if title.startswith("Dolphin") and title.count(" | ") >= 2:
+                            return True
+                try:
+                    todo += w.query_tree().children
+                except Exception:  # noqa: BLE001
+                    pass
+            return False
+        finally:
+            d.close()
+
+    def leave(self):
+        return self.press(self.find(self.dialog("NetPlay"), "button", "Quit"))
+
+    def close(self, proc, flatpak_id="org.DolphinEmu.dolphin-emu"):
+        """Dolphin closed the way File → Exit closes it; forced only if it
+        hasn't gone after a while (the launcher's process isn't Dolphin's)."""
+        try:
+            self.leave()
+            self.press(self.find(self.app(), "menu item", "Exit"))
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            proc.wait(15)
+        except subprocess.TimeoutExpired:
+            subprocess.run(["flatpak", "kill", flatpak_id], capture_output=True)
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+
+
+def netplay_problems(players, version):
+    """What stops a NetPlay game, in words, from the lobby's player list."""
+    out = []
+    for p in players:
+        their = (p.get("version") or "").split(" ")[0]
+        if their and version and their != version:
+            out.append(f"{p['name']} has Dolphin {their}; everyone needs {version} "
+                       f"({DOLPHIN_DOWNLOAD}).")
+        status = p.get("status") or ""
+        if status and status != "OK":
+            out.append(f"{p['name']}: {status} (they need the same game file: same game ID "
+                       "and revision).")
+    return out
 
 
 def players_file(cfg=None):
@@ -4115,7 +4997,21 @@ class Session:
                 self.log(f"Buttons: {buttons['name']}")
         except (OSError, ValueError) as exc:
             self.log(f"The game's own buttons could not be put in place: {exc}")
-        match_pads(self.emu, {**os.environ, **env}, log=self.log)
+        pads = primary_first(sdl_pads({**os.environ, **env})) or []
+        match_pads(self.emu, pads=pads, log=self.log)
+        cemu_folder = os.path.join(ctl.CONFIG_HOME, "Cemu", "controllerProfiles")
+        if self.emu == "cemu":
+            try:
+                hold_cemu_players(cemu_folder, len(pads), log=self.log)
+                if wiiu_controller(self.game["id"]) == "pro":
+                    cemu_pro_controller(cemu_folder, log=self.log)
+            except OSError as exc:
+                self.log(f"Cemu's other players could not be set aside: {exc}")
+        elif self.emu in ("dolphin", "primehack", "eden"):
+            try:
+                plug_players(self.emu, len(pads), log=self.log)
+            except OSError as exc:
+                self.log(f"The players playing could not be plugged in: {exc}")
         popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
         if popups:
             try:
@@ -4130,6 +5026,13 @@ class Session:
                 ach.start_watch(proc.pid, log=self.log)
             code = proc.wait()
         finally:
+            if self.emu == "cemu":
+                try:
+                    put_back_cemu_players(cemu_folder, log=self.log)
+                except OSError as exc:
+                    self.log(f"Cemu's other players could not be put back: {exc}")
+            elif self.emu in ("dolphin", "primehack", "eden"):
+                unplug_players(log=self.log)
             if buttons:
                 try:
                     if ctl.after_game(buttons):
@@ -4810,8 +5713,8 @@ def esde_entries(games):
 
 def _esde_cover(game):
     """A picture already here (no download): the NAS's own or libretro's cached."""
-    cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
-    if os.path.isfile(cached):
+    cached = cached_cover(game)
+    if cached:
         return cached
     try:
         return nas_art(game).get("cover")
@@ -4929,10 +5832,7 @@ def cmd_esde_sync(args):
         if is_on(config().get("GAMES_ART_ONLINE"), default=True):
             for g in read_library():
                 if not _esde_cover(g):
-                    try:
-                        libretro_art(g)
-                    except OSError:
-                        pass
+                    online_art(g)
     n = esde_sync()
     if n is None:
         say("ES-DE is not set up here (open it once first).")
@@ -6707,6 +7607,25 @@ def missing_system_files(found=None):
     return out
 
 
+def cmd_netplay_firewall(args):
+    state = netplay_firewall()
+    if state != "blocked":
+        print("Nothing to do: " + ("ufw already lets Dolphin NetPlay in." if state == "open"
+                                   else "ufw isn't on (or its rules can't be read)."))
+        return 0
+    if args.check:
+        print(f"ufw blocks Dolphin NetPlay (UDP {NETPLAY_PORT}): friends can't join a game "
+              "hosted here.")
+        return 1
+    res = subprocess.run(["pkexec", "ufw", "allow", f"{NETPLAY_PORT}/udp", "comment",
+                          "Dolphin NetPlay (cachy-console games)"])
+    if res.returncode:
+        print("Not changed.")
+        return 1
+    print(f"ufw now lets Dolphin NetPlay in (UDP {NETPLAY_PORT}).")
+    return 0
+
+
 def cmd_system_files(args):
     cfg = config()
     if not library_roots(cfg):
@@ -8114,7 +9033,7 @@ def cmd_nas_remove(args):
 # a non-Steam game a gamepad, not a keyboard, so GTK alone would never see a
 # press. Positional, like Steam's own: the bottom face button confirms.
 EV_KEY, EV_ABS = 0x01, 0x03
-BUTTONS = {0x130: "a", 0x131: "b", 0x133: "y", 0x134: "y", 0x13b: "a",
+BUTTONS = {0x130: "a", 0x131: "b", 0x133: "y", 0x134: "y", 0x13b: "start",
            0x136: "lb", 0x137: "rb", 0x13a: "select",
            0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right"}
 ABS_X, ABS_Y, ABS_HAT0X, ABS_HAT0Y = 0x00, 0x01, 0x10, 0x11
@@ -8214,9 +9133,13 @@ def gamepad_actions(nodes, emit, stop, source=None):
 
 
 CSS = b"""
+window.np-overlay { background-color: transparent; }
+.np-panel { background-color: rgba(23, 26, 33, 0.96); border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.10); padding: 18px 24px; }
+.np-text { color: #ffffff; font-size: 20px; }
 window { background-color: #0e1116;
          background-image: linear-gradient(180deg, #141a23 0%, #0b0e13 100%); }
-.title { font-size: 34px; font-weight: bold; color: #ffffff; }
+.title { font-size: 38px; font-weight: bold; color: #ffffff; }
 .subtitle { font-size: 20px; color: #9aa4b2; }
 .hint { font-size: 18px; color: #9aa4b2; }
 .mode { font-size: 18px; color: #c9d1d9; }
@@ -8252,7 +9175,8 @@ flowboxchild:selected .card-title, flowboxchild:focus .card-title { color: #ffff
                                                                      font-weight: bold; }
 .card-badge { font-size: 13px; color: #8b949e; padding: 1px 10px; border-radius: 10px; }
 .card-here { color: #0d1117; background-color: #3fb950; font-weight: bold; }
-.cover { background-color: #161b22; border-radius: 10px; border: 3px solid transparent; }
+.cover { background-color: #161b22; border-radius: 12px; border: 3px solid transparent;
+         box-shadow: 0 6px 18px rgba(0, 0, 0, 0.45); }
 flowboxchild:selected .cover, flowboxchild:focus .cover {
     border-color: #ffffff; box-shadow: 0 0 22px rgba(88, 166, 255, 0.55); }
 .details { background-color: rgba(22, 27, 34, 0.92); border-radius: 14px;
@@ -8283,6 +9207,34 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
                  border: none; }
 .ach-bar progress { min-height: 8px; border-radius: 4px; background-color: #ffd25a;
                    background-image: none; border: none; }
+.sidebar { background-color: rgba(255, 255, 255, 0.035); border-radius: 22px;
+           padding: 24px 14px 18px 14px; border: 1px solid rgba(255, 255, 255, 0.05); }
+.brand { font-size: 26px; font-weight: bold; color: #ffffff; padding: 0 14px; }
+.brand-sub { font-size: 15px; color: #8b949e; padding: 2px 14px 6px 14px; }
+.nav-group { font-size: 12px; font-weight: bold; color: #6e7681; letter-spacing: 2px;
+             padding: 12px 14px 4px 14px; }
+.nav, .nav-on { padding: 7px 14px; border-radius: 12px; }
+.nav-on { background-image: linear-gradient(90deg, #2f81f7 0%, #1f6feb 100%);
+          box-shadow: 0 4px 16px rgba(31, 111, 235, 0.35); }
+.nav-icon { font-size: 18px; min-width: 26px; }
+.nav-text { font-size: 18px; color: #c9d1d9; }
+.nav-on .nav-text { color: #ffffff; font-weight: bold; }
+.nav-count { font-size: 15px; color: #6e7681; }
+.nav-on .nav-count { color: rgba(255, 255, 255, 0.8); }
+.nav-hint { font-size: 14px; color: #6e7681; padding: 10px 14px 0 14px; }
+.panel { background-color: rgba(22, 27, 34, 0.85); border-radius: 22px;
+         padding: 22px 20px; border: 1px solid rgba(255, 255, 255, 0.06); }
+.panel-title { font-size: 22px; font-weight: bold; color: #ffffff; }
+.panel-user { font-size: 22px; font-weight: bold; color: #ffffff; }
+.panel-sub { font-size: 15px; color: #ffd25a; }
+.panel-note { font-size: 16px; color: #ffd25a; }
+.panel-hint { font-size: 14px; color: #6e7681; }
+.panel-list row { padding: 10px 14px; margin: 3px 0; border-radius: 12px;
+                  background-color: rgba(255, 255, 255, 0.04); }
+.panel-list row:selected { background-color: #1f6feb; }
+.panel-row-title { font-size: 17px; color: #ffffff; }
+.panel-row-sub { font-size: 14px; color: #9aa4b2; }
+.panel-list row:selected .panel-row-sub { color: #ffffff; }
 """
 
 
@@ -8372,6 +9324,44 @@ def game_emulator(game, parsers=None):
     """The emulator key a game plays with, or None."""
     parser = pick_parser(game["system"], parsers if parsers is not None else load_parsers())
     return emulator_key(launcher_path(parser["exe"])) if parser else None
+
+
+def port_game(folder, system, title):
+    """A PC port as a game of its own in the saves: <saves>/<console>/<folder>/."""
+    return {"id": f"port-{folder}", "system": system, "stem": folder, "title": title,
+            "rel": "", "port": True}
+
+
+def decomps_tool():
+    """The Decomps & PC ports expansion's program, when it is added."""
+    if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
+        return os.environ["CACHY_DECOMPS_TOOL"]
+    return shutil.which(f"{NAME}-decomps") or ""
+
+
+def port_facts(r):
+    kinds = {"decomp": "Decompilation", "recomp": "Recompilation", "recreation": "Recreation",
+             "hack": "ROM hack", "mods": "Mods"}
+    parts = [DISPLAY.get(next((k for k, v in PORT_CONSOLES.items() if v == r.get("console")),
+                              r.get("console", "")), r.get("console", "").upper())]
+    parts.append("Linux" if r.get("linux") else "Windows (Proton)")
+    if r.get("online"):
+        parts.append("Online play")
+    parts += [kinds[k] for k in r.get("kinds") or [] if k in kinds]
+    if r.get("installed"):
+        parts.append("On this PC")
+    return "  ·  ".join(p for p in parts if p)
+
+
+# Game Library system -> the port catalog's console id (the same table as the
+# expansion's; a system not here has the same id in both).
+PORT_CONSOLES = {
+    "gc": "gcn", "n3ds": "3ds", "psx": "ps1", "xbox": "og xbox", "xbox360": "x360",
+    "genesis": "gen", "mastersystem": "sms", "gamegear": "gg", "sega32x": "32x",
+    "mame": "arcade", "psvita": "vita", "amiga": "ami", "virtualboy": "vb",
+    **{k: k for k in ("nes", "snes", "n64", "gb", "gbc", "gba", "nds", "wii", "wiiu",
+                      "switch", "ps2", "ps3", "psp", "dreamcast", "saturn", "segacd")},
+}
 
 
 def ui_classes():
@@ -8592,6 +9582,11 @@ def ui_classes():
                     self.list.select_row(nxt)
                     nxt.grab_focus()
                 return False
+            if action == "start" and "start" not in self.handlers:
+                action = "a"            # Start confirms wherever it has no job of its own
+                if self.entry is not None:
+                    self.entry.activate()
+                    return False
             handler = self.handlers.get(action)
             if handler:
                 handler()
@@ -8608,7 +9603,8 @@ def ui_classes():
             action = {"Escape": "b", "BackSpace": "b", "y": "y", "Y": "y",
                       "Up": "up", "Down": "down", "Left": "left", "Right": "right",
                       "Page_Up": "lb", "Page_Down": "rb", "q": "lb", "e": "rb",
-                      "Return": "a", "KP_Enter": "a", "space": "a"}.get(name)
+                      "Return": "a", "KP_Enter": "a", "space": "a", "Menu": "start",
+                      "m": "start"}.get(name)
             if action:
                 self.on_action(action)
                 return True
@@ -8636,8 +9632,8 @@ def ui_classes():
         def small_cover(self, game, height=220):
             """The game's box art if this PC already has it (never fetched here)."""
             for path in (os.path.join(ART_DIR, game["id"], "card.png"),
-                         os.path.join(ART_DIR, game["id"], "libretro", "cover.png")):
-                if os.path.exists(path):
+                         cached_cover(game)):
+                if path and os.path.exists(path):
                     try:
                         return GdkPixbuf.Pixbuf.new_from_file_at_scale(path, -1, height, True)
                     except GLib.Error:
@@ -8659,7 +9655,8 @@ def ui_classes():
             here = state["games"].get(game["id"], {}).get("owner")
             self.page("Who's playing?",
                       f"{game['title']}  ·  {DISPLAY.get(game['system'], game['system'])}",
-                      "Ⓐ choose    Ⓑ back", mode_game=game, art=self.small_cover(game))
+                      "Ⓐ choose    Ⓑ back", mode_game=None if game.get("port") else game,
+                      art=None if game.get("port") else self.small_cover(game))
 
             def about(p):
                 try:
@@ -9340,8 +10337,12 @@ def ui_classes():
         def tabs(self):
             state = load_state()
             shown, self.versions = one_per_game(self.games, state)
-            out = [("On this PC", [g for g in self.games if is_installed(g, state)]),
-                   ("All games", shown)]
+            here = [g for g in self.games if is_installed(g, state)]
+            # Home: the game played last first, then the ones never played yet.
+            here.sort(key=lambda g: -state["games"].get(g["id"], {}).get("played", 0))
+            out = [("On this PC", here), ("All games", shown)]
+            if decomps_tool():
+                out.append(("PC Ports", self.port_rows()))
             systems = {}
             for g in shown:
                 systems.setdefault(g["system"], []).append(g)
@@ -9355,9 +10356,6 @@ def ui_classes():
             report = read_json(LIBRARY_CACHE, {}).get("unrecognised") or []
             if report:
                 out.append(("Not recognised", report))
-            if achievements_on():
-                # Next to All games, where it's found: not past every console.
-                out.insert(2, ("Achievements", getattr(self, "ach_games", None) or []))
             checks = getattr(self, "checks", None)
             out.append(("Check", [c for c in checks if c["level"] != "ok"]
                         if checks is not None else []))
@@ -9379,6 +10377,8 @@ def ui_classes():
             self.nas_mark = None
             GLib.timeout_add_seconds(LIBRARY_LOOK_EVERY, self.look_for_new_games)
             threading.Thread(target=self.read_saves, daemon=True).start()
+            if decomps_tool():
+                threading.Thread(target=self.load_ports, daemon=True).start()
             threading.Thread(target=self.art_worker, daemon=True).start()
             threading.Thread(target=self.warm_covers, daemon=True).start()
             threading.Thread(target=self.tidy_tiles, daemon=True).start()
@@ -9648,79 +10648,41 @@ def ui_classes():
             self.show_grid()
 
         # -- RetroAchievements: your games, then one game's achievements
-        def achievements_page(self, scroll):
-            games = getattr(self, "ach_games", None)
-            inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
-            scroll.add(inner)
-            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
-                                 b=self.quit)
-            if games is None:
-                self.label(getattr(self, "ach_error", "") or
-                           "Asking RetroAchievements for your games…", "facts", inner)
-                if not getattr(self, "ach_loading", False):
-                    self.ach_loading = True
-                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
-                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
-                self.win.show_all()
-                return
-            prof = getattr(self, "ach_profile", None) or {}
-            head = Gtk.Box(spacing=18)
-            pic = prof.get("pic_path", "")
-            if pic:
-                head.pack_start(self.ach_picture(pic, 64), False, False, 0)
-            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            who.set_valign(Gtk.Align.CENTER)
-            self.label(prof.get("User") or ach.load_account()["user"], "ach-user", who)
-            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
-                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore", "detail", who)
-            head.pack_start(who, True, True, 0)
-            inner.pack_start(head, False, False, 0)
-            if not (prof.get("emulators") or {}).get("retroarch"):
-                self.label("Your emulators aren't earning achievements yet: sign in once in "
-                           "RetroArch (Settings → Achievements). Cachy Console then signs in "
-                           "Dolphin, PCSX2 and PPSSPP for you.", "ach-note", inner)
-            if not games:
-                self.label("None of the games on this PC have achievements yet. Every "
-                           "game's page has Achievements, to see a game's list before "
-                           "playing it.", "facts", inner)
-            self.list = Gtk.ListBox()
-            self.list.set_selection_mode(Gtk.SelectionMode.SINGLE)
-            self.list.connect("row-activated", lambda lb, row: row.callback())
-            for g in games:
-                total = int(g.get("NumPossibleAchievements") or 0)
-                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
-                row = Gtk.ListBoxRow()
-                row.callback = lambda g=g: self.open_achievement_game(g)
-                box = Gtk.Box(spacing=18)
-                if g.get("icon_path"):
-                    box.pack_start(self.ach_picture(g["icon_path"], 64), False, False, 0)
-                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-                text.set_valign(Gtk.Align.CENTER)
-                self.label(g.get("Title", ""), "choice", text, wrap=False)
-                self.label(f"{g.get('ConsoleName', '')}  ·  {got} of {total} achievements" +
-                           ("  ·  on this PC, not played yet" if g.get("on_pc") else
-                            f"  ·  {int(g.get('ScoreAchieved') or 0)} of "
-                            f"{int(g.get('PossibleScore') or 0)} points"), "detail", text)
-                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
-                bar.get_style_context().add_class("ach-bar")
-                text.pack_start(bar, False, False, 0)
-                box.pack_start(text, True, True, 0)
-                if total and got == total:
-                    done = Gtk.Label(label="★ Mastered")
-                    done.get_style_context().add_class("ach-mastered")
-                    box.pack_end(done, False, False, 0)
-                row.add(box)
-                self.list.add(row)
-            inner.pack_start(self.list, False, False, 0)
-            self.list.set_focus_vadjustment(scroll.get_vadjustment())
-            self.handlers["a"] = lambda: (self.list.get_selected_row()
-                                          and self.list.get_selected_row().callback())
-            self.label("Ⓐ see achievements    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
-            self.win.show_all()
-            row = self.list.get_row_at_index(0)
-            if row:
-                self.list.select_row(row)
-                row.grab_focus()
+        def ach_signin(self):
+            """The password, typed on the TV -> RetroArch signs in (hidden) and
+            the others get its sign-in. The password is never kept."""
+            acct = ach.load_account() or {}
+            back = lambda: self.show_grid()
+
+            def typed(password):
+                self.entry = None
+                if not password:
+                    return back()
+
+                def work():
+                    try:
+                        return True, ach.signin_emulators(acct.get("user", ""), password,
+                                                          log=lambda m: None)
+                    except (ach.RAError, OSError) as exc:
+                        return False, str(exc)
+
+                def done(result):
+                    ok, info = result
+                    if ok:
+                        self.ach_games = None          # look again: who is signed in now
+                        later = [k for k, v in info.items() if v.startswith("open")]
+                        return self.message("Signed in", "Your emulators now earn your "
+                                            "achievements, and a popup shows each one as you "
+                                            "unlock it." + (f" {', '.join(later)} gets the "
+                                            "sign-in when it next starts." if later else ""),
+                                            0, back)
+                    self.message("Not signed in", info, 1, lambda: self.ach_signin())
+                self.busy("Signing in…", "RetroArch is signing in to RetroAchievements "
+                          "(you won't see it).", work, done)
+            self.ask_text("Your RetroAchievements password",
+                          f"For {acct.get('user', 'your account')}. Only RetroArch sees it; "
+                          "it keeps the sign-in it gets back, never the password.",
+                          "", typed, back, secret=True)
 
         def ach_picture(self, path, size):
             try:
@@ -9765,9 +10727,8 @@ def ui_classes():
                 self.ach_profile, self.ach_error = prof, err
                 if games is not None:
                     self.ach_games = games
-                if self.tab_is("Achievements") and self.flow is None and \
-                        not getattr(self, "ach_open", None):
-                    self.show_grid()
+                if self.tab_is("On this PC") and not getattr(self, "ach_open", None):
+                    self.fill_panel()
                 return False
             GLib.idle_add(done)
 
@@ -9828,7 +10789,7 @@ def ui_classes():
                               self.achievement_game_page(g, data, err) and False)
             threading.Thread(target=work, daemon=True).start()
 
-        def achievement_game_page(self, g, data, err):
+        def achievement_game_page(self, g, data, err, at=None):
             if not data:
                 self.message(g.get("Title", ""), err or "RetroAchievements has nothing for this "
                              "game.", 1, self.ach_back)
@@ -9839,7 +10800,7 @@ def ui_classes():
             total = sum(int(a.get("Points") or 0) for a in achs)
             self.page(data.get("Title") or g.get("Title", ""),
                       f"{data.get('ConsoleName', '')}  ·  {len(got)} of {len(achs)} unlocked  ·  "
-                      f"{points} of {total} points", "Ⓑ back")
+                      f"{points} of {total} points", "Ⓐ details    Ⓑ back")
             bar = Gtk.ProgressBar(fraction=len(got) / len(achs) if achs else 0)
             bar.get_style_context().add_class("ach-bar")
             self.box.pack_start(bar, False, False, 0)
@@ -9852,10 +10813,13 @@ def ui_classes():
             order = sorted(got, key=lambda a: a.get("DateEarnedHardcore") or
                            a.get("DateEarned") or "", reverse=True) + \
                 [a for a in achs if a not in got]
+            pick = None
             for a in order:
                 earned = a.get("DateEarnedHardcore") or a.get("DateEarned")
                 row = Gtk.ListBoxRow()
-                row.callback = lambda: None
+                row.callback = lambda a=a: self.achievement_detail(g, data, a)
+                if at is not None and a.get("ID") == at:
+                    pick = row
                 box = Gtk.Box(spacing=18)
                 if a.get("badge_path"):
                     box.pack_start(self.ach_picture(a["badge_path"], 64), False, False, 0)
@@ -9865,7 +10829,7 @@ def ui_classes():
                            wrap=False)
                 self.label(a.get("Description", ""), "detail", text)
                 if earned:
-                    self.label("Unlocked " + earned[:10] +
+                    self.label("Unlocked " + ra_when(earned) +
                                ("  ·  hardcore" if a.get("DateEarnedHardcore") else ""),
                                "save-yes", text)
                 box.pack_start(text, True, True, 0)
@@ -9876,8 +10840,33 @@ def ui_classes():
                 self.list.add(row)
             scroll.add(self.list)
             self.list.set_focus_vadjustment(scroll.get_vadjustment())
+            self.list.connect("row-activated", lambda lb, row: row.callback())
             self.box.pack_start(scroll, True, True, 0)
             self.handlers["b"] = self.ach_back
+            self.handlers["a"] = lambda: (self.list.get_selected_row()
+                                          and self.list.get_selected_row().callback())
+            self.finish_page()
+            if pick is not None:
+                self.list.select_row(pick)
+                pick.grab_focus()
+
+        def achievement_detail(self, g, data, a):
+            """One achievement: its picture, what it asks, its points, how rare it
+            is, and when you unlocked it."""
+            back = lambda: self.achievement_game_page(g, data, None, at=a.get("ID"))
+            self.clear(wide=True)
+            row = Gtk.Box(spacing=40)
+            self.box.pack_start(row, True, True, 0)
+            if a.get("badge_path"):
+                pic = self.ach_picture(a["badge_path"], 192)
+                pic.set_valign(Gtk.Align.START)
+                row.pack_start(pic, False, False, 0)
+            right = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
+            row.pack_start(right, True, True, 0)
+            for text, style in achievement_facts(a, data):
+                self.label(text, style, right)
+            self.label("Ⓑ back", "hint")
+            self.handlers["b"] = self.handlers["a"] = back
             self.finish_page()
 
         def run_fix(self, check):
@@ -9989,12 +10978,25 @@ def ui_classes():
                 self.art_gen += 1
             self.clear(wide=True)
             here = len(tabs[0][1])
+            self.in_panel, self.panel_list = False, None
+            # Left: where you are (a list that never runs off the screen).
+            # Right: that place's heading and contents.
+            shell = Gtk.Box(spacing=40)
+            self.box.pack_start(shell, True, True, 0)
+            shell.pack_start(self.sidebar(tabs, here), False, False, 0)
+            main = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+            shell.pack_start(main, True, True, 0)
+            self.box = main
             top = Gtk.Box(spacing=24)
-            heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            heading = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
             top.pack_start(heading, True, True, 0)
-            self.label("Game Library", "title", heading)
-            self.status_label = self.label(f"{len(self.games)} games on your NAS  ·  {here} on this "
-                                           "PC", "subtitle", heading)
+            self.label(PAGE_TITLES.get(name, name), "title", heading)
+            sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
+                   if name == "On this PC" else
+                   f"{len(items)} native PC versions of games you own" if name == "PC Ports"
+                   else
+                   f"{len(items)} on your NAS" if name not in NOT_GAME_TABS else "")
+            self.status_label = self.label(sub, "subtitle", heading)
             prof = getattr(self, "ach_profile", None)
             if prof and achievements_on():
                 pts = Gtk.Label(label=f"🏆  {prof.get('User', '')}  ·  "
@@ -10007,34 +11009,18 @@ def ui_classes():
             self.badges = {}
             note = self.dl_text() or getattr(self, "ready_note", "")
             if note:
-                self.status_label.set_text(self.status_label.base + "  ·  " + note)
-            strip = Gtk.Box(spacing=8)
-            active = None
-            for i, (tname, titems) in enumerate(tabs):
-                # The count in brackets: "PlayStation 6" read as a console.
-                lab = Gtk.Label()
-                lab.set_markup(f"{GLib.markup_escape_text(tname)} "
-                               f"<span alpha='55%'>({len(titems)})</span>")
-                lab.get_style_context().add_class("tab-on" if i == self.tab else "tab")
-                strip.pack_start(lab, False, False, 0)
-                if i == self.tab:
-                    active = lab
-            scroll_tabs = Gtk.ScrolledWindow()
-
-            def reveal(*_):
-                # The selected tab scrolled into view: L/R past the edge of the strip.
-                if active is not None:
-                    a = active.get_allocation()
-                    scroll_tabs.get_hadjustment().clamp_page(a.x - 40, a.x + a.width + 40)
-            strip.connect("size-allocate", reveal)
-            # Scrolls with the selection, without a bar drawn over the names.
-            scroll_tabs.set_policy(Gtk.PolicyType.EXTERNAL, Gtk.PolicyType.NEVER)
-            scroll_tabs.add(strip)
-            scroll_tabs.set_min_content_height(48)
-            self.box.pack_start(scroll_tabs, False, False, 0)
+                self.status_label.set_text(" · ".join(filter(None, [self.status_label.base,
+                                                                    note])))
             scroll = Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
-            self.box.pack_start(scroll, True, True, 0)
+            if name == "On this PC" and achievements_on():
+                # Home: your games, and beside them how far you are in each.
+                body = Gtk.Box(spacing=28)
+                body.pack_start(scroll, True, True, 0)
+                body.pack_end(self.ach_panel(), False, False, 0)
+                self.box.pack_start(body, True, True, 0)
+            else:
+                self.box.pack_start(scroll, True, True, 0)
             if name == "Saves":
                 self.flow = None
                 self.saves_page(scroll)
@@ -10049,9 +11035,10 @@ def ui_classes():
                 scroll.destroy()
                 self.check_page()
                 return False
-            if name == "Achievements":
+            if name == "PC Ports":
                 self.flow = None
-                self.achievements_page(scroll)
+                scroll.destroy()
+                self.ports_page(items)
                 return False
             if name == "Not recognised":
                 self.flow = None
@@ -10105,7 +11092,8 @@ def ui_classes():
             self.box.pack_start(bar, False, False, 0)
             self.handlers.update(
                 y=lambda: self.controllers_page(lambda: self.show_grid()),
-                a=self.activate, b=self.back_or_quit, lb=lambda: self.switch(-1),
+                a=self.activate, start=lambda: self.activate("Achievements"),
+                b=self.back_or_quit, lb=lambda: self.switch(-1),
                 rb=lambda: self.switch(1), select=self.start_search,
                 up=lambda: self.move(0, -1), down=lambda: self.move(0, 1),
                 left=lambda: self.move(-1, 0), right=lambda: self.move(1, 0))
@@ -10144,7 +11132,6 @@ def ui_classes():
             old = self.grid_scroll.get_child()
             if old is not None:
                 self.grid_scroll.remove(old)
-            systems = sorted({g["system"] for g in items}, key=lambda x: DISPLAY.get(x, x))
             self.flows, self.pending_cards = [], []
             if not items:
                 self.flow = self.new_flow()
@@ -10153,21 +11140,6 @@ def ui_classes():
                 self.label(f"No games here match “{self.query}”." if q else
                            "Nothing here yet.", "facts", inner)
                 inner.pack_start(self.flow, False, False, 0)
-            elif self.grid_name == "On this PC" and len(systems) > 1:
-                inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-                for system in systems:
-                    group = [g for g in items if g["system"] == system]
-                    head = Gtk.Label(xalign=0)
-                    head.set_markup(f"{GLib.markup_escape_text(DISPLAY.get(system, system))}"
-                                    f"  <span alpha='55%'>{len(group)}</span>")
-                    head.get_style_context().add_class("section")
-                    inner.pack_start(head, False, False, 0)
-                    self.flow = self.new_flow()
-                    for g in group:
-                        self.flow.add(self.make_card(g))
-                    self.flows.append(self.flow)
-                    inner.pack_start(self.flow, False, False, 0)
-                self.flow = self.flows[0]
             else:
                 self.flow = self.new_flow()
                 self.flows = [self.flow]
@@ -10215,7 +11187,7 @@ def ui_classes():
             self.show_grid(keep=self.current_id())
 
         def grid_keys(self):
-            return ("Ⓐ open    Ⓥ search    Ⓛ Ⓡ switch list    Ⓨ controllers    " +
+            return ("Ⓐ open    ☰ achievements    Ⓥ search    Ⓛ Ⓡ switch list    Ⓨ controllers    " +
                     ("Ⓑ clear search" if getattr(self, "query", "") else "Ⓑ close"))
 
         def on_query(self, entry):
@@ -10295,12 +11267,14 @@ def ui_classes():
             card.pack_start(t, False, False, 0)
             busy = self.downloading and self.downloading["game"]["id"] == g["id"]
             here = is_installed(g, state)
+            home = getattr(self, "grid_name", "") == "On this PC"
             badge = Gtk.Label(label="Downloading" if busy else
                               "Waiting to download" if g["id"] in waiting else
+                              DISPLAY.get(g["system"], g["system"]) if home and here else
                               "On this PC" if here else human(g["size"]), xalign=0.5)
             self.badges[g["id"]] = badge
             badge.get_style_context().add_class("card-badge")
-            if here and not busy:
+            if here and not busy and not home:
                 badge.get_style_context().add_class("card-here")
             badge.set_halign(Gtk.Align.CENTER)
             card.pack_start(badge, False, False, 0)
@@ -10334,6 +11308,8 @@ def ui_classes():
             """Move the selection by cards and rows. Done here rather than by
             GTK's own cursor keys, which need keyboard focus that a window in
             the TV session does not always have."""
+            if getattr(self, "in_panel", False):
+                return self.panel_move(dx, dy)
             if not self.flow:
                 return
             if dy > 0 and self.pending_cards:
@@ -10349,6 +11325,8 @@ def ui_classes():
             width = kids[0].get_allocated_width() or 1
             cols = max(1, min(len(kids), self.flow.get_allocated_width() // width))
             j = i + dx + dy * cols
+            if dx > 0 and (j >= len(kids) or j // cols != i // cols) and self.panel_rows():
+                return self.panel_enter()       # past the last card of a row: the panel
             if dy and j >= len(kids) and i // cols < (len(kids) - 1) // cols:
                 j = len(kids) - 1          # down into a short last row
             if not 0 <= j < len(kids):
@@ -10364,10 +11342,327 @@ def ui_classes():
                 return
             self.select_card(self.flow, kids[j])
 
-        def activate(self):
+        def activate(self, focus=None):
+            """A: the game's page. Start: the same page, on `focus` (Achievements)."""
+            if getattr(self, "in_panel", False):
+                row = self.panel_list.get_selected_row()
+                if row is not None:
+                    row.callback()
+                return
             sel = self.flow.get_selected_children() if self.flow else []
             if sel:
-                self.open_game(sel[0].game)
+                self.open_game(sel[0].game, focus=focus)
+
+        # -- PC Ports (the Decomps & PC ports expansion)
+        def load_ports(self):
+            tool = decomps_tool()
+            data = {"owned": [], "installed": [], "error": ""}
+            try:
+                out = subprocess.run([tool, "list", "--owned", "--json"], capture_output=True,
+                                     text=True, timeout=300)
+                data["owned"] = json.loads(out.stdout or "[]")
+                if out.returncode:
+                    data["error"] = out.stderr.strip().splitlines()[-1] if out.stderr else ""
+                out = subprocess.run([tool, "status", "--json"], capture_output=True,
+                                     text=True, timeout=60)
+                data["installed"] = json.loads(out.stdout or "{}").get("installed", [])
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                data["error"] = str(exc)
+
+            def done():
+                self.ports = data
+                if self.tab_is("PC Ports") and getattr(self, "port_open", None) is None:
+                    self.show_grid(keep=False)
+                return False
+            GLib.idle_add(done)
+
+        def port_rows(self):
+            data = getattr(self, "ports", None)
+            if not data:
+                return []
+            here = {r["slug"]: r for r in data["installed"]}
+            rows = [{**r, "installed": here.get(r["slug"])} for r in data["owned"]]
+            rows.sort(key=lambda r: (not r["installed"], not r["online"], r["name"] or "",
+                                     r["project"] or ""))
+            return rows
+
+        def ports_page(self, rows):
+            if getattr(self, "ports", None) is None:
+                self.label("Looking for ports of the games on your NAS…", "facts")
+            elif not rows:
+                self.label(self.ports.get("error") or "None of the games on your NAS has a PC "
+                           "port in the catalog yet.", "facts")
+            else:
+                self.choices([(f"{r['name']}  ·  {r['project']}", port_facts(r),
+                               lambda r=r: self.port_page(r)) for r in rows],
+                             selected=min(getattr(self, "port_sel", 0), len(rows) - 1))
+                self.list.connect("row-selected", lambda lb, row: setattr(
+                    self, "port_sel", row.get_index() if row else 0))
+            self.label("Ⓐ choose    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            if self.list:
+                row = self.list.get_selected_row() or self.list.get_row_at_index(0)
+                if row:
+                    self.list.select_row(row)
+                    row.grab_focus()
+
+        def list_move(self, step):
+            if not self.list:
+                return
+            row = self.list.get_selected_row()
+            i = (row.get_index() if row else 0) + step
+            nxt = self.list.get_row_at_index(max(0, i))
+            if nxt:
+                self.list.select_row(nxt)
+                nxt.grab_focus()
+
+        def port_page(self, r):
+            self.port_open = r
+            tool = decomps_tool()
+            back = self.ports_back
+            inst = r.get("installed")
+
+            def run_tool(verb, title, sub):
+                def work():
+                    out = subprocess.run([tool, verb, r["slug"]], capture_output=True,
+                                         text=True)
+                    lines = (out.stdout + out.stderr).strip().splitlines()
+                    return out.returncode == 0, lines[-1] if lines else ""
+
+                def done(result):
+                    ok, text = result
+                    self.ports = None
+                    threading.Thread(target=self.load_ports, daemon=True).start()
+                    self.message("Done" if ok else "Not done",
+                                 text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
+                                 back)
+                self.busy(title, sub, work, done)
+
+            pgame = port_game(os.path.basename(inst["folder"]) if inst else "",
+                              next((g["system"] for gid in r.get("owned") or []
+                                    for g in [find_game(gid, self.games)] if g),
+                                   r.get("console", "")),
+                              f"{r['name']} ({r['project']})")
+
+            def play():
+                self.ask_player(pgame, chose, lambda: self.port_page(r))
+
+            def chose(player):
+                if save_conflicts(player, pgame):
+                    return self.ask_conflict(pgame, player, lambda: start(player),
+                                             lambda: self.port_page(r))
+                start(player)
+
+            def start(player):
+                def work():
+                    return subprocess.run([tool, "play", r["slug"], "--player",
+                                           player]).returncode
+
+                self.busy(f"Playing {r['name']}", f"{player}'s save comes from the NAS and "
+                          "goes back there when you close the game.", work, lambda code: back())
+
+            items = []
+            if inst:
+                items.append(("Play", f"Version {inst['version']}" +
+                              ("  ·  runs in Proton" if inst.get("os") == "windows" else ""),
+                              play))
+                items.append(("Update", "Get the newest verified build, saves kept",
+                              lambda: run_tool("install", "Updating…",
+                                               "Your saves and settings come along.")))
+                items.append(("Remove from this PC", "Its saves are kept",
+                              lambda: run_tool("uninstall", "Removing…", "")))
+            else:
+                items.append(("Install", "Downloads the build to your NAS, then sets it up "
+                              "here with your copy of the game",
+                              lambda: run_tool("install", "Setting it up…",
+                                               "Downloading the build and checking your "
+                                               "game file.")))
+            items.append(("Back", None, back))
+            desc = r.get("description") or ""
+            self.page(f"{r['name']}", f"{r['project']}  ·  {port_facts(r)}", "Ⓐ choose    Ⓑ back")
+            if desc:
+                self.label(desc, "facts")
+            self.choices(items)
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def ports_back(self):
+            self.port_open = None
+            self.show_grid(keep=False)
+
+        # -- Home's achievements panel
+        def ach_panel(self):
+            panel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel.get_style_context().add_class("panel")
+            panel.set_size_request(PANEL_WIDTH, -1)
+            self.label("Achievements", "panel-title", panel, wrap=False)
+            self.panel_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+            panel.pack_start(self.panel_box, True, True, 0)
+            self.fill_panel()
+            return panel
+
+        def fill_panel(self):
+            box = getattr(self, "panel_box", None)
+            if box is None:
+                return
+            for child in box.get_children():
+                box.remove(child)
+            self.panel_list = None
+            games = getattr(self, "ach_games", None)
+            if games is None:
+                self.label(getattr(self, "ach_error", "") or
+                           "Asking RetroAchievements…", "panel-note", box)
+                if not getattr(self, "ach_loading", False):
+                    self.ach_loading = True
+                    threading.Thread(target=self.load_achievement_games, daemon=True).start()
+                box.show_all()
+                return
+            prof = getattr(self, "ach_profile", None) or {}
+            head = Gtk.Box(spacing=14)
+            if prof.get("pic_path"):
+                head.pack_start(self.ach_picture(prof["pic_path"], 56), False, False, 0)
+            who = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            who.set_valign(Gtk.Align.CENTER)
+            self.label(prof.get("User") or ach.load_account().get("user", ""), "panel-user",
+                       who, wrap=False)
+            self.label(f"{int(prof.get('TotalPoints') or 0):,} points  ·  "
+                       f"{int(prof.get('TotalSoftcorePoints') or 0):,} softcore",
+                       "panel-sub", who, wrap=False)
+            head.pack_start(who, True, True, 0)
+            box.pack_start(head, False, False, 0)
+            signed = (prof.get("emulators") or {}).get("retroarch")
+            self.panel_list = Gtk.ListBox()
+            self.panel_list.get_style_context().add_class("panel-list")
+            self.panel_list.set_selection_mode(Gtk.SelectionMode.SINGLE)
+            self.panel_list.connect("row-activated", lambda lb, row: row.callback())
+            if not signed:
+                self.label("Your emulators aren't earning achievements yet.", "panel-note",
+                           box)
+                row = Gtk.ListBoxRow()
+                row.callback = self.ach_signin
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+                self.label("Sign the emulators in", "panel-row-title", text, wrap=False)
+                self.label("One password, never kept", "panel-row-sub", text, wrap=False)
+                row.add(text)
+                self.panel_list.add(row)
+            # The games on this PC first, then what was played elsewhere.
+            ordered = sorted(games, key=lambda g: not g.get("on_pc"))
+            for g in ordered[:PANEL_GAMES]:
+                total = int(g.get("NumPossibleAchievements") or 0)
+                got = max(int(g.get("NumAchieved") or 0), int(g.get("NumAchievedHardcore") or 0))
+                row = Gtk.ListBoxRow()
+                row.callback = lambda g=g: self.open_achievement_game(g)
+                line = Gtk.Box(spacing=12)
+                if g.get("icon_path"):
+                    line.pack_start(self.ach_picture(g["icon_path"], 44), False, False, 0)
+                text = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                text.set_valign(Gtk.Align.CENTER)
+                t = self.label(g.get("Title", ""), "panel-row-title", text, wrap=False)
+                t.set_ellipsize(3)
+                t.set_max_width_chars(26)
+                pct = int(100 * got / total) if total else 0
+                self.label(f"{got} of {total} achievements" +
+                           (f"  ·  {pct}%" if total else ""), "panel-row-sub", text,
+                           wrap=False)
+                bar = Gtk.ProgressBar(fraction=(got / total) if total else 0)
+                bar.get_style_context().add_class("ach-bar")
+                text.pack_start(bar, False, False, 0)
+                line.pack_start(text, True, True, 0)
+                if total and got == total:
+                    star = Gtk.Label(label="★")
+                    star.get_style_context().add_class("ach-mastered")
+                    line.pack_end(star, False, False, 0)
+                row.add(line)
+                self.panel_list.add(row)
+            if not games:
+                self.label("None of your games here has achievements yet. ☰ on a game "
+                           "shows its list.", "panel-note", box)
+            box.pack_start(self.panel_list, False, False, 0)
+            if self.panel_rows():
+                self.label("→ from the last card to get here", "panel-hint", box,
+                           wrap=False)
+            box.show_all()
+
+        def panel_rows(self):
+            lb = getattr(self, "panel_list", None)
+            return lb.get_children() if lb is not None else []
+
+        def panel_enter(self):
+            rows = self.panel_rows()
+            if not rows:
+                return
+            self.in_panel = True
+            row = self.panel_list.get_selected_row() or rows[0]
+            self.panel_list.select_row(row)
+            row.grab_focus()
+            if getattr(self, "keys_label", None) is not None:
+                self.keys_label.set_text("Ⓐ open    ← back to your games    Ⓑ close")
+
+        def panel_move(self, dx, dy):
+            rows = self.panel_rows()
+            if dx < 0 or not rows:
+                self.in_panel = False
+                self.panel_list.unselect_all()
+                sel = self.flow.get_selected_children() if self.flow else []
+                if sel:
+                    self.select_card(self.flow, sel[0])
+                if getattr(self, "keys_label", None) is not None:
+                    self.keys_label.set_text(self.grid_keys())
+                return
+            if dy:
+                cur = self.panel_list.get_selected_row()
+                i = rows.index(cur) if cur in rows else 0
+                row = rows[max(0, min(len(rows) - 1, i + dy))]
+                self.panel_list.select_row(row)
+                row.grab_focus()
+
+        # -- the list of places down the left
+        def sidebar(self, tabs, here):
+            side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            side.get_style_context().add_class("sidebar")
+            side.set_size_request(SIDEBAR_WIDTH, -1)
+            self.label("Game Library", "brand", side, wrap=False)
+            self.label(f"{len(self.games)} games  ·  {here} on this PC", "brand-sub", side,
+                       wrap=False)
+            items = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            active = None
+            group = None
+            for i, (tname, titems) in enumerate(tabs):
+                g_name = ("Library" if tname in ("On this PC", "All games", "PC Ports") else
+                          "More" if tname in NOT_GAME_TABS else "Consoles")
+                if g_name != group:
+                    group = g_name
+                    self.label(group.upper(), "nav-group", items, wrap=False)
+                line = Gtk.Box(spacing=12)
+                line.get_style_context().add_class("nav-on" if i == self.tab else "nav")
+                icon = Gtk.Label(label=NAV_ICONS.get(tname, "🎮"))
+                icon.get_style_context().add_class("nav-icon")
+                line.pack_start(icon, False, False, 0)
+                text = Gtk.Label(label=PAGE_TITLES.get(tname, tname), xalign=0)
+                text.set_ellipsize(3)
+                text.get_style_context().add_class("nav-text")
+                line.pack_start(text, True, True, 0)
+                count = Gtk.Label(label=str(len(titems)) if titems else "")
+                count.get_style_context().add_class("nav-count")
+                line.pack_end(count, False, False, 0)
+                items.pack_start(line, False, False, 0)
+                if i == self.tab:
+                    active = line
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.EXTERNAL)
+            scroll.add(items)
+
+            def reveal(*_):
+                if active is not None:
+                    a = active.get_allocation()
+                    scroll.get_vadjustment().clamp_page(a.y - 60, a.y + a.height + 60)
+            items.connect("size-allocate", reveal)
+            side.pack_start(scroll, True, True, 0)
+            self.label("Ⓛ Ⓡ  move between these", "nav-hint", side, wrap=False)
+            return side
 
         def switch(self, step):
             self.searching, self.entry = False, None
@@ -10408,14 +11703,9 @@ def ui_classes():
                 checked.add(game["id"])
                 src = self.covers.get(game["id"])
                 if src is None:
-                    cached = os.path.join(ART_DIR, game["id"], "libretro", "cover.png")
-                    src = game_pictures(game, online=False).get("cover") or \
-                        (cached if os.path.exists(cached) else None)
+                    src = game_pictures(game, online=False).get("cover") or cached_cover(game)
                 if src is None and is_on(config().get("GAMES_ART_ONLINE"), default=True):
-                    try:
-                        src = libretro_art(game).get("cover")
-                    except OSError:
-                        src = None
+                    src = online_art(game).get("cover")
                 if not src:
                     continue
                 self.covers[game["id"]] = src
@@ -10477,38 +11767,224 @@ def ui_classes():
                     game, player, lambda names: steps(player)), self.back_to(game))
 
             def steps(player):
+                self.dolphin_online(game, launcher, player)
+
+            self.ask_player(game, chose, self.back_to(game))
+
+        # -- Dolphin's NetPlay, from the controller
+        def dolphin_online(self, game, launcher, player):
+            """What everyone needs (the Dolphin version and the game's ID and
+            revision, as friends on Windows see them), then Host or Join."""
+            back = self.back_to(game)
+
+            def work():
+                return dolphin_version(), disc_header(local_launch(game)), netplay_firewall()
+
+            def shown(found):
+                version, head, firewall = found
+                need = [f"Dolphin {version}" if version else "the same Dolphin version"]
+                if head:
+                    need.append(f"{game['title']} ({head['id']}, revision {head['revision']})")
                 self.page(f"Play {game['title']} online", f"{player}  ·  Dolphin's NetPlay",
                           "Ⓐ choose    Ⓑ back")
-                self.label("In Dolphin: Tools → Start NetPlay, then\n"
-                           f"  •  to host: Host → pick {game['title']} → Host, and send your "
-                           "friends the code it shows (tick “Show in server browser” to "
-                           "let anyone join)\n"
-                           "  •  to join: Join → enter a friend's code → Connect\n"
-                           "  •  to find people: Tools → Browse NetPlay Sessions lists the "
-                           "public games; double-click one\n"
-                           "Everyone needs the same game file and the same Dolphin version. "
-                           "Online play doesn't change your saves.", "facts")
-                self.choices([("Open Dolphin", f"As {player}", lambda: launch(player)),
-                              ("Back", None, self.back_to(game))])
-                self.handlers["b"] = self.back_to(game)
+                lines = ["Everyone needs " + " and ".join(need) + ".",
+                         f"Friends on Windows: Dolphin {version or ''} from {DOLPHIN_DOWNLOAD} "
+                         "→ Tools → Start NetPlay → Connection Type: Traversal Server → "
+                         "Connect, with your code.",
+                         "Online play doesn't change anyone's saves."]
+                if firewall == "blocked":
+                    lines.append("This PC's firewall may stop friends from joining a game you "
+                                 "host. Joining theirs works. To open it, run on the desktop:  "
+                                 "cachy-console-games netplay-firewall")
+                self.label("\n".join(lines), "facts")
+                self.choices([
+                    ("Host a game", "Friends join with the code you get",
+                     lambda: self.run_netplay(game, launcher, player, head, version)),
+                    ("Join a friend", "Type the code from their NetPlay window",
+                     lambda: ask_code()),
+                    ("Back", None, back)])
+                self.handlers["b"] = back
                 self.finish_page()
+                return False
 
-            def launch(player):
-                self.page("Dolphin is open", "The Game Library comes back when it closes.")
-                self.finish_page()
-                self.win.hide()
+            def ask_code(again=""):
+                def typed(text):
+                    self.entry = None
+                    code = netplay_code(text)
+                    if not code:
+                        return ask_code("That isn't a NetPlay code: 8 letters and numbers, "
+                                        "like 1a2b3c4d.")
+                    self.run_netplay(game, launcher, player, head_cache.get("head"),
+                                     head_cache.get("version"), code=code)
+                self.ask_text("Your friend's code", again or "8 letters and numbers, from "
+                              "the NetPlay window on their screen", "", typed,
+                              lambda: shown(head_cache["found"]))
 
-                def work():
-                    match_pads("dolphin", log=lambda m: print(m, flush=True))
+            head_cache = {}
+
+            def keep(found):
+                head_cache.update(found=found, version=found[0], head=found[1])
+                return shown(found)
+            self.busy(f"Play {game['title']} online", "Checking the game and Dolphin…",
+                      work, keep)
+
+        def run_netplay(self, game, launcher, player, head, version, code=None):
+            """Dolphin opened, NetPlay hosted or joined for the player, a panel
+            over it with the code, who's in and what to press; ☰ starts the game
+            (host), Ⓑ leaves. Dolphin's own NetPlay window shows behind it."""
+            back = self.back_to(game)
+            if not code and not (head or {}).get("id"):
+                return self.message("Can't host this game", "Dolphin couldn't read the "
+                                    "game's ID from its file.", 1, back)
+            self.page("Starting NetPlay…", "Dolphin is opening.")
+            self.finish_page()
+            self.win.hide()
+            env = {**os.environ, "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1"}
+            match_pads("dolphin", log=lambda m: print(m, flush=True))
+            try:
+                proc = subprocess.Popen(netplay_command(launcher, player, code),
+                                        stdin=subprocess.DEVNULL, env=env)
+            except OSError as exc:
+                self.win.show_all()
+                return self.message("Dolphin didn't start", str(exc), 1, back)
+            state = {"started": False, "leave": False}
+
+            def leave():
+                state["leave"] = True
+
+            def start():
+                state["start"] = True
+            self.handlers = {"b": leave, "start": start, "a": start}
+
+            def show(text):
+                GLib.idle_add(lambda: self.netplay_panel(text) and False)
+
+            def work():
+                np = None
+                try:
+                    np = DolphinNetplay()
+                    if code:
+                        show("Joining your friend's game…")
+                        np.join(code)
+                    else:
+                        show("Hosting…")
+                        np.host(head["id"])
+                except Exception as exc:  # noqa: BLE001 -- said on the TV, never a crash
+                    if np is not None:
+                        np.close(proc)
+                    else:
+                        subprocess.run(["flatpak", "kill", "org.DolphinEmu.dolphin-emu"],
+                                       capture_output=True)
+                    return finish(f"{exc}")
+                while proc.poll() is None:
+                    if state["leave"]:
+                        np.close(proc)
+                        break
+                    if not state["started"] and np.playing():
+                        state["started"] = True
+                        GLib.idle_add(lambda: (self.handlers.clear(),
+                                               self.netplay_panel(None)) and False)
+                    if not state["started"]:
+                        lob = np.lobby()
+                        msg = np.alert()
+                        if lob is None and msg:
+                            np.close(proc)
+                            return finish(msg)
+                        if lob is not None:
+                            if state.pop("start", False) and lob["host"]:
+                                np.start()
+                            show(self.netplay_text(lob, version, msg))
+                    time.sleep(1)
+                finish(None)
+
+            def finish(problem):
+                def back_here():
+                    self.netplay_panel(None)
+                    self.win.show_all()
+                    self.win.fullscreen()
+                    if problem:
+                        self.message("NetPlay didn't work", problem, 1, back)
+                    else:
+                        self.open_game(game)
+                    return False
+                GLib.idle_add(back_here)
+            threading.Thread(target=work, daemon=True).start()
+
+        def netplay_text(self, lob, version, msg=""):
+            lines = []
+            if lob["host"]:
+                lines.append(f"Your code:  {lob['code'] or '…'}")
+                lines.append("Friends: Dolphin → Tools → Start NetPlay → Traversal Server "
+                             "→ Connect, with this code.")
+            else:
+                lines.append("In the game. Waiting for the host to start it.")
+            names = ", ".join(f"{p['name']} ({p['version']})" for p in lob["players"])
+            lines.append(f"Players: {names}" if names else "Players: just you so far")
+            lines += netplay_problems(lob["players"], version)
+            if msg:
+                lines.append(msg)
+            lines.append("☰ start the game    Ⓑ leave" if lob["host"] else "Ⓑ leave")
+            return "\n".join(lines)
+
+        def netplay_panel(self, text):
+            """A card over Dolphin (gamescope's overlay in console mode; a small
+            window that stays on top on the desktop); None takes it away."""
+            panel = getattr(self, "np_panel", None)
+            if text is None:
+                if panel is not None:
+                    panel[0].destroy()
+                    self.np_panel = None
+                return
+            if panel is None:
+                name = ach.console_display()
+                display = Gdk.Display.open(name) if name else Gdk.Display.get_default()
+                screen = display.get_default_screen()
+                css = Gtk.CssProvider()
+                css.load_from_data(CSS)
+                Gtk.StyleContext.add_provider_for_screen(
+                    screen, css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+                win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+                win.set_screen(screen)
+                win.set_decorated(False)
+                win.set_accept_focus(False)
+                win.set_skip_taskbar_hint(True)
+                win.set_keep_above(True)
+                win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+                label = Gtk.Label(xalign=0)
+                label.set_line_wrap(True)
+                label.set_max_width_chars(60)
+                label.get_style_context().add_class("np-text")
+                box = Gtk.Box()
+                box.get_style_context().add_class("np-panel")
+                box.pack_start(label, True, True, 0)
+                geo = display.get_monitor(0).get_geometry() if display.get_n_monitors() \
+                    else None
+                if name:
+                    # Over the game: see-through but for the card, top right.
+                    visual = screen.get_rgba_visual()
+                    if visual:
+                        win.set_visual(visual)
+                    win.set_app_paintable(True)
+                    win.get_style_context().add_class("np-overlay")
+                    if geo:
+                        win.set_default_size(max(geo.width, 640), max(geo.height, 360))
+                    box.set_halign(Gtk.Align.END)
+                    box.set_valign(Gtk.Align.START)
+                    box.set_margin_top(40)
+                    box.set_margin_end(40)
+                win.add(box)
+                win.realize()
+                if geo and not name:
+                    win.move(geo.x + geo.width - 760, geo.y + 40)
+                if name:
                     try:
-                        subprocess.call(netplay_command(launcher, player),
-                                        stdin=subprocess.DEVNULL)
-                    except OSError as exc:
-                        print(f"Dolphin did not start: {exc}", flush=True)
-                    GLib.idle_add(lambda: (self.win.show_all(), self.win.fullscreen(),
-                                           self.open_game(game)) and False)
-                threading.Thread(target=work, daemon=True).start()
-            self.ask_player(game, chose, self.back_to(game))
+                        from gi.repository import GdkX11
+                        ach.mark_overlay(name, GdkX11.X11Window.get_xid(win.get_window()))
+                    except Exception as exc:  # noqa: BLE001
+                        print(f"NetPlay panel not over the game: {exc}", flush=True)
+                win.show_all()
+                self.np_panel = panel = (win, label)
+            panel[1].set_text(text)
 
         def eden_online(self, game):
             """What to do in Eden's menus, then the game as usual: its save
@@ -10547,7 +12023,7 @@ def ui_classes():
                 return nice_title(DISC_RE.sub("", g["stem"]))
             return g["title"]
 
-        def open_game(self, game):
+        def open_game(self, game, focus=None):
             self.selected = game
             self.auto_player = None
             state = load_state()
@@ -10604,15 +12080,31 @@ def ui_classes():
                               f"{ctl.EMULATORS[emu_key].name} has more than one layout",
                               lambda: self.ask_buttons(game, emu_key, self.back_to(game),
                                                        self.back_to(game), force=True)))
+            if emu_key == "cemu":
+                pro = wiiu_controller(game["id"]) == "pro"
+                items.append((f"Controller: {'Pro Controller' if pro else 'Wii U GamePad'}",
+                              "+ opens the game's menus. Ⓐ: Wii U GamePad" if pro else
+                              "Menus on the GamePad's screen. Ⓐ: Pro Controller",
+                              lambda: (set_wiiu_controller(game["id"],
+                                                           "gamepad" if pro else "pro"),
+                                       self.open_game(game, focus="Controller"))))
             if emu_key in ONLINE_EMULATORS:
                 items.append(("Play online", ONLINE[emu_key][1], lambda: self.play_online(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
-            if achievements_on() and game["system"] in ach.RA_SYSTEMS:
+            if game["system"] in ach.RA_SYSTEMS and achievements_on():
                 c = (getattr(self, "ra_counts", None) or {}).get(game["id"])
                 items.append(("Achievements", f"{c['got']} of {c['total']} unlocked" if c
                               else "This game's achievements on RetroAchievements",
                               lambda: self.game_achievements(game)))
+            elif game["system"] in ach.RA_SYSTEMS:
+                items.append(("Achievements", "Off: turn on RetroAchievements in Settings",
+                              lambda: self.message(
+                                  "Achievements are off", "Turn them on in Cachy Console's "
+                                  "Settings (Achievements tab) with your RetroAchievements "
+                                  "username and Web API key; then this shows every "
+                                  "achievement of the game and what you've unlocked.", 0,
+                                  self.back_to(game))))
             key = version_key(game)
             others = [x for x in self.games if x["id"] != game["id"] and version_key(x) == key]
             if others:
@@ -10620,7 +12112,9 @@ def ui_classes():
                     "/".join(sorted(game_regions(x))) or x["stem"] for x in others),
                     lambda: self.pick_other(game, others)))
             items.append(("Back", None, lambda: self.show_grid(keep=game["id"])))
-            self.choices(items, box=right)
+            at = next((i for i, it in enumerate(items) if focus and (
+                it[0] == focus or it[0].startswith(focus + ":"))), 0)
+            self.choices(items, selected=at, box=right)
             right.pack_start(self.mode_label, False, False, 0)
             self.show_mode()
             self.label("Ⓐ choose    Ⓨ keep or remove after playing    Ⓑ back", "hint")
@@ -10959,6 +12453,11 @@ def main(argv=None):
     p.add_argument("--days", type=int, default=60)
     p.add_argument("--dry-run", action="store_true")
     p.set_defaults(func=cmd_tidy)
+    p = sub.add_parser("netplay-firewall",
+                       help="let Dolphin NetPlay (UDP 2626) through ufw, so friends can "
+                            "join a game hosted here (asks for your password)")
+    p.add_argument("--check", action="store_true", help="only say whether it is needed")
+    p.set_defaults(func=cmd_netplay_firewall)
     p = sub.add_parser("system-files",
                        help="keys, BIOS and firmware from the NAS library to each emulator")
     p.add_argument("--dry-run", action="store_true")

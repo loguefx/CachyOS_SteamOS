@@ -381,13 +381,30 @@ ALL_SETTINGS = (
                      "itself, and the two would overwrite each other. Otherwise: saves go "
                      "here after playing and newer ones come back before."),
     )),
+    ("expansions", "Decomps & PC ports", (
+        Setting("DECOMPS_AUTO_DOWNLOAD", "bool",
+                "Download new builds of ports for games on my NAS", "on",
+                hint="Once a day, the newest verified build of each port made from a game "
+                     "in your library goes to \"PC Ports\" on the NAS, checked against "
+                     "the catalog's checksum. Game files are never downloaded."),
+        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports installed on this PC", "on",
+                hint="A new build replaces the one installed here; saves and settings the "
+                     "port made itself are carried over, and the version before is kept "
+                     "until the new one has started once."),
+    )),
 )
+
+
+EXPANSIONS_HINT = ("Optional parts you can add to Cachy Console at any time. Each is "
+                   "downloaded to match the version of Cachy Console you have, and can be "
+                   "removed again; what it downloaded stays.")
 
 
 # The window's tabs, in order. Each group of settings above names its tab.
 TABS = (("video", "Video"), ("audio", "Audio"), ("controllers", "Controllers"),
         ("performance", "Performance"), ("tv", "TV power"), ("steam", "Steam"),
-        ("emulators", "Emulators"), ("achievements", "Achievements"))
+        ("emulators", "Emulators"), ("achievements", "Achievements"),
+        ("expansions", "Expansions"))
 
 
 def groups_for(tab):
@@ -502,11 +519,12 @@ def ra():
 
 RA_HINT = ("Your RetroAchievements username and Web API key: on retroachievements.org, "
            "Settings > Keys. Save checks them with RetroAchievements and keeps them only "
-           "if they work. They are used to show your achievements; your password is "
-           "never asked for or kept.")
-RA_EMU_HINT = ("The emulators earn the achievements. Sign in once in RetroArch "
-               "(Settings > Achievements); Cachy Console then signs in Dolphin, PCSX2 and "
-               "PPSSPP for you. DuckStation asks once by itself.")
+           "if they work. They are used to show your achievements.")
+RA_EMU_HINT = ("The emulators earn the achievements, so they sign in too. Type your "
+               "RetroAchievements password and press Sign in: RetroArch signs in with it "
+               "(hidden) and keeps only the sign-in it gets back, which Cachy Console then "
+               "gives Dolphin, PCSX2 and PPSSPP. Your password is not kept anywhere. "
+               "DuckStation asks once by itself.")
 RA_NAMES = (("retroarch", "RetroArch"), ("dolphin", "Dolphin"), ("pcsx2", "PCSX2"),
             ("ppsspp", "PPSSPP"), ("duckstation", "DuckStation"))
 
@@ -544,6 +562,22 @@ def save_achievements(on, was_on, user, key):
     helper.sync_emulators(log=lambda m: None)
     return True, (f"RetroAchievements: signed in as {prof.get('User') or user} "
                   f"({int(prof.get('TotalPoints') or 0):,} points). Saved.")
+
+
+def signin_emulators(user, password):
+    """Sign in button on the Achievements tab: (ok, sentence)."""
+    helper = ra()
+    user = user.strip() or (helper.load_account() or {}).get("user", "")
+    if not user or not password:
+        return False, "Type your RetroAchievements username and password first."
+    try:
+        out = helper.signin_emulators(user, password, log=lambda m: None)
+    except helper.RAError as exc:
+        return False, f"Not signed in. {exc}"
+    later = [k for k, v in out.items() if v.startswith("open")]
+    return True, ("Signed in: the emulators now earn your achievements." +
+                  (f" ({', '.join(later)} is open: it gets the sign-in when it next "
+                   "starts.)" if later else ""))
 
 
 def save_ha_token(token):
@@ -1049,6 +1083,8 @@ def run_gtk():
             self._settings(pages["emulators"], "emulators")
             self._settings(pages["achievements"], "achievements")
             self._achievements_rows(pages["achievements"])
+            self._expansions_rows(pages["expansions"])
+            self._settings(pages["expansions"], "expansions")
 
             # Steam: the button, the client, Decky, the couch tiles.
             page = pages["steam"]
@@ -1173,10 +1209,44 @@ def run_gtk():
             self.ra_emus = Gtk.Label(xalign=0)
             self.ra_emus.set_line_wrap(True)
             page.pack_start(self.ra_emus, False, False, 0)
+            self.ra_password = Gtk.Entry()
+            self.ra_password.set_width_chars(26)
+            self.ra_password.set_visibility(False)
+            signin = Gtk.Button(label="Sign in")
+            pw_row = Gtk.Box(spacing=8)
+            pw_row.pack_start(self.ra_password, True, True, 0)
+            pw_row.pack_start(signin, False, False, 0)
+            self._row(page, "Password", pw_row)
+            self.ra_signin = Gtk.Label(xalign=0)
+            self.ra_signin.set_line_wrap(True)
+            self.ra_signin.set_max_width_chars(64)
+            page.pack_start(self.ra_signin, False, False, 0)
+
+            def sign_in(*_):
+                user, password = self.ra_user.get_text(), self.ra_password.get_text()
+                self.ra_password.set_text("")
+                signin.set_sensitive(False)
+                self.ra_signin.set_text("Signing in…")
+
+                def done(result):
+                    ok, text = result
+                    signin.set_sensitive(True)
+                    self.ra_signin.set_markup(f"<b>{'✓' if ok else '✗'}</b>  "
+                                              f"{GLib.markup_escape_text(text)}")
+                    self.refresh_ra_emulators()
+
+                def work():
+                    try:
+                        return signin_emulators(user, password)
+                    except OSError as exc:
+                        return False, f"Not signed in ({exc})."
+                in_background(work, done, GLib.idle_add)
+            signin.connect("clicked", sign_in)
+            self.ra_password.connect("activate", sign_in)
             switch = self.setting_widgets["RETROACHIEVEMENTS"][1]
 
             def follow(*_):
-                for w in (self.ra_user, self.ra_key, show):
+                for w in (self.ra_user, self.ra_key, show, self.ra_password, signin):
                     w.set_sensitive(switch.get_active())
             switch.connect("toggled", follow)
             acct = ra().load_account()
@@ -1185,6 +1255,78 @@ def run_gtk():
                 self.ra_key.set_text(acct["key"])
             follow()
             self.refresh_ra_emulators()
+
+        def _expansions_rows(self, page):
+            """One row per expansion: what it is, and Download / Update / Remove."""
+            self._heading(page, "Expansions")
+            self._hint(page, EXPANSIONS_HINT)
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            page.pack_start(box, False, False, 0)
+            tool = os.path.join(HERE, "cachy-console-expansions")
+
+            def show(items):
+                for child in box.get_children():
+                    box.remove(child)
+                if not items:
+                    self._hint(box, "The expansion tool is missing from this install.")
+                for e in items or []:
+                    frame = Gtk.Frame()
+                    inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+                    inner.set_border_width(10)
+                    frame.add(inner)
+                    top = Gtk.Box(spacing=8)
+                    title = Gtk.Label(xalign=0)
+                    state = f"in, version {e['version']}" if e["installed"] else "not in"
+                    title.set_markup(f"<b>{GLib.markup_escape_text(e['title'])}</b>  "
+                                     f"<small>{GLib.markup_escape_text(state)}</small>")
+                    top.pack_start(title, True, True, 0)
+                    actions = (("Update", "update"), ("Remove", "remove")) if e["installed"] \
+                        else (("Download", "add"),)
+                    for label, verb in actions:
+                        b = Gtk.Button(label=label)
+                        if verb == "add":
+                            b.get_style_context().add_class("suggested-action")
+                        b.connect("clicked", lambda _b, v=verb, n=e["name"]: act(v, n))
+                        top.pack_end(b, False, False, 0)
+                    inner.pack_start(top, False, False, 0)
+                    about = Gtk.Label(label=e["about"], xalign=0)
+                    about.set_line_wrap(True)
+                    about.set_max_width_chars(64)
+                    about.get_style_context().add_class("dim-label")
+                    inner.pack_start(about, False, False, 0)
+                    box.pack_start(frame, False, False, 0)
+                box.show_all()
+
+            def listing():
+                try:
+                    out = subprocess.run([tool, "list", "--json"], capture_output=True,
+                                         text=True, timeout=30, check=False)
+                    return json.loads(out.stdout or "[]")
+                except (OSError, ValueError, subprocess.TimeoutExpired):
+                    return []
+
+            def act(verb, name):
+                box.set_sensitive(False)
+                self.status.set_text({"add": "Downloading the expansion…",
+                                      "update": "Updating the expansion…",
+                                      "remove": "Removing the expansion…"}[verb])
+
+                def work():
+                    try:
+                        out = subprocess.run([tool, verb, name], capture_output=True,
+                                             text=True, timeout=600, check=False)
+                        text = (out.stdout + out.stderr).strip().splitlines()
+                        return text[-1] if text else ""
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        return str(exc)
+
+                def done(text):
+                    box.set_sensitive(True)
+                    self.status.set_text(text)
+                    in_background(listing, show, GLib.idle_add)
+                in_background(work, done, GLib.idle_add)
+
+            in_background(listing, show, GLib.idle_add)
 
         def refresh_ra_emulators(self):
             in_background(lambda: ra_emulator_text(ra().status()),
@@ -2084,6 +2226,50 @@ def run_tk():
 
     settings(pages["tv"], "tv")
     settings(pages["emulators"], "emulators")
+
+    page = pages["expansions"]
+    heading(page, "Expansions")
+    hint(page, EXPANSIONS_HINT)
+    exp_tool = os.path.join(HERE, "cachy-console-expansions")
+    exp_box = ttk.Frame(page)
+    exp_box.pack(fill="x")
+
+    def exp_list():
+        try:
+            out = subprocess.run([exp_tool, "list", "--json"], capture_output=True,
+                                 text=True, timeout=30, check=False)
+            return json.loads(out.stdout or "[]")
+        except (OSError, ValueError, subprocess.TimeoutExpired):
+            return []
+
+    def exp_show(items):
+        for child in exp_box.winfo_children():
+            child.destroy()
+        for e in items:
+            line = ttk.Frame(exp_box)
+            line.pack(fill="x", pady=4)
+            state = f"in, version {e['version']}" if e["installed"] else "not in"
+            ttk.Label(line, text=f"{e['title']} ({state})").pack(side="left")
+            verbs = (("Remove", "remove"), ("Update", "update")) if e["installed"] \
+                else (("Download", "add"),)
+            for label, verb in verbs:
+                ttk.Button(line, text=label, command=lambda v=verb, n=e["name"]: exp_act(v, n)
+                           ).pack(side="right")
+            ttk.Label(exp_box, text=e["about"], wraplength=540, justify="left").pack(anchor="w")
+
+    def exp_act(verb, name):
+        status.set("Working on the expansion…")
+
+        def work():
+            out = subprocess.run([exp_tool, verb, name], capture_output=True, text=True,
+                                 timeout=600, check=False)
+            lines = (out.stdout + out.stderr).strip().splitlines()
+            return lines[-1] if lines else ""
+        in_background(work, lambda t: (status.set(t), in_background(
+            exp_list, exp_show, lambda f: root.after(0, f))), lambda f: root.after(0, f))
+
+    in_background(exp_list, exp_show, lambda f: root.after(0, f))
+    settings(page, "expansions")
 
     page = pages["steam"]
     settings(page, "steam", skip=("Advanced",))

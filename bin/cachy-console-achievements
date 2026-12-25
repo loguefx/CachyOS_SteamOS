@@ -15,6 +15,8 @@ anything.
     cachy-console-achievements sync             the RetroArch sign-in to the others
     cachy-console-achievements recent           your recently played games
     cachy-console-achievements watch --pid N    popups while process N runs
+    cachy-console-achievements watch-emulators  popups for any emulator's game (the service)
+    cachy-console-achievements signin           the emulators signed in (asks the password)
     cachy-console-achievements popup TITLE ...  show one popup (for trying it out)
 """
 
@@ -25,6 +27,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import threading
@@ -418,6 +421,142 @@ def retroarch_login(path=None):
     return None
 
 
+RETROARCH_APP = "org.libretro.RetroArch"
+SIGNIN_CORE = "gambatte_libretro.so"
+COMMAND_PORT = 55399        # RetroArch's command port, only for the sign-in run
+
+
+def tiny_gb_rom():
+    """A 32 KiB Game Boy ROM that only loops: enough for RetroArch to start a
+    game, which is when it signs in. No game's code or Nintendo's logo."""
+    rom = bytearray(32768)
+    rom[0x100:0x104] = b"\x00\xc3\x50\x01"           # nop; jp 0x150
+    rom[0x150:0x152] = b"\x18\xfe"                   # jr -2
+    rom[0x134:0x13f] = b"CACHYSIGNIN"
+    check = 0
+    for b in rom[0x134:0x14d]:
+        check = (check - b - 1) & 0xFF
+    rom[0x14d] = check
+    return bytes(rom)
+
+
+def retroarch_command():
+    """(argv to start RetroArch, its cores folder, a folder it can write) or None."""
+    text = _read(RETROARCH_CFG) or ""
+    m = re.search(r'^libretro_directory\s*=\s*"([^"]*)"', text, re.M)
+    cores = os.path.expanduser(m.group(1)) if m else ""
+    app_dir = os.path.join(FLATPAK, RETROARCH_APP)
+    if os.path.isdir(app_dir) and subprocess.run(
+            ["flatpak", "info", RETROARCH_APP], capture_output=True).returncode == 0:
+        return (["flatpak", "run", RETROARCH_APP], cores or os.path.join(
+            app_dir, "config", "retroarch", "cores"), os.path.join(app_dir, "cache"))
+    exe = shutil.which("retroarch")
+    if exe:
+        return [exe], cores or "/usr/lib/libretro", os.path.join(CACHE_HOME, NAME)
+    return None
+
+
+def _ra_value(value):
+    # RetroArch's settings files have no way to write a quote or a line break.
+    if any(c in value for c in '"\n\r'):
+        raise RAError("That password has a quote mark in it, which RetroArch's settings "
+                      "can't hold: sign in inside RetroArch instead (Settings → Achievements).")
+    return value
+
+
+def signin_retroarch(user, password, host="", timeout=60, command=None, log=say):
+    """RetroArch signs in to RetroAchievements itself (the emulators earn
+    achievements, as RetroAchievements asks) and gives back its token. It runs
+    with no picture or sound, from its own settings file in a private folder,
+    removed afterwards, so the password is never kept anywhere: RetroArch
+    swaps it for the token, as it always does."""
+    found = command or retroarch_command()
+    if not found:
+        raise RAError("RetroArch isn't installed, and it is what signs the emulators in.")
+    argv, cores, cache = found
+    core = os.path.join(cores, SIGNIN_CORE)
+    if not os.path.isfile(core):
+        raise RAError(f"RetroArch's Game Boy core ({SIGNIN_CORE}) is missing; it is used "
+                      "to sign in. Install it in RetroArch (Online Updater → Core Downloader).")
+    work = os.path.join(cache, f"{NAME}-signin-{os.getpid()}")
+    os.makedirs(work, mode=0o700, exist_ok=True)
+    os.chmod(work, 0o700)
+    cfg, rom, logf = (os.path.join(work, n) for n in ("signin.cfg", "signin.gb", "signin.log"))
+    try:
+        values = {
+            "config_save_on_exit": "true", "cheevos_enable": "true",
+            "cheevos_username": _ra_value(user), "cheevos_password": _ra_value(password),
+            "cheevos_token": "", "cheevos_hardcore_mode_enable": "false",
+            "cheevos_custom_host": _ra_value(host), "cheevos_visibility_account": "false",
+            "video_driver": "null", "audio_driver": "null", "input_driver": "null",
+            "joypad_driver": "null", "menu_driver": "rgui", "libretro_directory": cores,
+            "system_directory": work, "savefile_directory": work,
+            "savestate_directory": work, "network_cmd_enable": "true",
+            "network_cmd_port": str(COMMAND_PORT), "log_to_file": "false",
+            "pause_nonactive": "false", "video_fullscreen": "false",
+        }
+        fd = os.open(cfg, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write("".join(f'{k} = "{v}"\n' for k, v in values.items()))
+        with open(rom, "wb") as fh:
+            fh.write(tiny_gb_rom())
+        with open(logf, "w") as out:
+            proc = subprocess.Popen(argv + [f"--config={cfg}", "-L", core, rom, "--verbose"],
+                                    stdin=subprocess.DEVNULL, stdout=out,
+                                    stderr=subprocess.STDOUT)
+        result, end = None, time.time() + timeout
+        while time.time() < end and proc.poll() is None:
+            text = _read(logf) or ""
+            if re.search(r"logged in successfully|Login succeeded|logged in as", text, re.I):
+                result = "ok"
+                break
+            m = re.search(r"login failed:? *([^\n]*)", text, re.I)
+            if m:
+                result = m.group(1).strip() or "RetroAchievements said no"
+                break
+            time.sleep(0.5)
+        # Ask it to close the usual way, so it writes its settings (the token).
+        import socket
+        for _ in range(20):
+            if proc.poll() is not None:
+                break
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+                s.sendto(b"QUIT", ("127.0.0.1", COMMAND_PORT))
+            try:
+                proc.wait(1)
+            except subprocess.TimeoutExpired:
+                pass
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        token = re.search(r'^cheevos_token\s*=\s*"([^"]+)"', _read(cfg) or "", re.M)
+        if token:
+            return token.group(1)
+        if result and result != "ok":
+            raise RAError(f"RetroAchievements didn't accept that: {result}")
+        raise RAError("RetroArch didn't finish signing in (no answer from RetroAchievements "
+                      f"within {timeout} s). Check the internet connection and try again.")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def signin_emulators(user, password, host="", command=None, log=say):
+    """The password -> a sign-in for RetroArch, then Dolphin, PCSX2 and PPSSPP
+    get it too. Returns what sync_emulators says."""
+    token = signin_retroarch(user, password, host=host, command=command, log=log)
+    text = _read(RETROARCH_CFG)
+    if text is None:
+        raise RAError("RetroArch's settings file is missing.")
+    if _running("retroarch"):
+        raise RAError("RetroArch is open: close it, then sign in again.")
+    _write(RETROARCH_CFG, set_flat(text, {"cheevos_enable": "true", "cheevos_username": user,
+                                          "cheevos_token": token, "cheevos_password": ""}))
+    return sync_emulators(log=log)
+
+
 def _running(key):
     try:
         emu = ctl().EMULATORS.get(key)
@@ -749,11 +888,74 @@ def alive(pid):
         return True
 
 
+WATCH_LOCK = os.path.join(CACHE_HOME, NAME, "achievements-watch.lock")
+# Programs that earn achievements (their /proc comm, lower case, as it starts).
+EMULATOR_PROGRAMS = ("retroarch", "dolphin-emu", "pcsx2", "ppsspp", "duckstation")
+
+
+def watch_lock():
+    """The one watcher's lock (an open file), or None when another watcher
+    already has it: one popup per unlock, however the game was started."""
+    import fcntl
+    os.makedirs(os.path.dirname(WATCH_LOCK), exist_ok=True)
+    fh = open(WATCH_LOCK, "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError:
+        fh.close()
+        return None
+    return fh
+
+
+def emulator_running(proc="/proc"):
+    """The pid of an emulator that earns achievements, or None."""
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        return None
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "comm")) as fh:
+                comm = fh.read().strip().lower()
+        except OSError:
+            continue
+        if comm.startswith(EMULATOR_PROGRAMS):
+            return int(pid)
+    return None
+
+
+def achievements_switched_on():
+    path = os.path.join(CONFIG_HOME, NAME, "config")
+    text = _read(path) or ""
+    m = re.search(r"^RETROACHIEVEMENTS=(.*)$", text, re.M)
+    return bool(m and m.group(1).strip().strip('"').lower() in ("on", "1", "true", "yes"))
+
+
+def cmd_watch_emulators(args):
+    """The service: whenever an emulator that earns achievements is open, a
+    watcher for it (unless one already runs, started with the game)."""
+    child = None
+    while True:
+        if child is not None and child.poll() is not None:
+            child = None
+        if child is None and achievements_switched_on() and load_account():
+            pid = emulator_running()
+            free = watch_lock() if pid else None
+            if free is not None:
+                free.close()        # free: no watcher started with the game; start one
+                child = subprocess.Popen([sys.executable, os.path.realpath(__file__), "watch",
+                                          "--pid", str(pid)], stdin=subprocess.DEVNULL)
+        time.sleep(args.every)
+
+
 def cmd_watch(args):
     """While the game's process runs, look for new unlocks and pop them up."""
     acct = load_account()
     if not acct:
         return 0
+    lock = watch_lock()
+    if lock is None:
+        return 0                    # another watcher shows this game's unlocks
     display_name = args.display or console_display()
     try:
         popups = Popups(display_name)
@@ -770,20 +972,46 @@ def cmd_watch(args):
     except RAError as exc:
         say(f"popups: {exc}")
 
+    def check():
+        try:
+            found = recent_unlocks(acct, minutes=10)
+        except RAError:
+            return 0
+        fresh = new_unlocks(found, seen, started)
+        for a in fresh:
+            a["badge_path"] = image(media_url(a.get("BadgeURL")) or
+                                    badge_url(a.get("BadgeName", "")))
+            GLib.idle_add(lambda a=a: popups.show(a) and False)
+        return len(fresh)
+
     def look():
         while args.pid is None or alive(args.pid):
             time.sleep(args.every)
-            try:
-                found = recent_unlocks(acct, minutes=10)
-            except RAError:
-                continue
-            for a in new_unlocks(found, seen, started):
-                a["badge_path"] = image(media_url(a.get("BadgeURL")) or
-                                        badge_url(a.get("BadgeName", "")))
-                GLib.idle_add(lambda a=a: popups.show(a) and False)
-        GLib.timeout_add(popups.SHOW_FOR + 1000, lambda: popups.Gtk.main_quit() or False)
+            check()
+        # One last look: an unlock just before the game closed still shows.
+        time.sleep(3)
+        shown = check()
+        GLib.timeout_add((popups.SHOW_FOR + 1000) * max(1, shown),
+                         lambda: popups.Gtk.main_quit() or False)
     threading.Thread(target=look, daemon=True).start()
     popups.Gtk.main()
+    return 0
+
+
+def cmd_signin(args):
+    import getpass
+    acct = load_account()
+    user = args.user or (acct or {}).get("user")
+    if not user:
+        say("Not set up: cachy-console-achievements setup USER KEY (or --user NAME)")
+        return 1
+    password = sys.stdin.readline().rstrip("\n") if not sys.stdin.isatty() else \
+        getpass.getpass(f"RetroAchievements password for {user}: ")
+    try:
+        signin_emulators(user, password)
+    except RAError as exc:
+        say(str(exc))
+        return 1
     return 0
 
 
@@ -874,6 +1102,12 @@ def main(argv=None):
     p.add_argument("--every", type=float, default=POLL_EVERY)
     p.add_argument("--display")
     p.set_defaults(func=cmd_watch)
+    p = sub.add_parser("watch-emulators")
+    p.add_argument("--every", type=float, default=5)
+    p.set_defaults(func=cmd_watch_emulators)
+    p = sub.add_parser("signin")
+    p.add_argument("--user")
+    p.set_defaults(func=cmd_signin)
     p = sub.add_parser("popup")
     p.add_argument("title")
     p.add_argument("--description", default="")

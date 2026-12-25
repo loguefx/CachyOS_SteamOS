@@ -938,6 +938,44 @@ check("Home Assistant not answering is a clear failure that says so",
       (rc, "cannot reach Home Assistant" in why), (2, True))
 
 print()
+print("relighting the TV after a GPU reset")
+configure("")
+
+
+def relight():
+    return ccd.cmd_screen_relight(Args(), sleep=lambda _s: None)
+
+
+set_tv("on")
+check("a TV that is on is switched off and on again, and left on",
+      (relight(), log(), open(STATE).read().strip()),
+      (0, ["kscreen-doctor output.HDMI-A-1.disable",
+           "kscreen-doctor output.HDMI-A-1.enable"], "on"))
+for state in ("off", "gone"):
+    configure("")
+    set_tv(state)
+    check(f"one that is {state} is left exactly as it is", (relight(), log()), (0, []))
+
+configure("")
+set_tv("on")
+real_switch = ccd.switch_output
+tries = []
+
+
+def flaky(connector, enable):
+    tries.append(enable)
+    return not enable or tries.count(True) >= 2
+
+
+ccd.switch_output = flaky
+check("switching it back on is tried again if KWin is still busy",
+      (relight(), tries), (0, [False, True, True]))
+ccd.switch_output = lambda connector, enable: not enable
+rc = relight()
+ccd.switch_output = real_switch
+check("and a TV that would not come back on is a failure, not a silent off", rc, 1)
+
+print()
 print("the Steam button's watcher")
 wloader = importlib.machinery.SourceFileLoader("ccw", os.path.join(BIN, "cachy-console-watch"))
 wspec = importlib.util.spec_from_loader("ccw", wloader)
@@ -962,6 +1000,7 @@ case "$1" in
                      echo "cachy-console-display: The PC cannot see $2 while it is in standby." >&2
                      exit 2
                  fi ;;
+    screen-sleep) echo "screen-sleep" >> "$CACHY_TEST_LOG" ;;
 esac
 """)
 configure("")
@@ -981,6 +1020,8 @@ check("one that cannot be woken keeps the reason, for the notification",
       session.wake_error, "The PC cannot see HDMI-A-1 while it is in standby.")
 check("and Big Picture is not opened again on the desk (it looped every minute)",
       steam_asked[-1:], ["close"])
+check("and what the failed wake did (a plug switched on) is put back at once",
+      log().count("screen-sleep"), 1)
 second = session.connected()
 check("one that cannot be woken is tried once, not on every poll",
       (first, second, log().count("screen-wake HDMI-A-1")), (False, False, 2))

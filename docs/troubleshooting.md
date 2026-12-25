@@ -138,6 +138,19 @@ Steam-button twice to pick up the change.
 a running game, so it stops and says so. Quit the game, or set
 `CACHY_CONSOLE_FORCE=1`.
 
+**Something on the desktop is still how console mode set it.** A controller
+acting differently in desktop games, HDR still on, the TV's plug still on. A
+session that never got to clean up (the PC restarted or was switched off in
+console mode) leaves its changes behind. `cachy-console status` lists them on
+its "left from a session" line, and this puts them back:
+
+```bash
+cachy-console heal
+```
+
+It also runs by itself at login, at the end of every session, and after a TV
+that could not be woken, and does nothing while console mode is running.
+
 **A game is silent when it should not be.**
 
 ```bash

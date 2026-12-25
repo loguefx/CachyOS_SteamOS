@@ -23,6 +23,7 @@ import glob
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import struct
@@ -840,8 +841,26 @@ def cmd_restore(wait):
             page.close()
         time.sleep(1)
     say("no desktop Steam client took the PlayStation setting back; "
-        "it is tried again after the next session")
+        "it is tried again at the next login and after the next session")
+    notify_failed("Controller setting not put back",
+                  "Steam still sends PlayStation controllers through Steam Input in "
+                  "every game, as console mode set it. It is tried again at the next "
+                  "login, or now with: cachy-console heal")
     return 1
+
+
+def notify_failed(summary, body):
+    """On the desktop as well: this is a setting the person at the desk would
+    otherwise only notice as a controller acting differently, with no cause."""
+    if not shutil.which("notify-send"):
+        return
+    try:
+        subprocess.Popen(["notify-send", "--app-name=Console Mode", "--icon=input-gaming",
+                          summary, body], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                         start_new_session=True)
+    except OSError:
+        pass
 
 
 def main():

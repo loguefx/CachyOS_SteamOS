@@ -1,0 +1,411 @@
+#!/usr/bin/env python3
+"""Expansions, and the Decomps & PC ports expansion.
+
+Everything runs in a throwaway home: the expansions come from this checkout
+or from a local stand-in for GitHub's archive, the port catalog is a local
+HTTP server, the Game Library is a small fake module and the NAS is a
+folder. Nothing reaches the internet, systemd, Steam or the real library.
+"""
+
+import hashlib
+import http.server
+import io
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import threading
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+REPO = os.path.dirname(HERE)
+EXP = os.path.join(REPO, "bin", "cachy-console-expansions")
+DECOMPS = os.path.join(REPO, "expansions", "decomps", "cachy-console-decomps")
+ROOT = tempfile.mkdtemp(prefix="cachy-expansions-test-")
+FAILURES = []
+
+
+def check(label, got, want):
+    ok = got == want
+    print(f"  {'PASS' if ok else 'FAIL'}  {label}")
+    if not ok:
+        print(f"        got:  {got!r}\n        want: {want!r}")
+        FAILURES.append(label)
+
+
+def base_env(**extra):
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("CACHY_", "XDG_"))}
+    env.update(HOME=ROOT, XDG_DATA_HOME=os.path.join(ROOT, "data"),
+               XDG_CONFIG_HOME=os.path.join(ROOT, "config"),
+               XDG_CACHE_HOME=os.path.join(ROOT, "cache"),
+               XDG_STATE_HOME=os.path.join(ROOT, "state"),
+               XDG_BIN_HOME=os.path.join(ROOT, "bin"),
+               CACHY_EXPANSIONS_NO_SYSTEMD="1", PATH=os.environ.get("PATH", ""))
+    env.update(extra)
+    return env
+
+
+def run(argv, **env):
+    return subprocess.run(argv, capture_output=True, text=True, env=base_env(**env),
+                          timeout=120)
+
+
+# ---- a local web server: GitHub's archive and the port catalog --------------
+
+ROUTES = {}
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):  # noqa: N802
+        path = self.path.split("?", 1)[0]
+        body = ROUTES.get(path)
+        if body is None and path.startswith("/archive/"):
+            body = ROUTES.get("/archive/*")         # whichever commit the app asks for
+        if body is None:
+            self.send_response(404)
+            self.end_headers()
+            return
+        if callable(body):
+            body = body()
+        if isinstance(body, (dict, list)):
+            body = json.dumps(body).encode()
+        self.send_response(200)
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *args):
+        pass
+
+
+server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+threading.Thread(target=server.serve_forever, daemon=True).start()
+URL = f"http://127.0.0.1:{server.server_address[1]}"
+
+
+def tar_gz(files):
+    """files: {name: (bytes, mode)} -> a .tar.gz's bytes."""
+    buf = io.BytesIO()
+    with tarfile.open(fileobj=buf, mode="w:gz") as t:
+        for name, (data, mode) in files.items():
+            info = tarfile.TarInfo(name)
+            info.size, info.mode = len(data), mode
+            t.addfile(info, io.BytesIO(data))
+    return buf.getvalue()
+
+
+# ---- expansions -------------------------------------------------------------
+
+def test_add_from_checkout():
+    print("an expansion added from the folder Cachy Console was installed from")
+    r = run([EXP, "add", "decomps"], CACHY_EXPANSIONS_FROM=REPO)
+    check("added", (r.returncode, "added" in r.stdout), (0, True))
+    dest = os.path.join(ROOT, "data", "cachy-console", "expansions", "decomps")
+    info = json.load(open(os.path.join(dest, "installed.json")))
+    check("it says where it came from", info["from"], REPO)
+    link = os.path.join(ROOT, "bin", "cachy-console-decomps")
+    check("its program is on the PATH", os.path.realpath(link),
+          os.path.realpath(os.path.join(dest, "cachy-console-decomps")))
+    unit = open(os.path.join(ROOT, "data", "systemd", "user",
+                             "cachy-console-decomps.service")).read()
+    check("its units start the linked program", os.path.join(ROOT, "bin") in unit, True)
+    listing = json.loads(run([EXP, "list", "--json"]).stdout)
+    check("listed as in", [(e["name"], e["installed"]) for e in listing],
+          [("decomps", True)])
+    check("`installed` answers yes", run([EXP, "installed", "decomps"]).returncode, 0)
+    r = run([EXP, "update"], CACHY_EXPANSIONS_FROM=REPO)
+    check("update fetches it again", (r.returncode, "updated" in r.stdout), (0, True))
+    r = run([EXP, "remove", "decomps"])
+    check("removed", (r.returncode, os.path.exists(dest), os.path.lexists(link),
+                      os.path.exists(os.path.join(ROOT, "data", "systemd", "user",
+                                                  "cachy-console-decomps.timer"))),
+          (0, False, False, False))
+    check("`installed` answers no", run([EXP, "installed", "decomps"]).returncode, 1)
+    check("an unknown expansion is refused", run([EXP, "add", "nope"]).returncode, 2)
+
+
+def test_add_from_github():
+    print("an expansion downloaded at the app's own version, and only its own folder")
+    src = os.path.join(REPO, "expansions", "decomps")
+    files = {}
+    for name in ("expansion.json", "cachy-console-decomps",
+                 "systemd/cachy-console-decomps.service",
+                 "systemd/cachy-console-decomps.timer"):
+        files[f"CachyOS_SteamOS-abc/expansions/decomps/{name}"] = (
+            open(os.path.join(src, name), "rb").read(), 0o644)
+    files["CachyOS_SteamOS-abc/expansions/decomps/../../evil"] = (b"x", 0o644)
+    files["CachyOS_SteamOS-abc/bin/cachy-console"] = (b"not this", 0o755)
+    ROUTES["/archive/*"] = tar_gz(files)
+    empty = os.path.join(ROOT, "no-source")
+    os.makedirs(empty, exist_ok=True)
+    r = run([EXP, "add", "decomps"], CACHY_EXPANSIONS_FROM=empty,
+            CACHY_EXPANSIONS_URL=URL + "/archive/{ref}", CACHY_CONSOLE_LIB=empty)
+    dest = os.path.join(ROOT, "data", "cachy-console", "expansions", "decomps")
+    check("downloaded", (r.returncode, os.path.isfile(os.path.join(dest, "expansion.json"))),
+          (0, True))
+    check("its program can run", os.access(os.path.join(dest, "cachy-console-decomps"),
+                                           os.X_OK), True)
+    check("nothing outside its folder", (os.path.exists(os.path.join(ROOT, "evil")),
+                                         os.path.exists(os.path.join(dest, "bin"))),
+          (False, False))
+    run([EXP, "remove", "decomps"])
+    ROUTES.pop("/archive/*")
+    r = run([EXP, "add", "decomps"], CACHY_EXPANSIONS_FROM=empty,
+            CACHY_EXPANSIONS_URL=URL + "/archive/{ref}", CACHY_CONSOLE_LIB=empty)
+    check("no download, nothing half-added", (r.returncode, os.path.exists(dest)), (1, False))
+
+
+# ---- the Decomps & PC ports expansion ---------------------------------------
+
+NAS = os.path.join(ROOT, "nas")
+GAMES = os.path.join(NAS, "Game_Roms")
+FAKE_GAMES = os.path.join(ROOT, "fake-games")
+ROM = b"FAKE KART ROM US 1.0" * 100
+OTHER = b"another dump"
+
+
+def fake_library():
+    os.makedirs(os.path.join(GAMES, "n64"), exist_ok=True)
+    with open(os.path.join(GAMES, "n64", "Fake Kart (USA).z64"), "wb") as fh:
+        fh.write(ROM)
+    with open(os.path.join(GAMES, "n64", "Other Quest (Europe).z64"), "wb") as fh:
+        fh.write(OTHER)
+    lib = [{"id": "k1", "system": "n64", "title": "Fake Kart", "stem": "Fake Kart (USA)",
+            "root": GAMES, "rel": "n64/Fake Kart (USA).z64", "folder": False, "files": []},
+           {"id": "q1", "system": "n64", "title": "Other Quest", "stem": "Other Quest (Europe)",
+            "root": GAMES, "rel": "n64/Other Quest (Europe).z64", "folder": False, "files": []}]
+    with open(FAKE_GAMES, "w") as fh:
+        fh.write(f'''import re
+def config():
+    return {{"GAMES_LIBRARY": {GAMES!r}}}
+def read_library():
+    return {lib!r}
+def fold(t):
+    return re.sub(r"[^a-z0-9]", "", t.lower())
+def art_title(g):
+    return g["title"]
+def library_roots(cfg=None):
+    return [{GAMES!r}]
+''')
+
+
+def port(slug, title, sha1, folder, tags=("decomp", "online multiplayer")):
+    return {"slug": slug, "name": title, "projectName": f"{title} PC",
+            "basedOn": {"console": "n64"}, "consoles": ["n64"], "games": [{"title": title}],
+            "supportedOS": ["linux"], "tags": list(tags), "description": "A port.",
+            "verified": {"version": "v1"},
+            "launcher": {"folderName": folder, "filesToAdd": ["portable.txt"],
+                         "preferredExecutables": {"linux": ["game"]},
+                         "setupFiles": [{"id": "rom", "label": f"{title} ROM",
+                                         "accepted": [{"algo": "sha1", "value": sha1,
+                                                       "label": "US 1.0"}],
+                                         "destination": "baserom.z64", "extensions": ["z64"]}]}}
+
+
+def release(slug, version, program, good=True):
+    data = tar_gz({"Game/game": (program, 0o755), "Game/assets/data.bin": (b"assets", 0o644)})
+    ROUTES[f"/files/{slug}-{version}.tar.gz"] = data
+    digest = hashlib.sha256(data if good else b"something else").hexdigest()
+    ROUTES[f"/apps/{slug}/releases"] = {"items": [{
+        "version": version, "prerelease": False, "releasedAt": 1000 + len(version),
+        "assets": [{"os": "linux", "architecture": "x64", "filename": f"{slug}-{version}.tar.gz",
+                    "url": f"{URL}/files/{slug}-{version}.tar.gz", "size": len(data),
+                    "checksum": f"sha256:{digest}"}]}], "isDone": True, "nextCursor": None}
+
+
+def decomps(*args):
+    return run([DECOMPS, *args], CACHY_DECOMPS_API=URL, CACHY_GAMES_TOOL=FAKE_GAMES)
+
+
+PROGRAM = b"#!/bin/sh\necho \"$@\" > \"$HOME/played\"\nexit 0\n"
+
+
+def test_decomps():
+    print("Decomps: ports of your games, checked, downloaded to the NAS, installed here")
+    fake_library()
+    kart = port("fake-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "FakeKart")
+    quest = port("other-quest", "Other Quest", "0" * 40, "OtherQuest", tags=("recomp",))
+    unowned = port("nobody", "Not Mine", "1" * 40, "NotMine")
+    ROUTES["/apps"] = {"items": [kart, quest, unowned], "isDone": True, "nextCursor": None}
+    release("fake-kart", "v1", PROGRAM)
+    release("other-quest", "v1", PROGRAM, good=False)
+
+    rows = json.loads(decomps("list", "--owned", "--json").stdout)
+    check("ports of the games you have, with their tags",
+          sorted((r["slug"], r["online"], tuple(r["kinds"])) for r in rows),
+          [("fake-kart", True, ("decomp",)), ("other-quest", False, ("recomp",))])
+    check("online only", [r["slug"] for r in json.loads(
+        decomps("list", "--online", "--owned", "--json").stdout)], ["fake-kart"])
+    ok = json.loads(decomps("check", "fake-kart", "--json").stdout)
+    check("your dump is the one it needs", (ok[0]["ok"], ok[0]["dump"]), (True, "US 1.0"))
+    bad = decomps("check", "other-quest", "--json")
+    check("another dump is named as such", (bad.returncode,
+                                            "different version" in json.loads(bad.stdout)[0]["why"]),
+          (1, True))
+
+    r = decomps("download", "other-quest")
+    check("a build that isn't the one the catalog checked is refused",
+          (r.returncode, "thrown away" in r.stderr), (1, True))
+    check("and nothing of it is left", os.listdir(os.path.join(GAMES, "PC Ports", "OtherQuest",
+                                                               "v1")), [])
+    r = decomps("download", "fake-kart")
+    stored = os.path.join(GAMES, "PC Ports", "FakeKart", "v1", "fake-kart-v1.tar.gz")
+    check("downloaded to the NAS", (r.returncode, os.path.isfile(stored)), (0, True))
+    meta = json.load(open(os.path.join(GAMES, "PC Ports", "FakeKart", "port.json")))
+    check("with what it is", (meta["slug"], meta["online"], meta["versions"][0]["version"]),
+          ("fake-kart", True, "v1"))
+
+    r = decomps("install", "fake-kart")
+    inst = os.path.join(ROOT, "data", "cachy-console", "ports", "FakeKart")
+    check("installed here", (r.returncode, os.access(os.path.join(inst, "game"), os.X_OK)),
+          (0, True))
+    check("your game file where the port reads it",
+          open(os.path.join(inst, "baserom.z64"), "rb").read() == ROM, True)
+    check("and the files the catalog adds", os.path.isfile(os.path.join(inst, "portable.txt")),
+          True)
+    r = decomps("install", "other-quest")
+    check("a port is never set up with the wrong dump", r.returncode, 1)
+
+    r = decomps("play", "fake-kart")
+    if r.returncode:
+        print(r.stdout, r.stderr)
+    check("it plays", (r.returncode, os.path.isfile(os.path.join(ROOT, "played"))), (0, True))
+
+    # A save the port wrote, then a new version: the save comes along.
+    with open(os.path.join(inst, "save.dat"), "w") as fh:
+        fh.write("my progress")
+    release("fake-kart", "v2", PROGRAM + b"# v2\n")
+    decomps("download", "fake-kart")
+    r = decomps("install", "fake-kart")
+    check("updated", (r.returncode, b"# v2" in open(os.path.join(inst, "game"), "rb").read()),
+          (0, True))
+    check("the save came along", open(os.path.join(inst, "save.dat")).read(), "my progress")
+    check("the version before is kept until the new one has run",
+          os.path.isfile(os.path.join(inst + ".previous", "save.dat")), True)
+    check("two versions kept on the NAS", sorted(
+        d for d in os.listdir(os.path.join(GAMES, "PC Ports", "FakeKart")) if d != "port.json"),
+        ["v1", "v2"])
+
+    r = decomps("uninstall", "fake-kart")
+    kept = os.path.join(ROOT, "state", "cachy-console", "decomps", "kept")
+    saved = [os.path.join(d, f) for d, _s, fs in os.walk(kept) for f in fs]
+    check("removed, its save kept", (r.returncode, os.path.exists(inst),
+                                     [open(p).read() for p in saved if p.endswith("save.dat")]),
+          (0, False, ["my progress"]))
+    check("its own files are not taken for saves",
+          [os.path.basename(p) for p in saved if not p.endswith("save.dat")], [])
+
+    env = {"DECOMPS_AUTO_DOWNLOAD": "off"}
+    with open(FAKE_GAMES, "a") as fh:
+        fh.write(f"_c = config\ndef config():\n    return {{**_c(), **{env!r}}}\n")
+    r = decomps("sync")
+    check("automatic downloads can be turned off", (r.returncode, "off" in r.stdout), (0, True))
+
+
+SAVES = os.path.join(NAS, "saves")
+SAVE_PROGRAM = (b"#!/bin/sh\nmkdir -p \"$XDG_DATA_HOME/SaveKart\" saves\n"
+                b"printf x >> \"$XDG_DATA_HOME/SaveKart/slot1.sav\"\n"
+                b"printf y >> saves/a.sav\necho '{}' > general.json\nexit 0\n")
+
+
+def real(*args):
+    """The expansion with the real Game Library, in the throwaway home."""
+    return run([DECOMPS, *args], CACHY_DECOMPS_API=URL,
+               CACHY_GAMES_TOOL=os.path.join(REPO, "bin", "cachy-console-games"),
+               CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="", CACHY_DECOMPS_TOOL="")
+
+
+def test_port_saves():
+    print("a port's saves go to the NAS like every other game's")
+    os.makedirs(os.path.join(ROOT, "config", "cachy-console"), exist_ok=True)
+    with open(os.path.join(ROOT, "config", "cachy-console", "config"), "w") as fh:
+        fh.write(f"GAMES_LIBRARY={GAMES}\nGAMES_SAVES={SAVES}\nEMUDECK=off\n")
+    os.makedirs(SAVES, exist_ok=True)
+    state_dir = os.path.join(ROOT, "state", "cachy-console", "games")
+    os.makedirs(state_dir, exist_ok=True)
+    with open(os.path.join(state_dir, "library.json"), "w") as fh:
+        json.dump({"games": [{"id": "k1", "system": "n64", "title": "Fake Kart",
+                              "stem": "Fake Kart (USA)", "root": GAMES,
+                              "rel": "n64/Fake Kart (USA).z64", "folder": False,
+                              "files": [], "launch": "Fake Kart (USA).z64",
+                              "size": len(ROM)}]}, fh)
+    kart = port("save-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "SaveKart")
+    kart["launcher"]["saves"] = {"locations": [{"root": "data", "path": "SaveKart/*.sav"}]}
+    plain = port("plain-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "PlainKart")
+    ROUTES["/apps"] = {"items": [kart, plain], "isDone": True, "nextCursor": None}
+    release("save-kart", "v1", SAVE_PROGRAM)
+    release("plain-kart", "v1", SAVE_PROGRAM)
+    r = real("install", "save-kart")
+    check("installed with the real library", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+        return
+    nas_dir = os.path.join(SAVES, "n64", "SaveKart")
+    nas_file = os.path.join(nas_dir, "Alex", "port", "data-SaveKart", "slot1.sav")
+    local = os.path.join(ROOT, "data", "SaveKart", "slot1.sav")
+
+    r = real("play", "save-kart", "--player", "Alex")
+    check("played", r.returncode, 0)
+    check("the save is on the NAS, in Alex's folder for the port",
+          open(nas_file).read() if os.path.isfile(nas_file) else None, "x")
+    rec = json.load(open(os.path.join(nas_dir, "Alex", "save.json")))
+    check("with a version, like every save", (rec["version"], rec["emulator"]), (1, "port"))
+    check("only where the catalog says saves are (not its settings)",
+          rec["files"], ["data-SaveKart/slot1.sav"])
+
+    # Another device played on: the NAS is newer, so its save comes in first.
+    with open(nas_file, "w") as fh:
+        fh.write("OTHER")
+    rec.update(version=2, base=1, hash="other")
+    with open(os.path.join(nas_dir, "Alex", "save.json"), "w") as fh:
+        json.dump(rec, fh)
+    real("play", "save-kart", "--player", "Alex")
+    check("a newer save from another device is played on", open(nas_file).read(), "OTHERx")
+
+    real("play", "save-kart", "--player", "Bea")
+    bea = os.path.join(nas_dir, "Bea", "port", "data-SaveKart", "slot1.sav")
+    check("another player starts their own save", open(bea).read() if os.path.isfile(bea)
+          else None, "x")
+    check("and Alex's is untouched", open(nas_file).read(), "OTHERx")
+
+    # The NAS refuses writes: the save waits on this PC, then goes.
+    os.chmod(os.path.join(nas_dir, "Alex", "port", "data-SaveKart"), 0o500)
+    try:
+        r = real("play", "save-kart", "--player", "Alex")
+        check("a save that can't reach the NAS waits", ("until the NAS answers" in r.stderr,
+                                                        open(nas_file).read()),
+              (True, "OTHERx"))
+    finally:
+        os.chmod(os.path.join(nas_dir, "Alex", "port", "data-SaveKart"), 0o755)
+    check("Alex's save is back on this PC for the next go", open(local).read(), "OTHERxx")
+    r = real("push-pending")
+    check("and is sent once the NAS answers", (r.returncode, open(nas_file).read()),
+          (0, "OTHERxx"))
+    hist = os.path.join(nas_dir, "Alex", "history")
+    check("what it replaced is in the history", os.path.isdir(hist), True)
+
+    real("install", "plain-kart")
+    real("play", "plain-kart", "--player", "Alex")
+    plain_rec = json.load(open(os.path.join(SAVES, "n64", "PlainKart", "Alex", "save.json")))
+    check("a port the catalog says nothing about: what it made in its folder, "
+          "not its settings", plain_rec["files"], ["app/saves/a.sav"])
+
+
+for test in (test_add_from_checkout, test_add_from_github, test_decomps, test_port_saves):
+    try:
+        test()
+    except Exception as exc:  # noqa: BLE001
+        import traceback
+        traceback.print_exc()
+        FAILURES.append(f"{test.__name__}: {exc}")
+
+server.shutdown()
+shutil.rmtree(ROOT, ignore_errors=True)
+if FAILURES:
+    print(f"\n{len(FAILURES)} failure(s):")
+    for f in FAILURES:
+        print("  -", f)
+    sys.exit(1)
+print("\nAll expansion tests passed.")

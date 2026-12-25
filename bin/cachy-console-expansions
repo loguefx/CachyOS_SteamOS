@@ -1,0 +1,288 @@
+#!/usr/bin/env python3
+"""Cachy Console expansions: optional parts downloaded on top of the app.
+
+  cachy-console-expansions list [--json]      what there is, and what is in
+  cachy-console-expansions add NAME           download and set one up
+  cachy-console-expansions update [NAME]      fetch the copy that matches this app
+  cachy-console-expansions remove NAME        take one out (its downloads stay)
+  cachy-console-expansions installed NAME     exit 0 when it is in
+
+An expansion lives in the repository under expansions/<name>/ with an
+expansion.json naming its programs and user units. It is copied from the
+source folder this app was installed from when there is one (a checkout, or
+install.sh's home install), else downloaded from GitHub at the same commit or
+release as the app, so the two always match. It goes into
+~/.local/share/cachy-console/expansions/<name>/ for every kind of install,
+package included, and its programs are linked into ~/.local/bin.
+"""
+
+import io
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tarfile
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+DATA = os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+EXP_DIR = os.environ.get("CACHY_EXPANSIONS_DIR") or os.path.join(DATA, NAME, "expansions")
+BIN_DIR = os.environ.get("XDG_BIN_HOME") or os.path.join(HOME, ".local", "bin")
+UNIT_DIR = os.path.join(DATA, "systemd", "user")
+REPO = "loguefx/CachyOS_SteamOS"
+ARCHIVE = "https://codeload.github.com/" + REPO + "/tar.gz/{ref}"
+SELF = os.path.realpath(sys.argv[0] if sys.argv and sys.argv[0] else __file__)
+
+# Every expansion there is. Text for the installer, Settings and the TV.
+KNOWN = {
+    "decomps": {
+        "title": "Decomps & PC ports",
+        "about": ("Native PC versions of console games (decompilations, recompilations "
+                  "and ports), matched to the games on your NAS, kept up to date and "
+                  "started from the Game Library. Works with Quiver Launcher's catalog. "
+                  "You bring the games: no game files are ever downloaded."),
+    },
+}
+
+
+def say(*parts):
+    print(*parts, flush=True)
+
+
+def warn(msg):
+    print(f"cachy-console-expansions: {msg}", file=sys.stderr, flush=True)
+
+
+def app_version():
+    """The app's version and the git ref to fetch expansions at."""
+    root = os.path.dirname(os.path.dirname(SELF))
+    ver = ""
+    try:
+        with open(os.path.join(root, "VERSION")) as fh:
+            ver = fh.read().strip()
+        r = subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True,
+                           text=True)
+        if r.returncode == 0:
+            return ver, r.stdout.strip()
+    except OSError:
+        pass
+    libs = ([os.environ["CACHY_CONSOLE_LIB"]] if os.environ.get("CACHY_CONSOLE_LIB")
+            else ["/usr/lib/cachy-console"] if SELF.startswith("/usr/")
+            else [os.path.join(HOME, ".local", "lib", NAME)])
+    for d in libs:
+        try:
+            with open(os.path.join(d, "version")) as fh:
+                ver = fh.read().strip()
+            break
+        except OSError:
+            continue
+    m = re.search(r"\+r\d+\.([0-9a-f]{7,40})", ver)
+    if m:
+        return ver, m.group(1)
+    m = re.match(r"(\d+\.\d+\.\d+)", ver)
+    return ver, ("v" + m.group(1)) if m else "main"
+
+
+def source_folder():
+    """The folder this app was installed from, if it is still here."""
+    if os.environ.get("CACHY_EXPANSIONS_FROM"):
+        return os.environ["CACHY_EXPANSIONS_FROM"]
+    root = os.path.dirname(os.path.dirname(SELF))
+    if os.path.isdir(os.path.join(root, "expansions")):
+        return root
+    lib = os.environ.get("CACHY_CONSOLE_LIB") or os.path.join(HOME, ".local", "lib", NAME)
+    try:
+        with open(os.path.join(lib, "source")) as fh:
+            src = fh.read().strip()
+    except OSError:
+        return ""
+    return src if os.path.isdir(os.path.join(src, "expansions")) else ""
+
+
+def read_json(path, default=None):
+    try:
+        with open(path) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def installed(name):
+    return read_json(os.path.join(EXP_DIR, name, "installed.json"))
+
+
+def manifest(folder):
+    data = read_json(os.path.join(folder, "expansion.json"))
+    if not isinstance(data, dict):
+        raise OSError(f"{folder} has no expansion.json")
+    return data
+
+
+def _safe_members(tar, prefix):
+    for m in tar.getmembers():
+        name = m.name.split("/", 1)[1] if "/" in m.name else ""
+        if not name.startswith(prefix):
+            continue
+        rel = name[len(prefix):]
+        if not rel or rel.startswith("/") or ".." in rel.split("/"):
+            continue
+        if not (m.isfile() or m.isdir()):
+            continue
+        m.name = rel
+        yield m
+
+
+def download(name, ref, into):
+    """GitHub's archive of the repository at ref; only expansions/<name>/ is kept."""
+    url = os.environ.get("CACHY_EXPANSIONS_URL", ARCHIVE).format(ref=ref)
+    req = urllib.request.Request(url, headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            data = resp.read()
+    except urllib.error.HTTPError as e:
+        raise OSError(f"GitHub answered {e.code} for {ref}") from e
+    except (urllib.error.URLError, OSError) as e:
+        raise OSError(f"could not reach GitHub: {getattr(e, 'reason', e)}") from e
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as tar:
+        members = list(_safe_members(tar, f"expansions/{name}/"))
+        if not members:
+            raise OSError(f"this version of {NAME} has no {name} expansion")
+        tar.extractall(into, members=members, filter="data")
+
+
+def systemctl(*args):
+    if os.environ.get("CACHY_EXPANSIONS_NO_SYSTEMD"):
+        return
+    subprocess.run(["systemctl", "--user", *args], stdout=subprocess.DEVNULL,
+                   stderr=subprocess.DEVNULL)
+
+
+def add(name, quiet=False):
+    if name not in KNOWN:
+        warn(f"there is no expansion called {name}")
+        return 2
+    ver, ref = app_version()
+    os.makedirs(EXP_DIR, exist_ok=True)
+    tmp = tempfile.mkdtemp(prefix=f".{name}-", dir=EXP_DIR)
+    try:
+        src = source_folder()
+        if src and os.path.isdir(os.path.join(src, "expansions", name)):
+            shutil.copytree(os.path.join(src, "expansions", name), tmp, dirs_exist_ok=True)
+            origin = src
+        else:
+            download(name, ref, tmp)
+            origin = f"github:{ref}"
+        info = manifest(tmp)
+        for prog in info.get("programs", []):
+            os.chmod(os.path.join(tmp, prog), 0o755)
+        with open(os.path.join(tmp, "installed.json"), "w") as fh:
+            json.dump({"name": name, "version": info.get("version", ""), "app": ver,
+                       "from": origin, "at": int(time.time())}, fh, indent=1)
+        dest = os.path.join(EXP_DIR, name)
+        old = installed(name)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest + ".old", ignore_errors=True)
+            os.replace(dest, dest + ".old")
+        os.replace(tmp, dest)
+        shutil.rmtree(dest + ".old", ignore_errors=True)
+    except (OSError, tarfile.TarError) as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        warn(f"could not get the {name} expansion: {e}")
+        return 1
+    os.makedirs(BIN_DIR, exist_ok=True)
+    for prog in info.get("programs", []):
+        link = os.path.join(BIN_DIR, os.path.basename(prog))
+        if os.path.islink(link) or not os.path.exists(link):
+            if os.path.lexists(link):
+                os.unlink(link)
+            os.symlink(os.path.join(dest, prog), link)
+    units = info.get("units", [])
+    if units:
+        os.makedirs(UNIT_DIR, exist_ok=True)
+        for unit in units:
+            with open(os.path.join(dest, unit)) as fh:
+                text = fh.read().replace("%h/.local/bin", BIN_DIR)
+            with open(os.path.join(UNIT_DIR, os.path.basename(unit)), "w") as fh:
+                fh.write(text)
+        systemctl("daemon-reload")
+        for unit in info.get("enable", []):
+            systemctl("enable", "--now", unit)
+    for step in info.get("after_add", []):
+        subprocess.run([os.path.join(dest, step[0]), *step[1:]])
+    if not quiet:
+        title = KNOWN[name]["title"]
+        say(f"{title} {'updated' if old else 'added'} ({info.get('version', '')}).")
+    return 0
+
+
+def remove(name):
+    if not installed(name):
+        say(f"The {name} expansion is not in.")
+        return 0
+    dest = os.path.join(EXP_DIR, name)
+    info = read_json(os.path.join(dest, "expansion.json"), {})
+    for unit in info.get("enable", []):
+        systemctl("disable", "--now", unit)
+    for unit in info.get("units", []):
+        try:
+            os.unlink(os.path.join(UNIT_DIR, os.path.basename(unit)))
+        except OSError:
+            pass
+    if info.get("units"):
+        systemctl("daemon-reload")
+    for prog in info.get("programs", []):
+        link = os.path.join(BIN_DIR, os.path.basename(prog))
+        if os.path.islink(link) and os.readlink(link).startswith(dest):
+            os.unlink(link)
+    shutil.rmtree(dest, ignore_errors=True)
+    say(f"{KNOWN.get(name, {}).get('title', name)} removed. What it downloaded stays "
+        "where it is.")
+    return 0
+
+
+def listing():
+    out = []
+    for name, meta in KNOWN.items():
+        have = installed(name)
+        out.append({"name": name, "title": meta["title"], "about": meta["about"],
+                    "installed": bool(have), "version": (have or {}).get("version", ""),
+                    "app": (have or {}).get("app", "")})
+    return out
+
+
+def main(argv):
+    cmd = argv[0] if argv else "list"
+    args = argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__)
+        return 0
+    if cmd == "list":
+        items = listing()
+        if "--json" in args:
+            print(json.dumps(items))
+            return 0
+        for e in items:
+            mark = f"in ({e['version']})" if e["installed"] else "not in"
+            say(f"{e['name']:10} {e['title']} - {mark}")
+        return 0
+    if cmd == "installed":
+        return 0 if args and installed(args[0]) else 1
+    if cmd == "add" and args:
+        return add(args[0])
+    if cmd == "update":
+        names = args or [e["name"] for e in listing() if e["installed"]]
+        return max([add(n) for n in names] or [0])
+    if cmd == "remove" and args:
+        return remove(args[0])
+    print(__doc__, file=sys.stderr)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

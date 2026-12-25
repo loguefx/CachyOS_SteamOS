@@ -1,0 +1,9 @@
+[Unit]
+Description=Cachy Console decomps: fetch new port releases for games on the NAS
+After=network-online.target
+
+[Service]
+Type=oneshot
+Nice=10
+IOSchedulingClass=idle
+ExecStart=%h/.local/bin/cachy-console-decomps sync --quiet

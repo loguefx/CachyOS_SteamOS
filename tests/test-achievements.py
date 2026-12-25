@@ -354,6 +354,99 @@ def test_library_counts():
     check("lists kept, not asked again straight away", len(asked), n)
 
 
+FAKE_RETROARCH = r"""#!/usr/bin/env python3
+# Stands in for RetroArch: signs in when the password is right, writes its
+# settings (the token, the password gone) when told QUIT on its command port.
+import re, socket, sys, time
+cfg = next(x.split("=", 1)[1] for x in sys.argv if x.startswith("--config="))
+text = open(cfg).read()
+pw = re.search(r'cheevos_password = "([^"]*)"', text).group(1)
+port = int(re.search(r'network_cmd_port = "(\d+)"', text).group(1))
+s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+s.bind(("127.0.0.1", port))
+print("[RCHEEVOS] logged in successfully" if pw == "goodpass" else
+      "[RCHEEVOS] RetroAchievements login failed: Invalid User/Password combination.",
+      flush=True)
+s.settimeout(30)
+if s.recv(64) == b"QUIT" and pw == "goodpass":
+    open(cfg, "w").write(text.replace('cheevos_password = "goodpass"', 'cheevos_password = ""')
+                         .replace('cheevos_token = ""', 'cheevos_token = "tok-fresh"'))
+"""
+
+
+def test_signin():
+    print("signing the emulators in: RetroArch does it, the password is kept nowhere")
+    rom = a.tiny_gb_rom()
+    check("the sign-in ROM: 32 KiB, a correct header checksum",
+          (len(rom), (-sum(b + 1 for b in rom[0x134:0x14d])) & 0xFF), (32768, rom[0x14d]))
+    check("  and no Nintendo logo in it", rom[0x104:0x134], bytes(48))
+    try:
+        a._ra_value('pa"ss')
+        check("a password with a quote mark is refused", False, True)
+    except a.RAError:
+        check("a password with a quote mark is refused", True, True)
+    tools = os.path.join(TMP, "fake-ra")
+    cores = os.path.join(tools, "cores")
+    os.makedirs(cores, exist_ok=True)
+    exe = os.path.join(tools, "retroarch")
+    write(exe, FAKE_RETROARCH)
+    os.chmod(exe, 0o755)
+    command = ([sys.executable, exe], cores, os.path.join(tools, "cache"))
+    try:
+        a.signin_retroarch("Player1", "goodpass", command=command)
+        check("no Game Boy core: said, not tried", False, True)
+    except a.RAError as exc:
+        check("no Game Boy core: said, not tried", "core" in str(exc), True)
+    write(os.path.join(cores, a.SIGNIN_CORE), "")
+    try:
+        a.signin_retroarch("Player1", "wrong", command=command, timeout=20)
+        check("a wrong password: RetroAchievements' words", False, True)
+    except a.RAError as exc:
+        check("a wrong password: RetroAchievements' words", "Invalid User/Password" in str(exc),
+              True)
+    emulators(signed_in=False)
+    out = a.signin_emulators("Player1", "goodpass", command=command)
+    cfg = read(a.RETROARCH_CFG)
+    check("RetroArch keeps the sign-in it got, not the password",
+          ('cheevos_token = "tok-fresh"' in cfg, "goodpass" in cfg,
+           'cheevos_username = "Player1"' in cfg, 'cheevos_enable = "true"' in cfg),
+          (True, False, True, True))
+    check("  the others get it too", (out.get("dolphin"), out.get("pcsx2")),
+          ("signed in", "signed in"))
+    check("  Dolphin's token", "ApiToken = tok-fresh" in read(a.DOLPHIN_INI), True)
+    check("  the sign-in's own folder is gone", os.listdir(os.path.join(tools, "cache")), [])
+    leftovers = []
+    for root, _dirs, files in os.walk(TMP):
+        for f in files:
+            try:
+                if "goodpass" in read(os.path.join(root, f)) and f != "retroarch":
+                    leftovers.append(f)
+            except (OSError, UnicodeDecodeError):
+                pass
+    check("  the password is in no file", leftovers, [])
+
+
+def test_one_watcher():
+    print("popups: one watcher, however the game was started")
+    first = a.watch_lock()
+    check("the first watcher gets the lock", first is not None, True)
+    check("a second one doesn't (no double popups)", a.watch_lock(), None)
+    first.close()
+    again = a.watch_lock()
+    check("free again once the first is done", again is not None, True)
+    again.close()
+    proc = os.path.join(TMP, "proc")
+    for pid, comm in (("10", "bash"), ("22", "pcsx2-qt"), ("31", "kwin_wayland")):
+        write(os.path.join(proc, pid, "comm"), comm + "\n")
+    check("an emulator that earns achievements is found", a.emulator_running(proc), 22)
+    os.remove(os.path.join(proc, "22", "comm"))
+    check("none open: none", a.emulator_running(proc), None)
+    write(os.path.join(a.CONFIG_HOME, a.NAME, "config"), "X=1\nRETROACHIEVEMENTS=on\n")
+    check("switched on in Settings", a.achievements_switched_on(), True)
+    write(os.path.join(a.CONFIG_HOME, a.NAME, "config"), "RETROACHIEVEMENTS=off\n")
+    check("switched off", a.achievements_switched_on(), False)
+
+
 def main():
     try:
         test_ini_editing()
@@ -363,6 +456,8 @@ def main():
         test_library_counts()
         test_popup()
         test_settings_save()
+        test_signin()
+        test_one_watcher()
     finally:
         shutil.rmtree(TMP, ignore_errors=True)
     if FAILS:
