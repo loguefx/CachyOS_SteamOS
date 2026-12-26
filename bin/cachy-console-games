@@ -12647,6 +12647,21 @@ PORT_FILTERS = ((None, "Every port"), ("online-coop", "Online co-op"),
 ONLINE_COOP_TAGS = ("online co-op", "online coop", "online cooperative")
 
 
+# The catalog's console names that aren't Game Library systems, for its tiles.
+CATALOG_CONSOLES = {
+    "pc": "PC", "x360": "Xbox 360", "ps1": "PlayStation", "og xbox": "Xbox",
+    "arcade": "Arcade", "ps4": "PlayStation 4", "ps5": "PlayStation 5", "mobile": "Mobile",
+    "gcn": "GameCube", "3ds": "Nintendo 3DS", "gen": "Genesis / Mega Drive",
+    "switch2": "Nintendo Switch 2", "cdi": "CD-i", "ami": "Amiga", "vita": "PS Vita",
+    "vb": "Virtual Boy", "sms": "Master System", "gg": "Game Gear", "3do": "3DO",
+    "xsx": "Xbox Series X|S", "32x": "32X", "xone": "Xbox One"}
+
+
+def console_name(key):
+    key = key or ""
+    return DISPLAY.get(key) or CATALOG_CONSOLES.get(key) or key.upper()
+
+
 def port_has(r, mode):
     """online-coop: the catalog says online co-op; online: any online play
     (co-op or versus); couch: co-op or versus on this PC."""
@@ -16433,9 +16448,8 @@ def ui_classes():
                 f"{len(rest)} port{'s' if len(rest) != 1 else ''}",
                 "put your own copy of the game on the NAS to set one up"], "eden")
             for i, grp in enumerate(groups):
-                self.card_section(grp["title"] or "", DISPLAY.get(grp["rows"][0].get("console"),
-                                                                 grp["rows"][0].get("console")
-                                                                 or ""), "eden", first=i == 0)
+                self.card_section(grp["title"] or "", console_name(grp["rows"][0].get("console")),
+                                  "eden", first=i == 0)
                 for r in grp["rows"]:
                     self.card_tile(r.get("project") or r.get("name"), port_tile_facts(r),
                                    "No game", "off", lambda r=r: self.message(

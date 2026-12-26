@@ -14,6 +14,7 @@ import json
 import os
 import shutil
 import subprocess
+import types
 import sys
 import tarfile
 import tempfile
@@ -322,6 +323,83 @@ def test_decomps():
         fh.write(f"_c = config\ndef config():\n    return {{**_c(), **{env!r}}}\n")
     r = decomps("sync")
     check("updates can be turned off", (r.returncode, "off" in r.stdout), (0, True))
+
+
+def test_torch_port_rom():
+    print("A Torch port (Mario Kart 64 PC Ultimate): your ROM beside it, its question answered")
+    d = load_decomps()
+    work = os.path.join(ROOT, "torch")
+    port = os.path.join(work, "port")
+    os.makedirs(port, exist_ok=True)
+    d.HASHES = os.path.join(work, "hashes.json")
+    z64 = b"\x80\x37\x12\x40" + bytes(range(256)) * 64
+    v64 = d.n64_fixed(z64, "v64")             # the same game, every two bytes swapped
+    sha = hashlib.sha1(z64).hexdigest()
+    with open(os.path.join(port, "config.yml"), "w") as fh:
+        fh.write(f"{sha}:\n  name: Kart [US]\n  config:\n    output:\n      binary: kart.o2r\n"
+                 f"      headers: include\n{'0' * 40}:\n  name: Kart [JP]\n  config:\n"
+                 "    output:\n      binary: kart-jp.o2r\n")
+    check("the ROMs it takes and what each makes", d.torch_roms(port),
+          {sha: "kart.o2r", "0" * 40: "kart-jp.o2r"})
+    check("not a Torch port: nothing", d.torch_roms(work), {})
+    nas = os.path.join(work, "nas")
+    os.makedirs(nas)
+    with open(os.path.join(nas, "Kart (USA).v64"), "wb") as fh:
+        fh.write(v64)
+    game = {"root": nas, "rel": "Kart (USA).v64", "id": "k", "title": "Kart", "system": "n64"}
+    other = {"root": nas, "rel": "Other.v64", "id": "o", "title": "Other", "system": "n64"}
+    with open(os.path.join(nas, "Other.v64"), "wb") as fh:
+        fh.write(d.n64_fixed(b"\x80\x37\x12\x40" + b"\1" * 1024, "v64"))
+    dest = d.place_torch_rom(port, [other, game], log=lambda m: None)
+    check("your ROM beside the program, put in order and checked",
+          (os.path.basename(dest), open(dest, "rb").read() == z64,
+           open(os.path.join(nas, "Kart (USA).v64"), "rb").read() == v64),
+          ("Kart (USA).z64", True, True))
+    check("again: the same one, not copied twice",
+          d.place_torch_rom(port, [game], log=lambda m: None), dest)
+    check("no other game is taken for it", d.place_torch_rom(port, [other], log=lambda m: None)
+          if not os.remove(dest) else None, "")
+    with open(os.path.join(port, "kart.o2r"), "w") as fh:
+        fh.write("made")
+    check("once its game data is made: nothing more",
+          (d.torch_data_made(port), d.place_torch_rom(port, [game], log=lambda m: None)),
+          (True, ""))
+    rec = {"folder": port, "files": {"config.yml": [1, 1]}, "saves": {}, "slug": "kart"}
+    keys = ["app/kart.o2r", "app/Kart (USA).z64", "app/instance-locks/a", "app/save/kart.sav"]
+    check("the ROM and the data made from it are never saves",
+          sorted(d.save_keys(keys, d.save_places(rec), rec)), ["app/save/kart.sav"])
+
+    os.remove(os.path.join(port, "kart.o2r"))
+    pressed = []
+
+    class Menu:
+        @staticmethod
+        def console_display():
+            return ":9"
+
+        @staticmethod
+        def press_key(display, key):
+            pressed.append((display, key))
+            if len(pressed) == 2:            # the port makes its data after the second Yes
+                with open(os.path.join(port, "kart.o2r"), "w") as fh:
+                    fh.write("made")
+
+    class Proc:
+        @staticmethod
+        def poll():
+            return None
+    real = d.time.sleep
+    d.time.sleep = lambda s: real(0.01)
+    try:
+        t = d.answer_first_start(port, Proc, types.SimpleNamespace(gamemenu=Menu),
+                                 log=lambda m: None)
+        t.join(5)
+    finally:
+        d.time.sleep = real
+    check("its question answered Yes until the data is there, then left alone",
+          pressed, [(":9", "Return"), (":9", "Return")])
+    check("not when the data is already there",
+          d.answer_first_start(port, Proc, types.SimpleNamespace(gamemenu=Menu)), None)
 
 
 def load_decomps():
@@ -1178,7 +1256,7 @@ def games_hooks(what, between=None):
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
              test_builds_and_unpacking, test_port_saves, test_port_mods,
              test_port_gamebanana, test_port_mods_safety, test_port_wrong_version,
-             test_packed_discs):
+             test_packed_discs, test_torch_port_rom):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

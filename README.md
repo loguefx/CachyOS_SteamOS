@@ -33,7 +33,19 @@ The in-game menu works in console mode with every emulator. Save and load
 state follow the slot picked in the emulator (Dolphin, PrimeHack, PCSX2,
 DuckStation, PPSSPP and RetroArch), and Azahar's quick save. Change controls opens the
 emulator's own controller-friendly menu where it has one (PCSX2, DuckStation,
-PPSSPP, RetroArch).
+PPSSPP, RetroArch). melonDS gets save and load state too (its slot 1).
+
+PC ports get the menu as well. Ports with their own settings menu (Ship of
+Harkinian, 2 Ship 2 Harkinian, Starship, Mario Kart 64 PC Ultimate and the
+other Harbour Masters-based ports) have **Port settings**: it opens that menu
+(F1) over the game, where their randomizer, online and enhancement options
+are, all usable with the controller.
+
+**Graphics** (Dolphin and PrimeHack) sets the game's resolution (native up to
+6×, 4K) and widescreen hack, for that game only. They are kept in Dolphin's
+own per-game settings, so Dolphin's other settings stay as they are, and
+"Dolphin's setting" puts one back to Dolphin's own. **Done** closes the game
+and brings it back at the same spot with them, as Change controls does.
 
 **Achievements** (with RetroAchievements on in Settings) lists the game's
 achievements over the paused game, unlocked first, with how many you have and
@@ -288,7 +300,13 @@ later in **Cachy Console → Expansions**:
   is (the Europe version, revision 1, an encrypted 3DS copy…) and which
   other port takes it. An N64 ROM in another byte order (.v64, .n64) is
   still the right game: the port gets a copy put in order, and the file on
-  your NAS stays as it is. The same goes for GameCube and Wii discs packed
+  your NAS stays as it is. Ports that make their game data from your ROM on
+  their first start (Mario Kart 64 PC Ultimate, Spaghetti Kart and the other
+  Harbour Masters-based ports with a `config.yml`) get your ROM, checked,
+  beside their program, and their one question on that first start
+  ("Generate one now?") is answered for you, so it never asks you for a
+  file. A port set up before this gets your ROM the next time it starts. The
+  ROM and the game data made from it are never synced as saves. The same goes for GameCube and Wii discs packed
   as RVZ, WIA, GCZ, WBFS or CISO: when a port wants the whole disc (.iso),
   Dolphin's own tool makes it on this PC, it is checked against what the port
   needs before the port uses it, and the packed file on the NAS stays as it

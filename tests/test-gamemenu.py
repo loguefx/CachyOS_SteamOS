@@ -91,8 +91,8 @@ def test_bindings():
     path = write(os.path.join(ROOT, "dolphin", "Hotkeys.ini"), DOLPHIN)
     got = gm.bind("dolphin", {"dolphin": path})
     text = read(path)
-    check("Dolphin: save, load, quit, and its controls", got,
-          {"save", "load", "quit", "controls"})
+    check("Dolphin: save, load, quit, its controls and graphics", got,
+          {"save", "load", "quit", "controls", "graphics"})
     check("the hidden spot for a controls change on Scroll Lock (slot 10)",
           "Save State/Save State Slot 10 = `XInput2/0/Virtual core pointer:Scroll_Lock`"
           in text, True)
@@ -698,7 +698,7 @@ def test_resume_and_extras():
     check("PrimeHack: Dolphin's keys in its own Hotkeys.ini",
           (gm.bind("primehack", {"primehack": ph}),
            "Save State/Save State Slot 10 = `XInput2/0/Virtual core pointer:Scroll_Lock`"
-           in read(ph)), ({"save", "load", "quit", "controls"}, True))
+           in read(ph)), ({"save", "load", "quit", "controls", "graphics"}, True))
     check("and its state keys are Dolphin's", gm.EMU_KEYS["primehack"], gm.DOLPHIN_KEYS)
     write(os.path.join(ROOT, "primehack", "WiimoteNew.ini"), WIIMOTE)
     check("PrimeHack's controls are Dolphin's, in its folder",
@@ -743,9 +743,41 @@ def test_resume_and_extras():
         gm._load = real_load
 
 
+def test_ports_graphics_melonds():
+    print("A port's menu, Dolphin's graphics, melonDS's states")
+    check("a port with its own settings menu: Port settings",
+          [a for a, _l in gm.items({"portmenu"})], ["resume", "screenshot", "portmenu", "quit"])
+    check("key combinations: modifiers held, then the key",
+          (gm.key_combo("Shift+F1"), gm.key_combo("F1"), gm.key_combo("ctrl+alt+Delete"),
+           gm.key_combo("plus")), (["Shift_L", "F1"], ["F1"],
+                                   ["Control_L", "Alt_L", "Delete"], ["plus"]))
+    check("melonDS: save and load state, by its own menu's shortcuts",
+          (gm.bind("melonds"), gm.EMU_KEYS["melonds"]),
+          ({"save", "load"}, {"save": "Shift+F1", "load": "F1"}))
+    ini = os.path.join(ROOT, "GameSettings", "GZLE01.ini")
+    write(ini, "[Core]\nCPUThread = True\n\n[Video_Settings]\nSafeTextureCacheColorSamples = 0\n")
+    check("nothing set for the game yet", gm.read_graphics(ini), {"res": None, "wide": None})
+    g = gm.next_graphics({"res": None, "wide": None}, "res")
+    g = gm.next_graphics(gm.next_graphics(g, "res"), "wide")
+    check("Ⓐ steps through the choices", g, {"res": 2, "wide": True})
+    check("Dolphin's own setting comes round again",
+          gm.next_graphics({"res": 6}, "res")["res"], None)
+    check("shown in words", [label for _a, label in gm.graphics_entries(g)][:2],
+          ["Resolution: 2× (720p)", "Widescreen hack: On"])
+    gm.write_graphics(ini, 2, True)
+    text = read(ini)
+    check("kept in the game's own settings, its other lines untouched",
+          ("CPUThread = True" in text, "SafeTextureCacheColorSamples = 0" in text,
+           gm.read_graphics(ini)), (True, True, {"res": 2, "wide": True}))
+    gm.write_graphics(ini, None, False)
+    check("back to Dolphin's own: the line goes", ("InternalResolution" in read(ini),
+                                                   gm.read_graphics(ini)),
+          (False, {"res": None, "wide": False}))
+
+
 for test in (test_bindings, test_controls, test_controls_presses, test_restart,
              test_hold_and_nav, test_pause_and_quit, test_screenshot_place, test_wanted,
-             test_resume_and_extras):
+             test_resume_and_extras, test_ports_graphics_melonds):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

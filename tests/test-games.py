@@ -4286,6 +4286,8 @@ def test_mods_need_the_game():
 
 def test_port_mods_and_setup():
     print("PC ports: mods grouped, emulator mods off by default, every port set up at once")
+    check("catalog consoles in words", [g.console_name(x) for x in ("ps4", "n64", "x360", "zz")],
+          ["PlayStation 4", g.DISPLAY.get("n64"), "Xbox 360", "ZZ"])
     real_env = os.environ.pop("CACHY_EMULATOR_MODS", None)
     g._EMU_MODS["at"] = -1e9
     gc = {"id": "gc-x", "system": "gc", "title": "X"}

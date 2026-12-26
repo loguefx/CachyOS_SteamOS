@@ -76,7 +76,9 @@ DOLPHIN_HIDDEN_SLOT = 10
 # Azahar: Qt shortcuts. Page Down is its "leave full screen", so load is Scroll
 # Lock there; it has no quit key worth using (Alt+F4), its window is closed.
 AZAHAR_SHORTCUTS = {"save": ("Quick%20Save", "PgUp"), "load": ("Quick%20Load", "ScrollLock")}
-EMU_KEYS = {"dolphin": DOLPHIN_KEYS, "primehack": DOLPHIN_KEYS,
+# melonDS: its own menu's shortcuts for state slot 1 (no hotkey file needed).
+MELONDS_KEYS = {"save": "Shift+F1", "load": "F1"}
+EMU_KEYS = {"dolphin": DOLPHIN_KEYS, "primehack": DOLPHIN_KEYS, "melonds": MELONDS_KEYS,
             "azahar": {"save": "Prior", "load": "Scroll_Lock"}}
 # PCSX2 and DuckStation: "Keyboard/<Qt name>", several bindings per hotkey as
 # repeated lines.
@@ -320,7 +322,7 @@ def bind(emu, files=None):
     """The menu's keys in the emulator's hotkeys; the actions it then takes."""
     files = files or hotkey_files()
     if emu in DOLPHINS:
-        return bind_dolphin(files[emu])
+        return bind_dolphin(files[emu]) | {"graphics"}
     if emu in QT_HOTKEYS:
         return bind_qt(files[emu], QT_HOTKEYS[emu])
     if emu == "ppsspp":
@@ -331,6 +333,8 @@ def bind(emu, files=None):
         return bind_azahar(files["azahar"])
     if emu in ("cemu", "eden"):
         return {"controls"}
+    if emu == "melonds":
+        return {"save", "load"}
     return set()
 
 
@@ -355,6 +359,10 @@ def items(actions):
         out.append(("menu", "Change controls"))
     elif "controls" in actions:
         out.append(("controls", "Change controls"))
+    if "portmenu" in actions:
+        out.append(("portmenu", "Port settings (randomizer, online, more)"))
+    if "graphics" in actions:
+        out.append(("graphics", "Graphics"))
     if "fresh" in actions:
         out.append(("fresh", "Start from your save instead"))
     out.append(("quit", "Quit (your spot is kept)" if "keep" in actions
@@ -1083,19 +1091,33 @@ class PadPress:
 
 # ---- doing it -------------------------------------------------------------------------
 
+MODIFIERS = {"shift": "Shift_L", "ctrl": "Control_L", "alt": "Alt_L"}
+
+
+def key_combo(keysym):
+    """"Shift+F1" -> ["Shift_L", "F1"]: the modifiers held, then the key."""
+    parts = keysym.split("+") if "+" in keysym[:-1] else [keysym]
+    return [MODIFIERS.get(p.lower(), p) for p in parts[:-1]] + [parts[-1]]
+
+
 def press_key(display_name, keysym):
     from Xlib import X, XK, display as xdisplay
     from Xlib.ext import xtest
     d = xdisplay.Display(display_name)
     try:
-        code = d.keysym_to_keycode(XK.string_to_keysym(keysym))
-        if not code:
-            raise OSError(f"no key {keysym} on the display")
-        xtest.fake_input(d, X.KeyPress, code)
-        d.sync()
+        codes = []
+        for name in key_combo(keysym):
+            code = d.keysym_to_keycode(XK.string_to_keysym(name))
+            if not code:
+                raise OSError(f"no key {name} on the display")
+            codes.append(code)
+        for code in codes:
+            xtest.fake_input(d, X.KeyPress, code)
+            d.sync()
         time.sleep(0.12)                 # held long enough for a polled hotkey
-        xtest.fake_input(d, X.KeyRelease, code)
-        d.sync()
+        for code in reversed(codes):
+            xtest.fake_input(d, X.KeyRelease, code)
+            d.sync()
     finally:
         d.close()
 
@@ -1247,6 +1269,71 @@ def fetch_achievements(system, title, rom):
                  if a.get("DateEarned") or a.get("DateEarnedHardcore"))
     rows.sort(key=lambda r: not r[0])          # unlocked first, the game's order kept
     return f"{got} of {len(rows)} unlocked  ·  {points} points", rows
+
+
+# ---- graphics (Dolphin and PrimeHack: per game, back at the same spot) -------------
+# Kept in Dolphin's own per-game settings (GameSettings/<disc id>.ini, section
+# Video_Settings), which Dolphin layers over its global ones; other lines of
+# that file are left as they are.
+RESOLUTIONS = [(1, "Native (480p)"), (2, "2× (720p)"), (3, "3× (1080p)"), (4, "4× (1440p)"),
+               (5, "5× (1800p)"), (6, "6× (4K)")]
+GFX_KEYS = {"res": "InternalResolution", "wide": "wideScreenHack"}
+
+
+def read_graphics(path, defaults=None):
+    """{"res": n or None, "wide": bool or None} from a per-game ini."""
+    got = {"res": None, "wide": None}
+    lines = _read(path).splitlines()
+    where = _section(lines, "Video_Settings")
+    for line in lines[where[0]:where[1]] if where else []:
+        key = _key_of(line)
+        value = line.split("=", 1)[1].strip() if "=" in line else ""
+        if key == GFX_KEYS["res"] and value.isdigit():
+            got["res"] = int(value)
+        elif key == GFX_KEYS["wide"]:
+            got["wide"] = value.lower() == "true"
+    return got
+
+
+def write_graphics(path, res=None, wide=None):
+    """The game's resolution and widescreen hack set (None: Dolphin's own)."""
+    want = {GFX_KEYS["res"]: None if res is None else str(int(res)),
+            GFX_KEYS["wide"]: None if wide is None else ("True" if wide else "False")}
+
+    def change(body):
+        out, done = [], set()
+        for line in body:
+            key = _key_of(line)
+            if key in want:
+                done.add(key)
+                if want[key] is not None:
+                    out.append(f"{key} = {want[key]}")
+                continue
+            out.append(line)
+        out += [f"{k} = {v}" for k, v in want.items() if v is not None and k not in done]
+        return out
+    text = _read(path)
+    new = edit_ini(text, "Video_Settings", change)
+    if new != text:
+        _write(path, new)
+
+
+def graphics_entries(g):
+    res = dict(RESOLUTIONS).get(g.get("res"), "Dolphin's setting")
+    wide = {True: "On", False: "Off"}.get(g.get("wide"), "Dolphin's setting")
+    return [("res", f"Resolution: {res}"), ("wide", f"Widescreen hack: {wide}"),
+            ("apply", "Done: back to this spot with these"), ("resume", "Back to the game")]
+
+
+def next_graphics(g, which):
+    g = dict(g)
+    if which == "res":
+        order = [None] + [n for n, _l in RESOLUTIONS]
+        g["res"] = order[(order.index(g.get("res")) + 1) % len(order)]
+    elif which == "wide":
+        order = [None, True, False]
+        g["wide"] = order[(order.index(g.get("wide")) + 1) % len(order)]
+    return g
 
 
 class Menu:
@@ -1573,6 +1660,7 @@ class GameMenu:
         self.system, self.rom, self.files = system, rom, files
         self.restarting = self.confirming = False
         self.sub = None                 # a screen inside the menu (achievements)
+        self.port_key = ""              # a port's own settings key (F1)
         self.actions = set(actions if actions is not None else bind(emu))
         self.pads = pads or Pads()
         self.menu = menu
@@ -1645,6 +1733,11 @@ class GameMenu:
                 toast = "State loaded"
             elif action == "menu":
                 self.send("menu")
+            elif action == "graphics-apply":
+                toast = self.change_graphics()
+            elif action == "portmenu":
+                time.sleep(0.35)               # the game going again first
+                press_key(self.name, self.port_key)
             elif action == "screenshot":
                 time.sleep(0.35)           # the menu off the screen first
                 screenshot(self.name, self.title)
@@ -1796,6 +1889,53 @@ class GameMenu:
                 self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
         return None
 
+    def graphics_file(self):
+        sid = self.state_id()
+        if not sid:
+            return None
+        return os.path.join(dolphin_dirs(self.emu)[1], "GameSettings", f"{sid}.ini")
+
+    def show_graphics(self, pos=0):
+        """Over the paused game: the game's resolution and widescreen hack."""
+        path = self.graphics_file()
+        if not path:
+            self.sub = None
+            self.closed("resume")
+            return
+        if self.sub != "graphics":
+            self.gfx = read_graphics(path)
+        self.sub = "graphics"
+
+        def draw():
+            self.menu.show(self.title, graphics_entries(self.gfx),
+                           "For this game only. Ⓐ changes; Done closes the game and brings it "
+                           "back at this exact spot with them.")
+            self.menu.move(pos)
+            return False
+        self.menu.GLib.idle_add(draw)
+
+    def change_graphics(self):
+        """Close at the hidden spot, write the game's graphics, start again."""
+        path = self.graphics_file()
+        state = self.hidden_save()
+        if not state or not path:
+            return "Your spot in the game couldn't be kept, so the graphics weren't changed"
+        write_restart(self.pid, {"pending": True})
+        self.restarting = True
+        changed = False
+        try:
+            self.quit()
+            if alive(self.pid):
+                raise OSError("the game didn't close")
+            write_graphics(path, self.gfx.get("res"), self.gfx.get("wide"))
+            changed = True
+        finally:
+            write_restart(self.pid, {"again": True, "state": state, "changed": changed,
+                                     "graphics": True})
+            if self.menu:
+                self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
+        return None
+
     def show_achievements(self):
         """Over the paused game: this game's achievements, fetched fresh (what
         was just unlocked shows)."""
@@ -1853,6 +1993,28 @@ class GameMenu:
                     press = nav.feed(fd, etype, code, value, now)
                     if press is None or self.menu is None:
                         continue
+                    if self.sub == "graphics":
+                        if press in ("up", "down"):
+                            self.menu.GLib.idle_add(
+                                lambda s=(-1 if press == "up" else 1): self.menu.move(s)
+                                and False)
+                        elif press == "a":
+                            got, ev = {}, threading.Event()
+                            self.menu.GLib.idle_add(lambda: (got.update(
+                                a=self.menu.chosen(), pos=self.menu.pos), ev.set()) and False)
+                            ev.wait(2)
+                            which = got.get("a", "resume")
+                            if which in ("res", "wide"):
+                                self.gfx = next_graphics(self.gfx, which)
+                                self.show_graphics(got.get("pos", 0))
+                            else:
+                                self.sub = None
+                                self.closed("graphics-apply" if which == "apply" else "resume")
+                        elif press in ("b", "start"):
+                            self.sub = None
+                            self.menu.GLib.idle_add(lambda: self.menu.show(
+                                self.title, items(self.actions)) and False)
+                        continue
                     if self.sub:
                         if press in ("up", "down"):
                             self.menu.GLib.idle_add(self.menu.list_move,
@@ -1877,6 +2039,9 @@ class GameMenu:
                         choice = got.get("a", "resume")
                         if choice == "achievements":
                             self.show_achievements()
+                            continue
+                        if choice == "graphics":
+                            self.show_graphics()
                             continue
                         if choice == "controls" and self.emu not in DOLPHINS and \
                                 not self.confirming:
@@ -2003,14 +2168,15 @@ def wanted(cfg=None):
 
 
 def start(pid, emu, title="", flatpak=None, log=say, system="", rom="", keep_spot=False,
-          resumed=False):
+          resumed=False, port_key=""):
     """The menu for a game that just started, in the background. keep_spot:
     its quit keeps the spot (Quick Resume); resumed: it came back to one."""
     try:
         argv = [sys.executable, os.path.realpath(__file__), "run", "--pid", str(pid),
                 "--emu", emu, "--title", title or "", "--system", system or "",
                 "--rom", rom or ""] + (["--keep-spot"] if keep_spot else []) + \
-            (["--resumed"] if resumed else [])
+            (["--resumed"] if resumed else []) + \
+            (["--port-key", port_key] if port_key else [])
         if flatpak:
             argv += ["--flatpak", flatpak]
         import subprocess
@@ -2034,6 +2200,9 @@ def cmd_run(args):
         gm.actions.add("keep")
     if getattr(args, "resumed", False) and args.emu in DOLPHINS:
         gm.actions.add("fresh")
+    if args.emu == "port" and getattr(args, "port_key", ""):
+        gm.port_key = args.port_key
+        gm.actions.add("portmenu")
 
     def stop(*_a):
         gm.stop.set()
@@ -2065,6 +2234,7 @@ def main(argv=None):
     p.add_argument("--rom", default="")
     p.add_argument("--keep-spot", action="store_true", help="its quit keeps the spot")
     p.add_argument("--resumed", action="store_true", help="it came back to a kept spot")
+    p.add_argument("--port-key", default="", help="a PC port's settings key (F1)")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("bind", help="add the menu's keys to an emulator's hotkeys")
     p.add_argument("emu")

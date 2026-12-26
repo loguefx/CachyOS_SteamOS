@@ -64,6 +64,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -649,6 +650,96 @@ def wrong_version(path, slug, hashes, labels):
     return why
 
 
+# Ports built with Torch (Harbour Masters' tools) make their game data -- an
+# .o2r -- from your ROM on their first start. They take no ROM when started:
+# they look beside their program, and with none there ask for a file in a
+# window a controller can't use. config.yml says which ROMs (by SHA-1) and
+# which file each makes.
+TORCH_KEY = re.compile(r"^([0-9a-f]{40}):[ \t]*$", re.M)
+ROM_ANSWER_FOR = 120            # seconds the first start's question is answered for
+
+
+def torch_roms(folder):
+    """{rom sha1: the .o2r it makes} from a Torch port's config.yml, or {}."""
+    try:
+        with open(os.path.join(folder, "config.yml"), encoding="utf-8", errors="replace") as fh:
+            text = fh.read()
+    except OSError:
+        return {}
+    parts = TORCH_KEY.split(text)
+    out = {}
+    for sha, body in zip(parts[1::2], parts[2::2]):
+        m = re.search(r"^\s+binary:\s*(\S+)", body, re.M)
+        out[sha] = m.group(1) if m else ""
+    return out
+
+
+def torch_data_made(folder):
+    wants = torch_roms(folder)
+    return bool(wants) and any(b and os.path.exists(os.path.join(folder, b))
+                               for b in wants.values())
+
+
+def place_torch_rom(folder, games, log=say):
+    """Your ROM that a Torch port takes, put beside its program in .z64 order
+    and checked; "" when the port isn't one, has its data, or none of your
+    games is the ROM it takes. Returns the ROM's path in the folder."""
+    wants = torch_roms(folder)
+    if not wants or torch_data_made(folder):
+        return ""
+    for g in games:
+        for path in game_files(g):
+            order = n64_order(path)
+            if not order:
+                continue
+            if file_hashes(path, order if order != "z64" else None).get("sha1") not in wants:
+                continue
+            dest = os.path.join(folder, os.path.splitext(os.path.basename(path))[0] + ".z64")
+            if os.path.exists(dest) and file_hashes(dest).get("sha1") in wants:
+                return dest
+            with open(path, "rb") as fin, open(dest + ".part", "wb") as fout:
+                for chunk in iter(lambda: fin.read(1 << 20), b""):
+                    fout.write(n64_fixed(chunk, order))
+            got = hashlib.sha1()
+            with open(dest + ".part", "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    got.update(chunk)
+            if got.hexdigest() not in wants:
+                os.remove(dest + ".part")
+                raise OSError("the copy of your ROM didn't match")
+            os.replace(dest + ".part", dest)
+            log(f"Your copy of {game_title(g)} is beside the port, for the game data it "
+                "makes on its first start.")
+            return dest
+    return ""
+
+
+def answer_first_start(folder, proc, gm, log=say):
+    """The port's one question on its first start ("Generate one now?")
+    answered Yes with Enter until its game data is there."""
+    menu_mod = getattr(gm, "gamemenu", None)
+    if menu_mod is None or torch_data_made(folder):
+        return None
+
+    def run():
+        display = menu_mod.console_display()
+        if not display:
+            return
+        until = time.time() + ROM_ANSWER_FOR
+        time.sleep(4)
+        while proc.poll() is None and time.time() < until and not torch_data_made(folder):
+            try:
+                menu_mod.press_key(display, "Return")
+            except Exception:  # noqa: BLE001 -- the player can still answer it
+                return
+            time.sleep(2.5)
+        if torch_data_made(folder):
+            log("The game's data was made from your ROM; it starts like this from now on.")
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t
+
+
 def game_files(g):
     root = os.path.join(g["root"], g["rel"])
     if g.get("folder"):
@@ -1219,6 +1310,9 @@ def install(entry, log=say, cfg=None):
                 os.makedirs(os.path.dirname(p), exist_ok=True)
                 open(p, "a").close()
         args, env, extra = place_setup_files(entry, release, work, checks)
+        rom = place_torch_rom(work, have, log)
+        if rom:
+            extra.append(os.path.relpath(rom, work))
         os_name = v.get("os") or "linux"
         program = find_program(entry, release, work, os_name)
         if not program:
@@ -1375,7 +1469,9 @@ def command(rec):
 
 EMU_KEY = "port"
 SAVE_NOISE = ("*.log", "*.tmp", "*.lock", "*.bak", "*/logs/*", "*/cache/*", "*/Cache/*",
-              "*/shadercache/*", "*/ShaderCache/*", "*/crashes/*")
+              "*/shadercache/*", "*/ShaderCache/*", "*/crashes/*",
+              # game data made from your ROM, and the ROM: never a save
+              "*.o2r", "*.otr", "*.z64", "*.n64", "*.v64", "*/instance-locks/*")
 SETTINGS_FILES = ("*.json", "*.ini", "*.cfg", "*.toml", "*.txt", "*.yaml", "*.yml", "*.xml")
 WIN_FALLBACK = (("win-Roaming", "AppData/Roaming"), ("win-Local", "AppData/Local"),
                 ("win-LocalLow", "AppData/LocalLow"), ("win-Documents", "Documents"),
@@ -1845,11 +1941,29 @@ def _play(rec, player, choice, log, cfg, gm, mods, mods_start):
         warn(f"saves are not synced this time ({e!r})")
         syncing, start_files = False, set()
     before = gm.snapshot(save_setup(rec, mods)[3]) if syncing else {}
+    find = getattr(gm, "find_game", None)
+    if find and torch_roms(rec["folder"]) and not torch_data_made(rec["folder"]):
+        try:
+            # A port set up before its ROM was put beside it gets it now.
+            place_torch_rom(rec["folder"], [g for g in map(find, rec.get("games") or []) if g],
+                            log)
+        except OSError as e:
+            log(f"your ROM couldn't be put beside the port ({e})")
     argv, env = command(rec)
     proc = subprocess.Popen(argv, cwd=os.path.dirname(os.path.join(rec["folder"], rec["program"])),
                             env=env)
     started = time.time()
-    code = proc.wait()
+    menu = port_menu(rec, proc.pid, gm, cfg, log)
+    answer_first_start(rec["folder"], proc, gm, log)
+    try:
+        code = proc.wait()
+    finally:
+        if menu is not None:
+            menu.terminate()
+            try:
+                menu.wait(5)
+            except subprocess.TimeoutExpired:
+                menu.kill()
     if syncing:
         after_play(rec, player, before, start_files, cfg, log, modded=mods)
     # The new version ran: the one before it is no longer needed.
@@ -1860,6 +1974,41 @@ def _play(rec, player, choice, log, cfg, gm, mods, mods_start):
             write_json(INSTALLED, all_installs)
             shutil.rmtree(rec["folder"] + ".previous", ignore_errors=True)
     return code
+
+
+# Ports built on libultraship (Harbour Masters' and their forks) open their
+# settings -- randomizer, online, enhancements -- with F1.
+SETTINGS_F1 = re.compile(r"harkinian|\b2ship|\bsoh\b|starship|spaghetti|ghostship|"
+                         r"mario kart 64 pc ultimate", re.I)
+
+
+def settings_key(rec):
+    """The key that opens the port's own settings menu, or ""."""
+    names = " ".join(str(rec.get(k) or "") for k in ("project", "program", "slug"))
+    if SETTINGS_F1.search(names):
+        return "F1"
+    try:
+        if any(f.lower().endswith((".o2r", ".otr")) for f in os.listdir(rec["folder"])):
+            return "F1"
+    except (OSError, KeyError):
+        pass
+    return ""
+
+
+def port_menu(rec, pid, gm, cfg, log):
+    """The in-game menu over the port (hold Select), in console mode only."""
+    menu_mod = getattr(gm, "gamemenu", None)
+    if menu_mod is None:
+        return None
+    try:
+        if not menu_mod.wanted(cfg):
+            return None
+        return menu_mod.start(pid, "port", f"{rec.get('name')} ({rec.get('project')})",
+                              log=log, system=rec.get("console") or "",
+                              port_key=settings_key(rec))
+    except Exception as exc:  # noqa: BLE001 -- the game plays without its menu
+        log(f"the in-game menu didn't start: {exc}")
+        return None
 
 
 # ---- mods: the game with them, or the game as it is ------------------------
