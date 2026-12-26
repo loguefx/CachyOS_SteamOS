@@ -6,12 +6,23 @@
                              [--tag TAG] [--json]
   cachy-console-decomps show SLUG [--json]    one port: tags, builds, the files it needs
   cachy-console-decomps check SLUG [--json]   which of your NAS files it accepts
+  cachy-console-decomps info SLUG [--json]    the build it gets, your game file checked, the NAS
   cachy-console-decomps download SLUG         the newest verified build, to the NAS
-  cachy-console-decomps sync [--quiet]        new builds for ports of games you own
+  cachy-console-decomps sync [--quiet]        new builds of the ports set up on this PC
   cachy-console-decomps install SLUG          on this PC, with your game file in place
-  cachy-console-decomps play SLUG [--player NAME] [--new]
+  cachy-console-decomps play SLUG [--player NAME] [--new] [--mods|--no-mods]
+                             [--mods-start copy|fresh]
                                               start it (Windows builds run in Proton), the
                                               player's save from the NAS, back there after
+  cachy-console-decomps mods SLUG [--json]    its mods, which are on, how it is played
+  cachy-console-decomps mods-find SLUG [--refresh] [--json]   mods from Thunderstore and GameBanana
+  cachy-console-decomps mods-files SLUG gb-ID [--json]  a GameBanana mod's files
+  cachy-console-decomps mods-add SLUG MOD [FILE]  onto the NAS (and what it needs), switched on
+  cachy-console-decomps mods-on|mods-off|mods-remove SLUG MOD
+  cachy-console-decomps mods-play SLUG on|off play it with mods or as it came
+  cachy-console-decomps mods-store [--json]   every port here that takes mods
+  cachy-console-decomps mods-update [SLUG]    mods to their newest versions
+  cachy-console-decomps mods-save SLUG [--player NAME] [--json]
   cachy-console-decomps push-pending          saves that could not reach the NAS yet
   cachy-console-decomps uninstall SLUG        off this PC (saves are kept)
   cachy-console-decomps status [--json]
@@ -23,14 +34,22 @@ files are ever downloaded: each port is set up from your own copy on the NAS,
 and when the catalog names the exact dump a port needs, the file is checked
 against it first.
 
-Downloads go to "PC Ports/<port>/<version>/" in a NAS library folder, so every
-device shares them. Installs go to ~/.local/share/cachy-console/ports/<port>/.
+A port is only set up when you pick it for a game in your library (to play
+on your own, co-op on this PC or online). Its build then goes to "PC Ports/
+<port>/<version>/" in a NAS library folder, so every device shares it, and
+the daily sync only updates the ports already set up. Installs go to ~/.local/share/cachy-console/ports/<port>/.
 Saves go to the NAS like every other game's (versions, history, both kept
 when played in two places). An update never loses a save: files the port made itself (saves, settings)
 are carried into the new version, and the old version is kept until the new
 one has started once.
+
+Mods never change the port: they are kept on the NAS in "Mods/<console>/
+<port>/" and only put in the port's mods folder for a game played with mods,
+then taken out again. A game with mods has saves of its own on the NAS
+(<port> (mods)), so the normal save is never touched by it.
 """
 
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -62,6 +81,7 @@ STATE = os.path.join(XDG_STATE, NAME, "decomps")
 PORTS = os.path.join(XDG_DATA, NAME, "ports")
 CATALOG = os.path.join(CACHE, "catalog.json")
 HASHES = os.path.join(CACHE, "hashes.json")
+BUILDS = os.path.join(CACHE, "builds.json")     # slug -> the build this PC gets, or none
 INSTALLED = os.path.join(STATE, "installed.json")
 PORTS_FOLDER = "PC Ports"            # the same name cachy-console-games leaves out
 CATALOG_AGE = 86400
@@ -80,8 +100,9 @@ KINDS = {
     "recomp": ("recomp", "recompilation", "static recompilation"),
     "recreation": ("recreation", "remake", "reimplementation"),
 }
-ARCHIVES = (".zip", ".7z", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
+ARCHIVES = (".zip", ".7z", ".rar", ".tar", ".tar.gz", ".tgz", ".tar.xz", ".txz", ".tar.bz2",
             ".tar.zst")
+INSTALLER_RE = re.compile(r"(setup|install)", re.I)
 
 
 def say(*parts):
@@ -255,16 +276,34 @@ def online(entry):
     return any(o in t for o in ONLINE_TAGS)
 
 
+COUCH_TAGS = ("split screen", "split-screen", "split-screen co-op", "local co-op",
+              "local multiplayer", "couch co-op")
+
+
+def modes(entry):
+    """How it can be played: "single" always, "couch" (co-op or versus on
+    this PC) and "online", from the catalog's tags."""
+    t = tags(entry)
+    out = ["single"]
+    if any(c in t for c in COUCH_TAGS):
+        out.append("couch")
+    if online(entry):
+        out.append("online")
+    return out
+
+
 def summary(entry, owned=None):
     return {
         "slug": entry.get("slug"), "name": entry.get("name"),
         "project": entry.get("projectName"), "console": console_of(entry),
-        "kinds": kinds(entry), "online": online(entry),
+        "kinds": kinds(entry), "online": online(entry), "modes": modes(entry),
+        "recommended": bool(entry.get("recommended")),
         "linux": "linux" in (entry.get("supportedOS") or []),
         "version": (entry.get("verified") or {}).get("version") or entry.get("lastReleaseVersion"),
         "tags": entry.get("tags") or [], "description": entry.get("description", ""),
         "art": (entry.get("libraryArt") or {}).get("capsule") or entry.get("artwork"),
         "owned": [g["id"] for g in owned or []],
+        "takes_mods": bool((launcher_of(entry).get("mods") or {}).get("path")),
     }
 
 
@@ -279,7 +318,9 @@ def _title_keys(title):
     """"Pokémon Red & Blue" -> fold of the whole and of each part, with and
     without a leading "The" and a trailing "Version"."""
     keys = set()
-    parts = [title] + re.split(r"\s+(?:\+|&|and|/)\s+", title)
+    # Only list separators: "&" and "and" are inside titles (Mario & Luigi,
+    # Sonic and the Secret Rings) and would leave "mario" or "sonic" alone.
+    parts = [title] + re.split(r"\s*(?:\s\+\s|\s/\s|,\s)\s*", title)
     for p in parts:
         k = fold(p)
         if not k:
@@ -322,25 +363,155 @@ def owned_ports(items=None, games=None):
 # ---- your game files against what a port accepts --------------------------
 
 
-def file_hashes(path):
-    """{"sha1": .., "sha256": ..}, remembered by path, size and time."""
+# N64 ROMs come in three byte orders; the ports' lists name the "big-endian"
+# one (.z64). The same game in another order is still the right game: the
+# port gets a copy put in order, and the file on the NAS stays as it is.
+N64_ORDER = {b"\x80\x37\x12\x40": "z64", b"\x37\x80\x40\x12": "v64",
+             b"\x40\x12\x37\x80": "n64"}
+
+
+def n64_order(path):
+    try:
+        with open(path, "rb") as fh:
+            return N64_ORDER.get(fh.read(4))
+    except OSError:
+        return None
+
+
+def n64_fixed(chunk, order):
+    """A chunk (a multiple of 4 bytes) of a .v64/.n64 ROM in .z64 order."""
+    if order == "z64":
+        return chunk
+    b = bytearray(chunk)
+    if order == "v64":                      # every two bytes swapped
+        b[0::2], b[1::2] = b[1::2], b[0::2]
+    else:                                   # every four bytes reversed
+        b[0::4], b[1::4], b[2::4], b[3::4] = b[3::4], b[2::4], b[1::4], b[0::4]
+    return bytes(b)
+
+
+def file_hashes(path, order=None):
+    """{"sha1": .., "sha256": ..}, remembered by path, size and time. With
+    order (an N64 ROM's), of the ROM put in .z64 order."""
     try:
         st = os.stat(path)
     except OSError:
         return {}
     memo = read_json(HASHES, {})
-    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}"
+    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}" + (f"\0{order}" if order else "")
     if key in memo:
         return memo[key]
     sha1, sha256 = hashlib.sha1(), hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
+            if order:
+                chunk = n64_fixed(chunk, order)
             sha1.update(chunk)
             sha256.update(chunk)
     memo = read_json(HASHES, {})
     memo[key] = {"sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
     write_json(HASHES, memo)
     return memo[key]
+
+
+# What a game file is, to say so when it's not the one a port needs.
+N64_REGIONS = {"E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France",
+               "I": "Italy", "S": "Spain", "U": "Australia", "X": "Europe", "Y": "Europe",
+               "A": "Asia", "B": "Brazil", "C": "China", "K": "Korea", "H": "Netherlands",
+               "W": "Scandinavia"}
+DISC_REGIONS = {"E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France",
+                "I": "Italy", "S": "Spain", "U": "Australia", "K": "Korea", "X": "Europe",
+                "Y": "Europe", "H": "Netherlands", "R": "Russia", "W": "Taiwan"}
+
+
+def known_dump(hashes, slug):
+    """(the version's name, [other ports that take it]) from the catalog's
+    lists of accepted files, or ("", [])."""
+    label, others = "", []
+    if not hashes:
+        return label, others
+    have = {(k, v.lower()) for k, v in hashes.items()}
+    for entry in (read_json(CATALOG) or {}).get("items") or []:
+        for slot in launcher_of(entry).get("setupFiles") or []:
+            for a in slot.get("accepted") or []:
+                if (a.get("algo"), (a.get("value") or "").lower()) in have:
+                    label = label or (a.get("label") or "")
+                    if entry.get("slug") != slug:
+                        name = entry.get("projectName") or entry.get("name") or entry.get("slug")
+                        if name and name not in others:
+                            others.append(name)
+    return label, others
+
+
+def header_version(path):
+    """"the Europe version" and the like, from the file's own header (N64
+    ROMs, GameCube and Wii discs), or ""."""
+    order = n64_order(path)
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x40)
+    except OSError:
+        return ""
+    if order and len(head) == 0x40:
+        head = n64_fixed(head, order)
+        region = N64_REGIONS.get(chr(head[0x3E]))
+        rev = head[0x3F]
+        if region:
+            return f"the {region} version" + (f" (revision {rev})" if rev else "")
+        return ""
+    if head[:4] in (b"RVZ\x01", b"WIA\x01") or head[:4] == b"\x01\xc0\x0b\xb1":
+        return "a compressed disc image (RVZ, WIA or GCZ), not the whole disc"
+    if path.lower().endswith(".gba"):
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0xAC)
+                code = fh.read(0x11)
+        except OSError:
+            return ""
+        if len(code) == 0x11 and code[6] == 0x96:      # the GBA header's fixed byte
+            region = DISC_REGIONS.get(chr(code[3]))
+            rev = code[0x10]
+            if region:
+                return f"the {region} version" + (f" (revision {rev})" if rev else "")
+        return ""
+    if path.lower().endswith((".3ds", ".cci")) and ncsd_encrypted(path):
+        return "an encrypted copy"
+    if len(head) >= 6 and re.fullmatch(rb"[A-Z0-9]{6}", head[:6]):
+        region = DISC_REGIONS.get(chr(head[3]))
+        if region:
+            return f"the {region} version"
+    return ""
+
+
+def ncsd_encrypted(path):
+    """A 3DS cartridge image whose game is still encrypted (most ports need
+    one decrypted)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0x100)
+            if fh.read(4) != b"NCSD":
+                return False
+            fh.seek(0x120)
+            start = int.from_bytes(fh.read(4), "little") * 0x200
+            fh.seek(start + 0x100)
+            if fh.read(4) != b"NCCH":
+                return False
+            fh.seek(start + 0x188 + 7)
+            flags = fh.read(1)
+    except OSError:
+        return False
+    return bool(flags) and not flags[0] & 0x4             # NoCrypto not set
+
+
+def wrong_version(path, slug, hashes, labels):
+    """Why a file is not the one a port needs, said with what it is instead
+    and which other port takes it."""
+    label, others = known_dump(hashes, slug)
+    what = f"the {label} version" if label else header_version(path) or "a different version"
+    why = f"{what}; it needs {labels}"
+    if others:
+        why += f". {' or '.join(others[:2])} takes your copy"
+    return why
 
 
 def game_files(g):
@@ -384,13 +555,20 @@ def check_setup(entry, games=None, release=None):
                     result.update(file=path, ok=True, why="")
                     break
                 h = file_hashes(path)
+                order = n64_order(path)
+                fixed = file_hashes(path, order) if order not in (None, "z64") else {}
                 for (algo, value), label in accepted.items():
                     if h.get(algo) == value:
                         result.update(file=path, ok=True, why="", label=label)
                         break
+                    if fixed.get(algo) == value:
+                        # the right game in another byte order: the port's copy is put in order
+                        result.update(file=path, ok=True, why="", label=label, order=order)
+                        break
                 else:
                     labels = ", ".join(sorted({v for v in accepted.values() if v})) or "another dump"
-                    result.update(file=path, why=f"a different version; it needs {labels}")
+                    result.update(file=path, why=wrong_version(path, entry.get("slug"),
+                                                               fixed or h, labels))
                 if result["ok"]:
                     break
             if result["ok"]:
@@ -419,30 +597,86 @@ def latest_release(entry):
 def pick_asset(entry, release, linux_first=True):
     """The build this PC runs: Linux x86-64 first, else Windows (in Proton)."""
     filt = launcher_of(entry, release).get("releaseAssetFilter")
-    assets = [a for a in release.get("assets") or []
-              if a.get("checksum") and (a.get("architecture") or "x64") in ("x64", "x86_64",
-                                                                             "amd64", "")]
+    def this_pc(a):
+        arch = (a.get("architecture") or "").lower()
+        if arch in ("x64", "x86_64", "amd64", "universal"):
+            return True
+        if arch not in ("", "unknown"):
+            return False
+        # Not said: an ARM or 32-bit build says so in its name.
+        return not re.search(r"(arm64|aarch64|arm32|armhf|armv7|\barm\b|i[3-6]86|x86(?!_?64)"
+                             r"|portmaster|rg35\d|rg351|android|\.apk$"
+                             r"|win32\b)", a.get("filename", "").lower())
+    assets = [a for a in release.get("assets") or [] if a.get("checksum") and this_pc(a)]
     if filt:
         try:
             assets = [a for a in assets if re.search(filt, a.get("filename", ""))] or assets
         except re.error:
             pass
 
-    def usable(a):
+    def rank(a):
+        """0 best: an archive or a program; then a release with no extension
+        (unpacked by what it is); then a setup .exe that 7-Zip opens; None:
+        not usable here. A Flatpak bundle comes after the plain build."""
         name = a.get("filename", "").lower()
-        if a.get("os") == "linux":
-            return name.endswith(ARCHIVES) or name.endswith(".appimage") or "." not in name
-        if a.get("os") == "windows":
-            return name.endswith(ARCHIVES) or (name.endswith(".exe") and "setup" not in name
-                                               and "install" not in name)
-        return False
+        flat = 5 if "flatpak" in name else 0
+        if name.endswith(ARCHIVES) or name.endswith(".appimage"):
+            return 0 + flat
+        if a.get("os") == "windows" and name.endswith(".exe"):
+            if not INSTALLER_RE.search(name):
+                return 0
+            return 3 if sevenzip() else None
+        if name.endswith((".msi", ".apk", ".dmg", ".pkg", ".deb", ".rpm", ".vpk", ".flatpak")):
+            return None
+        if not os.path.splitext(name)[1] or re.search(r"(release|linux|x64|x86_64)$", name):
+            return 1 + flat
+        return None
 
     order = ("linux", "windows") if linux_first else ("windows", "linux")
     for os_name in order:
-        for a in assets:
-            if a.get("os") == os_name and usable(a):
-                return a
+        ranked = [(rank(a), i, a) for i, a in enumerate(assets) if a.get("os") == os_name]
+        ranked = [x for x in ranked if x[0] is not None]
+        if ranked:
+            return min(ranked, key=lambda x: (x[0], x[1]))[2]
     return None
+
+
+def build_for(entry, release=None):
+    """{"os", "file", "size", "version"} of the build this PC would get, or
+    {"none": True}; remembered for the list (which never asks per port)."""
+    release = release or latest_release(entry)
+    asset = pick_asset(entry, release, is_on(config(), "DECOMPS_LINUX_FIRST")) \
+        if release else None
+    out = ({"os": asset.get("os"), "file": asset.get("filename"), "size": asset.get("size", 0),
+            "version": release.get("version") or release.get("tagName") or ""}
+           if asset else {"none": True})
+    cache = read_json(BUILDS, {})
+    if cache.get(entry["slug"]) != out:
+        cache[entry["slug"]] = out
+        write_json(BUILDS, cache)
+    return out
+
+
+def info(entry):
+    """Everything a port's page shows, in one go."""
+    games = owned_games(entry)
+    release = latest_release(entry)
+    build = build_for(entry, release) if release else {"none": True}
+    checks = check_setup(entry, games, release) if release else []
+    stored = stored_versions(entry)
+    out = summary(entry, games)
+    out.update(build=build, ready=setup_ready(checks),
+               needs=[{"label": c["slot"].get("label") or "Game file", "ok": c["ok"],
+                       "optional": c["slot"].get("required") is False,
+                       "file": os.path.basename(c["file"]) if c["file"] else "",
+                       "dump": c["label"], "why": c["why"]} for c in checks],
+               nas=[v.get("version") for v, _p, _m in stored],
+               installed=installs().get(entry["slug"]))
+    return out
+
+
+def sevenzip():
+    return shutil.which("7z") or shutil.which("7za")
 
 
 def nas_ports_dirs(cfg=None):
@@ -479,6 +713,9 @@ def _free(path):
 
 def download(entry, force=False, log=say, cfg=None):
     """The newest verified build onto the NAS. Returns its path."""
+    if not owned_games(entry):
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     cfg = cfg or config()
     release = latest_release(entry)
     if not release:
@@ -557,10 +794,50 @@ def _within(base, path):
     return os.path.realpath(path) == base or os.path.realpath(path).startswith(base + os.sep)
 
 
-def unpack(archive, into):
-    name = archive.lower()
+def sniff(path):
+    """What a download is, from its first bytes (a release's name may have
+    no extension at all)."""
+    with open(path, "rb") as fh:
+        head = fh.read(512)
+    if head[:4] == b"PK\x03\x04":
+        return "zip"
+    if head[:6] == b"7z\xbc\xaf\x27\x1c":
+        return "7z"
+    if head[:4] == b"Rar!":
+        return "rar"
+    if head[:2] == b"\x1f\x8b" or head[:6] == b"\xfd7zXZ\x00" or head[:3] == b"BZh" or \
+            head[257:262] == b"ustar":
+        return "tar"
+    if head[:4] == b"\x28\xb5\x2f\xfd":
+        return "tar.zst"
+    if head[:4] == b"\x7fELF":
+        return "elf"
+    if head[:2] == b"MZ":
+        return "exe"
+    return "other"
+
+
+def _seven(archive, into):
+    tool = sevenzip() or shutil.which("bsdtar")
+    if not tool:
+        raise OSError("unpacking this needs 7-Zip (pacman -S 7zip)")
+    args = [tool, "-xf", archive, "-C", into] if tool.endswith("bsdtar") else \
+        [tool, "x", "-y", f"-o{into}", archive]
+    # 7-Zip lists a bad path ("../x") but never writes outside -o; checked after too.
+    subprocess.run(args, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    for root, _dirs, files in os.walk(into):
+        for f in files:
+            if not _within(into, os.path.join(root, f)):
+                raise OSError("the archive has a bad path")
+
+
+def unpack(archive, into, depth=0):
+    """Unpack a release into `into`, by what the file is; an archive that
+    holds just one archive (a CI build's zip around a .tar.gz) is opened too."""
+    name = os.path.basename(archive).lower()
+    kind = sniff(archive)
     os.makedirs(into, exist_ok=True)
-    if name.endswith(".zip"):
+    if kind == "zip":
         with zipfile.ZipFile(archive) as z:
             for info in z.infolist():
                 target = os.path.join(into, info.filename)
@@ -570,28 +847,45 @@ def unpack(archive, into):
                 mode = info.external_attr >> 16
                 if mode & 0o111 and not info.is_dir():
                     os.chmod(target, 0o755)
-    elif ".tar" in name or name.endswith((".tgz", ".txz")):
-        if name.endswith(".zst"):
-            subprocess.run(["tar", "--zstd", "-xf", archive, "-C", into], check=True)
-        else:
-            with tarfile.open(archive) as t:
-                t.extractall(into, filter="data")
-    elif name.endswith(".7z"):
-        tool = shutil.which("7z") or shutil.which("7za") or shutil.which("bsdtar")
-        if not tool:
-            raise OSError("unpacking a .7z needs 7zip (pacman -S 7zip)")
-        args = [tool, "-xf", archive, "-C", into] if tool.endswith("bsdtar") else \
-            [tool, "x", "-y", f"-o{into}", archive]
-        subprocess.run(args, check=True, stdout=subprocess.DEVNULL)
-        for root, _dirs, files in os.walk(into):
-            for f in files:
-                if not _within(into, os.path.join(root, f)):
-                    raise OSError("the archive has a bad path")
+    elif kind == "tar.zst":
+        subprocess.run(["tar", "--zstd", "-xf", archive, "-C", into], check=True)
+    elif kind == "tar":
+        with tarfile.open(archive) as t:
+            t.extractall(into, filter="data")
+    elif kind in ("7z", "rar"):
+        _seven(archive, into)
+    elif kind == "exe" and INSTALLER_RE.search(name):
+        # A setup program: its files, as 7-Zip opens self-extracting and
+        # Nullsoft installers. Nothing of it is run.
+        try:
+            _seven(archive, into)
+        except (OSError, subprocess.CalledProcessError) as e:
+            raise OSError("this port only comes as an installer that can't be opened "
+                          "here") from e
+        for junk in ("$PLUGINSDIR", "$TEMP", "[NSIS].nsi", "uninstall.exe", "Uninstall.exe"):
+            path = os.path.join(into, junk)
+            if os.path.isdir(path):
+                shutil.rmtree(path, ignore_errors=True)
+            elif os.path.exists(path):
+                os.unlink(path)
+        if not any(f.lower().endswith(".exe") for _r, _d, fs in os.walk(into) for f in fs):
+            raise OSError("this port only comes as an installer that can't be opened here")
     else:                          # an AppImage, a bare program or a portable .exe
         dest = os.path.join(into, os.path.basename(archive))
         shutil.copy2(archive, dest)
         os.chmod(dest, 0o755)
     entries = [e for e in os.listdir(into) if not e.startswith(".")]
+    if depth < 2 and kind in ("zip", "7z", "rar", "tar", "tar.zst") and len(entries) == 1:
+        inner = os.path.join(into, entries[0])
+        if os.path.isfile(inner) and sniff(inner) in ("zip", "7z", "rar", "tar", "tar.zst"):
+            hold = os.path.join(os.path.dirname(os.path.abspath(into)),
+                                f".{os.path.basename(into)}.inner")
+            os.replace(inner, hold)             # out of the way while it is unpacked
+            try:
+                unpack(hold, into, depth + 1)
+            finally:
+                _unlink(hold)
+            return
     if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])):
         inner = os.path.join(into, entries[0])
         for e in os.listdir(inner):
@@ -637,6 +931,13 @@ def place_setup_files(entry, release, folder, checks):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(src):
             shutil.copytree(src, dest, dirs_exist_ok=True)
+        elif c.get("order"):
+            if not slot.get("destination"):
+                dest = os.path.splitext(dest)[0] + ".z64"
+            with open(src, "rb") as fin, open(dest + ".part", "wb") as fout:
+                for chunk in iter(lambda: fin.read(1 << 20), b""):
+                    fout.write(n64_fixed(chunk, c["order"]))
+            os.replace(dest + ".part", dest)
         elif not (os.path.exists(dest) and os.path.getsize(dest) == os.path.getsize(src)):
             shutil.copy2(src, dest + ".part")
             os.replace(dest + ".part", dest)
@@ -699,8 +1000,18 @@ def installs():
     return read_json(INSTALLED, {}) or {}
 
 
+def installed(slug):
+    rec = installs().get(slug)
+    if not rec:
+        raise OSError(f"{slug} is not set up on this PC")
+    return rec
+
+
 def install(entry, log=say, cfg=None):
     cfg = cfg or config()
+    if not owned_games(entry):
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     stored = stored_versions(entry, cfg)
     if not stored:
         download(entry, log=log, cfg=cfg)
@@ -710,6 +1021,9 @@ def install(entry, log=say, cfg=None):
     v, archive, _meta = stored[0]
     release = {"version": v["version"], "installationOverride": v.get("launcher") or {}}
     have = owned_games(entry)
+    if not have:
+        raise OSError("this is a port of a game that isn't in your library: put your copy "
+                      "on the NAS first")
     checks = check_setup(entry, have, release)
     if not setup_ready(checks):
         bad = [c for c in checks if not c["ok"]]
@@ -718,7 +1032,10 @@ def install(entry, log=say, cfg=None):
     folder_name = launcher_of(entry, release).get("folderName") or entry["slug"]
     folder = os.path.join(PORTS, folder_name)
     record = installs().get(entry["slug"]) or {}
-    if record.get("version") == v["version"] and os.path.isdir(folder):
+    if record and not settle(record, cfg):
+        raise OSError("it is being played: close it first")
+    if record.get("version") == v["version"] and os.path.isdir(folder) and \
+            "saves" in record:
         log(f"{entry.get('name')} {v['version']} is already on this PC.")
         return folder
     os.makedirs(PORTS, exist_ok=True)
@@ -749,11 +1066,20 @@ def install(entry, log=say, cfg=None):
         if not program:
             raise OSError("its folder holds no program to start")
         os.chmod(os.path.join(work, program), 0o755)
+        saves = launcher_of(entry, release).get("saves") or {}
+        if keeps_own_saves(saves) and not os.path.exists(os.path.join(work, PORTABLE)):
+            # The N64 Recompiled family keeps saves beside the program only
+            # with this file there; elsewhere they'd land in ~/.config, out of
+            # the save sync's sight.
+            open(os.path.join(work, PORTABLE), "w").close()
+            added_here = [PORTABLE]
+        else:
+            added_here = []
     except (OSError, subprocess.CalledProcessError, tarfile.TarError, zipfile.BadZipFile) as e:
         shutil.rmtree(work, ignore_errors=True)
         raise OSError(f"could not set it up: {e}") from e
     os.chmod(work, 0o755)
-    added = [f for f in launcher_of(entry, release).get("filesToAdd") or []]
+    added = [f for f in launcher_of(entry, release).get("filesToAdd") or []] + added_here
     ours = {**shipped, **{rel: [0, 0] for rel in extra + added if not os.path.isabs(rel)}}
     previous = folder + ".previous"
     if os.path.isdir(folder):
@@ -767,28 +1093,43 @@ def install(entry, log=say, cfg=None):
         "args": args, "env": env, "files": ours, "game_files": extra,
         "games": [g["id"] for g in have], "online": online(entry), "kinds": kinds(entry),
         "previous": record.get("version", ""),
-        "console": console_of(entry), "saves": launcher_of(entry, release).get("saves") or {},
+        "console": console_of(entry), "saves": saves,
+        "mods": launcher_of(entry, release).get("mods") or {},
+        "play_mods": bool(record.get("play_mods")),
         "at": int(time.time()), "started": False,
     }
     write_json(INSTALLED, all_installs)
+    steam_tile("add", entry["slug"])
     log(f"{entry.get('name')} ({entry.get('projectName')}) {v['version']} is ready to play.")
     return folder
 
 
+def steam_tile(action, slug):
+    """Its tile in Steam's library now, when Steam is open (else at the next
+    start of console mode, with the other tiles)."""
+    tool = os.environ.get("CACHY_GAMES_TOOL") or shutil.which("cachy-console-games")
+    if not tool or not os.access(tool, os.X_OK):
+        return
+    try:
+        subprocess.run([tool, "port-tile", action, slug], capture_output=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+
 def uninstall(slug, log=say):
     all_installs = installs()
-    rec = all_installs.pop(slug, None)
+    rec = all_installs.get(slug)
     if not rec:
         log("It is not on this PC.")
         return
-    try:                        # a save not sent yet goes to the NAS first
-        gm, game, _places, roots = save_setup(rec)
-        mine = gm.load_state()["games"].get(game["id"]) or {}
-        if mine.get("pending") and mine.get("owner"):
-            gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []),
-                          config(), log)
-    except (OSError, AttributeError, KeyError, TypeError) as e:
-        warn(f"its save could not reach the NAS ({e}); it is kept on this PC")
+    with settled(rec) as ok:
+        if not ok:
+            raise OSError("it is being played: close it first")
+        try:                    # saves not sent yet go to the NAS first, modded too
+            push_both(rec, config(), log)
+        except (OSError, AttributeError, KeyError, TypeError) as e:
+            warn(f"its save could not reach the NAS ({e}); it is kept on this PC")
+    all_installs.pop(slug)
     folder = rec["folder"]
     # Saves the port made in its own folder are kept, never deleted.
     keep = os.path.join(STATE, "kept", os.path.basename(folder) + time.strftime("-%Y%m%d-%H%M%S"))
@@ -802,6 +1143,7 @@ def uninstall(slug, log=say):
     shutil.rmtree(folder, ignore_errors=True)
     shutil.rmtree(folder + ".previous", ignore_errors=True)
     write_json(INSTALLED, all_installs)
+    steam_tile("remove", slug)
     log(f"Removed {rec['name']}." + (f" Its saves and settings are in {keep}"
                                        if os.path.isdir(keep) else ""))
 
@@ -832,9 +1174,23 @@ def proton():
     return max(found)[1], roots[0]
 
 
+PORTABLE = "portable.txt"
+
+
+def keeps_own_saves(saves):
+    """Saves the catalog doesn't place anywhere, or places in the port's own
+    folder: then the port is kept to its folder (portable.txt, SHIP_HOME)."""
+    places = (saves or {}).get("locations") or []
+    return all(p.get("root", "app") == "app" for p in places)
+
+
 def command(rec):
     exe = os.path.join(rec["folder"], rec["program"])
     env = dict(os.environ)
+    if rec.get("os") != "windows" and keeps_own_saves(rec.get("saves")):
+        # Harbour Masters' ports (2 Ship, Ship of Harkinian…) keep their data
+        # where SHIP_HOME says, else in ~/.local/share.
+        env["SHIP_HOME"] = rec["folder"]
     env.update(rec.get("env") or {})
     if rec.get("os") == "windows":
         prefix = os.path.join(STATE, "prefixes", rec["slug"])
@@ -863,6 +1219,14 @@ EMU_KEY = "port"
 SAVE_NOISE = ("*.log", "*.tmp", "*.lock", "*.bak", "*/logs/*", "*/cache/*", "*/Cache/*",
               "*/shadercache/*", "*/ShaderCache/*", "*/crashes/*")
 SETTINGS_FILES = ("*.json", "*.ini", "*.cfg", "*.toml", "*.txt", "*.yaml", "*.yml", "*.xml")
+WIN_FALLBACK = (("win-Roaming", "AppData/Roaming"), ("win-Local", "AppData/Local"),
+                ("win-LocalLow", "AppData/LocalLow"), ("win-Documents", "Documents"),
+                ("win-SavedGames", "Saved Games"))
+WIN_NOISE = ("win-Local/Temp/*", "win-Local/Microsoft/*", "win-Roaming/Microsoft/*",
+             "win-Local/D3DSCache/*", "win-Local/NVIDIA/*", "win-Local/AMD/*",
+             "win-Local/CrashDumps/*", "win-Local/mesa_shader_cache*", "win-Local/wine*",
+             "win-Documents/My */*", "*/shader*/*", "*/Shader*/*", "*.dxvk-cache",
+             "*/vkd3d-proton.cache*")
 WIN_ROOTS = {"data": "AppData/Roaming", "config": "AppData/Roaming",
              "localData": "AppData/Local", "documents": "Documents", "home": ""}
 
@@ -911,20 +1275,27 @@ def save_places(rec):
         places.append((label, os.path.join(base, *folder), pattern, loc["root"] == "app"))
     if not places:
         places.append(("app", rec["folder"], None, True))
+        if os_name == "windows":
+            # Its own Proton prefix: what it writes in the Windows user's
+            # folders there is its, as no other program runs in it.
+            user = root_dir("home", rec)
+            for label, sub in WIN_FALLBACK:
+                places.append((label, os.path.join(user, sub), None, False))
     return places
 
 
 def save_keys(keys, places, rec):
     """The keys (label/path) that are saves: not the port's own files, not noise."""
     ours = set(rec.get("files") or {})
-    fallback = len(places) == 1 and places[0][0] == "app" and not (
-        rec.get("saves") or {}).get("locations")
+    fallback = places[0][0] == "app" and not (rec.get("saves") or {}).get("locations")
     by_label = {p[0]: p for p in places}
+    mods = mods_of(rec)[0]
+    mods = os.path.normpath(mods) if mods else ""
     out = set()
     for key in keys:
         label, _, rel = key.partition("/")
         place = by_label.get(label)
-        if not place or any(fnmatch.fnmatch(key, n) for n in SAVE_NOISE):
+        if not place or any(fnmatch.fnmatch(key, n) for n in SAVE_NOISE + WIN_NOISE):
             continue
         _label, folder, pattern, in_app = place
         if pattern and ("/" in rel or not fnmatch.fnmatch(rel, pattern)):
@@ -933,6 +1304,8 @@ def save_keys(keys, places, rec):
             mine = os.path.relpath(os.path.join(folder, rel), rec["folder"])
             if mine in ours or mine.split(os.sep)[0] == "_game":
                 continue
+            if mods and (mine == mods or mine.startswith(mods + os.sep)):
+                continue            # mods are kept apart, never a save
             if fallback and "/" not in rel and any(fnmatch.fnmatch(rel, x)
                                                    for x in SETTINGS_FILES):
                 continue            # the port's settings for this PC, not progress
@@ -940,12 +1313,17 @@ def save_keys(keys, places, rec):
     return out
 
 
-def save_setup(rec):
+def save_setup(rec, modded=None):
+    """modded None: the save set in the port's folders now."""
     gm = games_module()
     if EMU_KEY not in gm.EMULATORS:
         gm.EMULATORS[EMU_KEY] = gm.Emu(None, ignore=SAVE_NOISE)
-    game = gm.port_game(os.path.basename(rec["folder"]), port_system(rec),
-                        f"{rec.get('name')} ({rec.get('project')})")
+    if modded is None:
+        modded = in_place(rec).partition(":")[0] == "mods"
+    folder = os.path.basename(rec["folder"])
+    title = f"{rec.get('name')} ({rec.get('project')})"
+    game = gm.port_game(f"{folder} (mods)" if modded else folder, port_system(rec),
+                        f"{title} with mods" if modded else title)
     places = save_places(rec)
     return gm, game, places, {p[0]: p[1] for p in places}
 
@@ -956,9 +1334,9 @@ def default_player(gm, cfg):
         (players[0] if players else "Player 1")
 
 
-def before_play(rec, player, choice, cfg, log):
+def before_play(rec, player, choice, cfg, log, modded=False):
     """The player's save in place. Returns the save files they start with."""
-    gm, game, places, roots = save_setup(rec)
+    gm, game, places, roots = save_setup(rec, modded)
     state = gm.load_state()
     mine = state["games"].get(game["id"])
     here = save_keys(gm.snapshot(roots), places, rec)
@@ -983,8 +1361,8 @@ def before_play(rec, player, choice, cfg, log):
     return set(gm.prepare_saves(game, player, choice, EMU_KEY, roots, cfg, log))
 
 
-def after_play(rec, player, before, start_files, cfg, log):
-    gm, game, places, roots = save_setup(rec)
+def after_play(rec, player, before, start_files, cfg, log, modded=False):
+    gm, game, places, roots = save_setup(rec, modded)
     after = gm.snapshot(roots)
     changed = {k for k, v in after.items() if before.get(k) != v}
     files = save_keys((set(start_files) | changed) & set(after), places, rec)
@@ -1008,18 +1386,209 @@ def push_pending(log=say):
     cfg = config()
     for rec in installs().values():
         try:
-            gm, game, _places, roots = save_setup(rec)
-            mine = gm.load_state()["games"].get(game["id"]) or {}
-            if mine.get("pending") and mine.get("owner"):
-                gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []),
-                              cfg, log)
+            with settled(rec, cfg) as ok:
+                if not ok:
+                    continue            # being played: the game sends its own save
+                push_both(rec, cfg, log)
         except OSError as e:
             warn(f"{rec.get('name')}: save still not sent ({e})")
             code = 1
     return code
 
 
-def play(slug, player=None, choice="continue", log=say):
+def push_both(rec, cfg, log):
+    """The normal save and the modded one waiting in its slot, each sent if it
+    has not been yet. Called holding the slot's lock, with plain in place."""
+    gm, game, _places, roots = save_setup(rec)
+    mine = gm.load_state()["games"].get(game["id"]) or {}
+    if mine.get("pending") and mine.get("owner"):
+        gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []), cfg, log)
+    gm, game, _places, _roots = save_setup(rec, modded=True)
+    mine = gm.load_state()["games"].get(game["id"]) or {}
+    if mine.get("pending") and mine.get("owner"):
+        gm.push_saves(game, mine["owner"], EMU_KEY, slot_roots(rec, "mods"),
+                      mine.get("files", []), cfg, log)
+
+
+def slot_roots(rec, which):
+    """The save folders of the set waiting in its slot."""
+    return {p[0]: os.path.join(slot_dir(rec), which, p[0]) for p in save_places(rec)}
+
+
+# ---- the same as every emulator's saves, between games ----------------------
+# The Game Library's save watcher and fetch-ahead call these, so a port's
+# save reaches the NAS soon after the port writes it (however it was
+# started), under its player, and the newest save is on this PC ahead of
+# the next game.
+
+def port_running(rec):
+    """Is this port open now (its own program, or Proton running it)?"""
+    folder = os.path.realpath(rec["folder"])
+    for pid in os.listdir("/proc"):
+        if not pid.isdigit() or int(pid) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                cmd = fh.read().replace(b"\0", b" ").decode("utf-8", "replace")
+        except OSError:
+            continue
+        if folder in cmd and "cachy-console" not in cmd.split(" ")[0]:
+            return True
+    return False
+
+
+def port_player(gm, game, cfg):
+    """Whose save this is: the player who last played it on this PC, else
+    this device's player."""
+    rec = gm.load_state()["games"].get(game["id"]) or {}
+    return rec.get("owner") or default_player(gm, cfg)
+
+
+def watch_once(memory, now, cfg=None, log=lambda *a: None):
+    """One look at every port's save files, as the emulators' watcher does:
+    a save that changed and then stayed the same for the watcher's settle
+    time goes to the NAS as its player's. Returns the titles sent."""
+    cfg = cfg or config()
+    sent = []
+    for slug, rec in installs().items():
+        which = in_place(rec)
+        if which != "plain" or os.path.exists(os.path.join(mods_target(rec) or "/nonexistent",
+                                                           PLACED)):
+            # A game with mods is on, or a crash ended one: put right once
+            # nothing of it is running (the game itself holds a lock).
+            try:
+                settle(rec, cfg)
+            except OSError as e:
+                log(f"{rec.get('name')}: {e}")
+            which = in_place(rec)
+        if ":" in which:
+            continue                        # saves being swapped
+        try:
+            gm, game, places, roots = save_setup(rec, which == "mods")
+        except (OSError, KeyError, AttributeError):
+            continue
+        snap = gm.snapshot(roots)
+        view = {k: snap[k] for k in save_keys(snap, places, rec)}
+        if in_place(rec) != which:
+            continue                        # swapped while it was looked at
+        seen = memory.get(slug)
+        if seen is None or seen.get("which", "plain") != which:
+            memory[slug] = {"snap": view, "changed": set(), "when": 0, "which": which}
+            continue
+        diff = {k for k in set(view) | set(seen["snap"]) if view.get(k) != seen["snap"].get(k)}
+        seen["snap"] = view
+        if diff:
+            seen["changed"] |= diff
+            seen["when"] = now
+            continue
+        if not seen["changed"] or now - seen["when"] < gm.SAVE_SETTLE or not view:
+            continue
+        seen["changed"] = set()
+        player = port_player(gm, game, cfg)
+        state = gm.load_state()
+        mine = state["games"].get(game["id"])
+        if mine is None:
+            # Played outside Cachy Console before it ever synced here: never
+            # over a save the player already has on the NAS (both kept).
+            try:
+                nas = gm.read_save(player, game, cfg)
+            except OSError:
+                nas, player = "unknown", None
+            if nas == "unknown":
+                continue                    # the NAS is away: looked at again later
+            if nas:
+                gm.keep_conflict(player, game, EMU_KEY,
+                                 {k: gm.key_path(k, roots) for k in view},
+                                 gm.device_name(), 0, cfg)
+                state = gm.load_state()
+                state["games"][game["id"]] = {"owner": player, "emulator": EMU_KEY,
+                                              "files": sorted(view), "known": sorted(view)}
+                gm.save_state(state)
+                log(f"{game['title']}: this PC's save and {player}'s on the NAS are both "
+                    "kept; pick one on the TV.")
+                continue
+            mine = {}
+        mine = state["games"].setdefault(game["id"], mine)
+        mine.update(owner=player, emulator=EMU_KEY, files=sorted(view), pending=True)
+        mine["known"] = sorted(set(mine.get("known", [])) | set(view))
+        gm.save_state(state)
+        if not gm.saves_root(cfg) or not gm.reachable(gm.saves_root(cfg)):
+            log(f"{game['title']}: saved; sent when the NAS is back.")
+            continue
+        held = slot_lock(rec, wait=False) if which == "plain" else None
+        if which == "plain" and (held is None or in_place(rec) != which):
+            if held:
+                held.close()
+            continue                        # a game is starting: it sends it itself
+        try:
+            gm.push_saves(game, player, EMU_KEY, roots, sorted(view), cfg, log)
+            sent.append(game["title"])
+        except OSError as e:
+            log(f"{game['title']}: saved here; not sent yet ({e}).")
+        finally:
+            if held:
+                held.close()
+    return sent
+
+
+def fetch_once(cfg=None, log=lambda *a: None):
+    """While the NAS is here: each port's player's newest save on this PC,
+    as fetch-ahead does for emulator games. Never at the cost of a save: one
+    changed here since it last synced goes up instead; an open port waits."""
+    cfg = cfg or config()
+    done = []
+    for rec in installs().values():
+        if in_place(rec) != "plain":
+            continue                        # a game with mods is on
+        try:
+            gm, game, places, roots = save_setup(rec, False)
+        except (OSError, KeyError, AttributeError):
+            continue
+        mine = gm.load_state()["games"].get(game["id"]) or {}
+        owner = mine.get("owner")
+        if not owner or mine.get("pending") or "synced_version" not in mine:
+            continue
+        if port_running(rec):
+            continue
+        try:
+            nas = gm.read_save(owner, game, cfg)
+        except OSError:
+            continue
+        if not nas or nas.get("emulator") != EMU_KEY or \
+                gm.save_version(nas) <= mine["synced_version"]:
+            continue
+        held = slot_lock(rec, wait=False)
+        if held is None or in_place(rec) != "plain":
+            if held:
+                held.close()
+            continue                        # a game is starting
+        here = {k: gm.key_path(k, roots) for k in mine.get("files", [])
+                if gm.key_path(k, roots) and os.path.isfile(gm.key_path(k, roots))}
+        if mine.get("synced_hash") is not None and here and \
+                gm.save_hash(here) != mine["synced_hash"]:
+            try:
+                gm.push_saves(game, owner, EMU_KEY, roots, mine.get("files", []), cfg, log)
+            except OSError as e:
+                log(f"{game['title']}: {e}")
+            finally:
+                held.close()
+            continue
+        try:
+            gm.prepare_saves(game, owner, "continue", EMU_KEY, roots, cfg, log=lambda m: None)
+        except OSError as e:
+            log(f"{game['title']}: newest save not fetched ({e})")
+            continue
+        finally:
+            held.close()
+        done.append(game["title"])
+        log(f"{game['title']}: {owner}'s newest save is on this PC.")
+    return done
+
+
+def play(slug, player=None, choice="continue", log=say, mods=None, mods_start="fresh"):
+    """mods: True with the mods switched on, False the port as it came, None
+    the way it was last played. mods_start, for a player's first game with
+    mods: "copy" starts from a copy of their normal save, "fresh" from none."""
     rec = installs().get(slug)
     if not rec:
         entry = find(slug)
@@ -1027,27 +1596,104 @@ def play(slug, player=None, choice="continue", log=say):
         rec = installs()[slug]
     cfg = config()
     gm = games_module()
+    lock_fh = slot_lock(rec)
+    if port_running(rec):
+        # Its saves are in use: nothing is swapped or cleared under it.
+        lock_fh.close()
+        raise OSError("it is already open")
+    try:
+        if in_place(rec) != "plain":
+            swap_saves(rec, "plain")        # a game a crash ended: finished first
+        clear_mods(rec, cfg)
+        if mods is None:
+            mods = bool(rec.get("play_mods"))
+        if mods and not mods_needed(own_mods(rec, cfg)):
+            log("No mods are switched on: playing it as it came.")
+            mods = False
+        if mods != bool(rec.get("play_mods")):
+            set_play_mods(slug, mods)
+        return _play(rec, player, choice, log, cfg, gm, mods, mods_start)
+    finally:
+        try:
+            clear_mods(rec, cfg)
+            if in_place(rec) != "plain":
+                swap_saves(rec, "plain")
+        finally:
+            lock_fh.close()
+
+
+class ModsNotReady(OSError):
+    """The game with mods couldn't be set up: it isn't started at all."""
+
+
+def _play(rec, player, choice, log, cfg, gm, mods, mods_start):
+    slug = rec["slug"]
     syncing = True
     try:
         player = player or default_player(gm, cfg)
-        start_files = before_play(rec, player, choice, cfg, log)
+        if mods:
+            # The normal save is sent, then waits in its slot; the player's
+            # modded save comes in its place.
+            plain_gm, plain_game, _pl, plain_roots = save_setup(rec, modded=False)
+            mine = plain_gm.load_state()["games"].get(plain_game["id"]) or {}
+            if mine.get("pending") and mine.get("owner"):
+                try:
+                    plain_gm.push_saves(plain_game, mine["owner"], EMU_KEY, plain_roots,
+                                        mine.get("files", []), cfg, log)
+                except OSError as e:
+                    log(f"the normal save waits on this PC ({e})")
+            first = not modded_save(rec, player, cfg)
+            if first and mods_start == "copy":
+                before_play(rec, player, "continue", cfg, log)   # their normal save
+            swap_saves(rec, "mods")
+            try:
+                names = place_mods(rec, cfg, log)
+            except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+                raise ModsNotReady(f"the mods couldn't be put in place ({e})") from e
+            log(f"With mods: {', '.join(names)}")
+        start_files = before_play(rec, player, choice, cfg, log, modded=mods)
+        if mods and first and mods_start == "copy":
+            # Their modded save is empty now: it starts as a copy of the normal one.
+            _gm, _g, places, roots = save_setup(rec, modded=True)
+            src = os.path.join(slot_dir(rec), "plain")
+            try:
+                for rel in file_list(src) if os.path.isdir(src) else []:
+                    key = rel.replace(os.sep, "/")
+                    dest = key_path_of(key, roots)
+                    if dest and not os.path.exists(dest):
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(os.path.join(src, rel), dest)
+                        start_files = set(start_files) | {key}
+            except OSError as e:
+                raise ModsNotReady(f"your save couldn't be copied for the game with mods "
+                                   f"({e})") from e
+            log("Your modded game starts from a copy of your save; the normal one "
+                "stays as it is.")
     except OSError as e:
+        if isinstance(e, ModsNotReady) or (mods and in_place(rec) != "mods"):
+            raise
+        here = gm.load_state()["games"].get(save_setup(rec, mods)[1]["id"]) or {}
+        if here.get("owner") not in (None, player):
+            # Never someone else's save: it waits until the NAS has theirs.
+            raise OSError(f"the NAS can't be reached and the save on this PC is "
+                          f"{here['owner']}'s; try again once the NAS is back ({e})") from e
         warn(f"the NAS can't be reached ({e}); playing with the save on this PC")
-        start_files = set((gm.load_state()["games"].get(save_setup(rec)[1]["id"]) or {})
-                          .get("files", []))
+        start_files = set(here.get("files", []))
     except (AttributeError, KeyError, TypeError) as e:
+        if mods:
+            raise OSError(f"mods need the Game Library's saves ({e!r})") from e
         # A Game Library without saves support: the game still plays, its
         # save stays where the port keeps it.
         warn(f"saves are not synced this time ({e!r})")
         syncing, start_files = False, set()
-    before = gm.snapshot(save_setup(rec)[3]) if syncing else {}
+    before = gm.snapshot(save_setup(rec, mods)[3]) if syncing else {}
     argv, env = command(rec)
     proc = subprocess.Popen(argv, cwd=os.path.dirname(os.path.join(rec["folder"], rec["program"])),
                             env=env)
     started = time.time()
     code = proc.wait()
     if syncing:
-        after_play(rec, player, before, start_files, cfg, log)
+        after_play(rec, player, before, start_files, cfg, log, modded=mods)
     # The new version ran: the one before it is no longer needed.
     if time.time() - started > 20 and code == 0:
         all_installs = installs()
@@ -1058,32 +1704,925 @@ def play(slug, player=None, choice="continue", log=say):
     return code
 
 
+# ---- mods: the game with them, or the game as it is ------------------------
+#
+# A port's mods are never put into the port for good. They are kept on the
+# NAS, in Mods/<console>/<port folder>/ beside "PC Ports", so every PC has
+# the same ones (and the same ones switched on), and unpacked on this PC.
+# Only for a game played with mods are the ones switched on put in the
+# port's mods folder; it is emptied again when the game closes, so playing
+# without mods is the port exactly as it came.
+#
+# Modded play has saves of its own: a game of its own in the saves, <saves>/
+# <console>/<port folder> (mods)/<player>/port/, with the same versions,
+# history and all-or-nothing writes. On this PC the save set that is not
+# being played waits in a slot; a marker written before each step says which
+# set is in place, so a crash or a power cut mid-swap is always finished
+# later, never guessed at, and neither save is ever written over by the other.
+
+MODS_FOLDER = "Mods"                 # cachy-console-games leaves it out of the games
+MODS_HOME = os.path.join(XDG_DATA, NAME, "mods")
+SLOTS = os.path.join(STATE, "slots")
+MOD_META = ("manifest.json", "icon.png", "README.md", "CHANGELOG.md", "LICENSE",
+            "LICENSE.md", "LICENSE.txt")
+PLACED = ".cachy-console-mods.json"   # in the port's mods folder, while a game is on
+STORE_AGE = 6 * 3600
+THUNDERSTORE = os.environ.get("CACHY_THUNDERSTORE") or "https://thunderstore.io"
+GAMEBANANA = os.environ.get("CACHY_GAMEBANANA") or "https://gamebanana.com"
+DOC_EXT = (".txt", ".md", ".pdf", ".url", ".html", ".htm", ".nfo", ".rtf")
+
+
+def mods_of(rec):
+    """(mods folder relative to the port, [(provider, url)]) from the catalog."""
+    m = rec.get("mods")
+    if m is None:           # set up before mods were known: the catalog on this PC
+        items = (read_json(CATALOG) or {}).get("items") or []
+        entry = next((e for e in items if e.get("slug") == rec.get("slug")), None)
+        m = ((entry or {}).get("launcher") or {}).get("mods") or {}
+    path = [x for x in str(m.get("path") or "").replace("\\", "/").split("/")
+            if x and x not in (".", "..")]
+    sources = [(s.get("provider", ""), s.get("sourceUrl", "")) for s in m.get("sources") or []]
+    return ("/".join(path) if path else ""), sources
+
+
+def thunderstore_community(rec):
+    for provider, url in mods_of(rec)[1]:
+        m = re.match(r"https://thunderstore\.io/c/([A-Za-z0-9_-]+)/?$", url or "")
+        if provider == "thunderstore" and m:
+            return m.group(1)
+    return ""
+
+
+def gamebanana_game(rec):
+    """The port's game page on GameBanana, from the catalog (0: none)."""
+    for provider, url in mods_of(rec)[1]:
+        m = re.match(r"https://gamebanana\.com/(?:mods/)?games/(\d+)", url or "")
+        if provider == "gamebanana" and m:
+            return int(m.group(1))
+    return 0
+
+
+def store_names(rec):
+    return [n for n, ok in (("Thunderstore", thunderstore_community(rec)),
+                            ("GameBanana", gamebanana_game(rec))) if ok]
+
+
+def gb_get(path, timeout=30):
+    req = urllib.request.Request(f"{GAMEBANANA}/apiv11/{path}", headers={"User-Agent": NAME})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def gb_listing(gb, refresh=False):
+    """GameBanana's mods for the game page, most downloaded first (kept 6 hours)."""
+    path = os.path.join(CACHE, "mods", f"gb-{gb}.json")
+    data = read_json(path) or {}
+    if not refresh and time.time() - data.get("at", 0) < STORE_AGE and "items" in data:
+        return data["items"]
+    items = []
+    try:
+        for page in range(1, 5):
+            got = gb_get(f"Mod/Index?_nPerpage=50&_nPage={page}&_sSort=Generic_MostDownloaded"
+                         f"&_aFilters%5BGeneric_Game%5D={gb}") or {}
+            recs = got.get("_aRecords") or []
+            for r in recs:
+                if r.get("_bIsObsolete") or r.get("_bHasContentRatings") or \
+                        not r.get("_bHasFiles"):
+                    continue
+                items.append({"id": f"gb-{r['_idRow']}", "gb": r["_idRow"],
+                              "name": r.get("_sName", ""), "source": "gamebanana",
+                              "owner": (r.get("_aSubmitter") or {}).get("_sName", ""),
+                              "kind": (r.get("_aRootCategory") or {}).get("_sName", ""),
+                              "version": r.get("_sVersion") or "",
+                              "updated": int(r.get("_tsDateUpdated") or r.get("_tsDateAdded")
+                                             or 0),
+                              "likes": int(r.get("_nLikeCount") or 0), "deps": []})
+            if (got.get("_aMetadata") or {}).get("_bIsComplete", True) or not recs:
+                break
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        if "items" in data:
+            return data["items"]
+        raise OSError(f"GameBanana didn't answer ({getattr(e, 'reason', e)})") from e
+    write_json(path, {"at": time.time(), "items": items})
+    return items
+
+
+def gb_files(gb_mod):
+    """A mod's files that GameBanana's virus check passed, newest first."""
+    got = gb_get(f"Mod/{int(gb_mod)}?_csvProperties=_aFiles,_sName,_sDescription,_sVersion,"
+                 "_tsDateUpdated,_aSubmitter") or {}
+    files = [f for f in got.get("_aFiles") or []
+             if (f.get("_sAvResult") or "clean") == "clean" and f.get("_sDownloadUrl")]
+    files.sort(key=lambda f: -int(f.get("_tsDateAdded") or 0))
+    return got, files
+
+
+def mod_files(gb_mod):
+    _meta, files = gb_files(gb_mod)
+    return [{"id": f["_idRow"], "file": f.get("_sFile", ""),
+             "size": int(f.get("_nFilesize") or 0), "description": f.get("_sDescription") or "",
+             "added": int(f.get("_tsDateAdded") or 0)} for f in files]
+
+
+def unpack_mod(path, into):
+    """A mod's archive (zip, 7z, rar) into its folder: nothing outside it, no
+    links, and a lone wrapper folder taken away. Archives inside (a .o2r is a
+    zip) stay as they are."""
+    kind = sniff(path)
+    os.makedirs(into, exist_ok=True)
+    if kind == "zip":
+        _safe_unzip(path, into)
+    elif kind in ("7z", "rar"):
+        _seven(path, into)
+    else:
+        raise OSError("it isn't an archive a mod comes in (zip, 7z or rar)")
+    for root, dirs, files in os.walk(into):
+        for n in dirs + files:
+            full = os.path.join(root, n)
+            if os.path.islink(full) or not _within(into, full):
+                raise OSError("the mod has a file outside its folder")
+    entries = [e for e in os.listdir(into) if not e.startswith(".")]
+    if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])) and \
+            not os.path.isfile(os.path.join(into, "mod.toml")):
+        inner = os.path.join(into, entries[0])
+        if not os.path.isfile(os.path.join(inner, "mod.toml")):
+            for e in os.listdir(inner):
+                os.replace(os.path.join(inner, e), os.path.join(into, e))
+            os.rmdir(inner)
+    useful = [r for r in file_list(into) if not r.lower().endswith(DOC_EXT)
+              and os.path.basename(r) not in MOD_META]
+    if not useful:
+        raise OSError("there is nothing in it but notes")
+
+
+def add_gb_mod(rec, gb_mod, file_id=None, log=say, cfg=None, switch_on=True):
+    """A GameBanana mod onto the NAS and this PC, checked against GameBanana's
+    checksum and virus check."""
+    cfg = cfg or config()
+    if not gamebanana_game(rec):
+        raise OSError("this port's mods aren't on GameBanana")
+    nas = mods_nas_dir(rec, cfg)
+    if not nas:
+        raise OSError("no NAS library folder is reachable: mods are kept there, so every "
+                      "PC has them")
+    try:
+        meta, files = gb_files(gb_mod)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"GameBanana didn't answer ({getattr(e, 'reason', e)})") from e
+    if not files:
+        raise OSError("it has no file to download that passed GameBanana's virus check")
+    f = next((x for x in files if str(x["_idRow"]) == str(file_id)), None) if file_id \
+        else files[0]
+    if f is None:
+        raise OSError("that file is no longer on GameBanana")
+    mid = f"gb-{int(gb_mod)}"
+    data = mod_list(rec, cfg)
+    have = data.get(mid) or {}
+    if have.get("file_id") == f["_idRow"] and have.get("sha256"):
+        if switch_on and not have.get("on"):
+            have["on"] = True
+            write_mod_list(rec, data, cfg)
+        return data
+    folder = os.path.join(nas, mid)
+    os.makedirs(folder, exist_ok=True)
+    fname = re.sub(r"[^A-Za-z0-9._ -]+", "_", f.get("_sFile") or f"{mid}.zip").strip() or \
+        f"{mid}.zip"
+    part = os.path.join(folder, fname + ".part")
+    log(f"Downloading {meta.get('_sName')} ({max(1, int(f.get('_nFilesize') or 0) >> 20)} MB)")
+    md5, sha, size = hashlib.md5(), hashlib.sha256(), 0
+    req = urllib.request.Request(f["_sDownloadUrl"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            for chunk in iter(lambda: resp.read(1 << 20), b""):
+                md5.update(chunk)
+                sha.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
+    except (urllib.error.URLError, OSError) as e:
+        _unlink(part)
+        raise OSError(f"the download failed: {getattr(e, 'reason', e)}") from e
+    want = (f.get("_sMd5Checksum") or "").lower()
+    if (want and md5.hexdigest() != want) or (f.get("_nFilesize") and
+                                              size != int(f["_nFilesize"])):
+        _unlink(part)
+        raise OSError("the download is not the file GameBanana lists; it was thrown away")
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{mid}-", dir=local_mods_dir(rec))
+    try:
+        unpack_mod(part, work)
+    except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        _unlink(part)
+        raise OSError(f"it isn't a mod this port can use ({e})") from e
+    shutil.rmtree(work, ignore_errors=True)
+    os.replace(part, os.path.join(folder, fname))
+    for old in os.listdir(folder):
+        if old != fname:
+            _unlink(os.path.join(folder, old))
+    data = mod_list(rec, cfg)
+    data[mid] = {"id": mid, "gb": int(gb_mod), "name": meta.get("_sName", mid),
+                 "owner": (meta.get("_aSubmitter") or {}).get("_sName", ""),
+                 "version": str(f["_idRow"]), "shown_version": meta.get("_sVersion") or "",
+                 "description": re.sub(r"<[^>]+>", " ", meta.get("_sDescription") or "")[:300],
+                 "file": fname, "file_id": f["_idRow"], "sha256": sha.hexdigest(),
+                 "size": size, "deps": [], "source": "gamebanana",
+                 "updated": int(meta.get("_tsDateUpdated") or 0),
+                 "on": switch_on or bool(have.get("on")), "added": int(time.time())}
+    unpacked(rec, data[mid], cfg)
+    write_mod_list(rec, data, cfg)
+    log(f"{data[mid]['name']} is added and switched on." if switch_on else
+        f"{data[mid]['name']} is up to date.")
+    return data
+
+
+def store_listing(community, refresh=False):
+    """The mods Thunderstore has for this game, newest data at most 6 hours old."""
+    path = os.path.join(CACHE, "mods", f"{community}.json")
+    data = read_json(path) or {}
+    if not refresh and time.time() - data.get("at", 0) < STORE_AGE and "items" in data:
+        return data["items"]
+    url = f"{THUNDERSTORE}/c/{community}/api/v1/package/"
+    req = urllib.request.Request(url, headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            raw = json.load(resp)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        if "items" in data:
+            return data["items"]
+        raise OSError(f"Thunderstore didn't answer ({getattr(e, 'reason', e)})") from e
+    items = []
+    for p in raw if isinstance(raw, list) else []:
+        if p.get("is_deprecated") or p.get("has_nsfw_content") or not p.get("versions"):
+            continue
+        v = p["versions"][0]
+        items.append({"id": p["full_name"], "name": p.get("name", "").replace("_", " "),
+                      "owner": p.get("owner", ""), "version": v.get("version_number", ""),
+                      "description": v.get("description", ""), "url": v.get("download_url", ""),
+                      "size": int(v.get("file_size") or 0), "icon": v.get("icon", ""),
+                      "downloads": sum(int(x.get("downloads") or 0) for x in p["versions"]),
+                      "rating": int(p.get("rating_score") or 0),
+                      "categories": p.get("categories") or [],
+                      "deps": [d.rsplit("-", 1)[0] for d in v.get("dependencies") or []]})
+    items.sort(key=lambda x: (-x["downloads"], x["name"].lower()))
+    write_json(path, {"at": time.time(), "items": items})
+    return items
+
+
+def mods_nas_dir(rec, cfg=None):
+    """Mods/<console>/<port folder> on the library drive that holds the port."""
+    roots = [os.path.dirname(b) for b in nas_ports_dirs(cfg)]
+    roots = [r for r in roots if os.path.isdir(r)]
+    if not roots:
+        return None
+    console = rec.get("console") or "ports"
+    folder = os.path.basename(rec["folder"])
+    for r in roots:
+        if os.path.isdir(os.path.join(r, MODS_FOLDER, console, folder)):
+            return os.path.join(r, MODS_FOLDER, console, folder)
+    for r in roots:
+        if os.path.isdir(os.path.join(r, PORTS_FOLDER, folder)):
+            return os.path.join(r, MODS_FOLDER, console, folder)
+    return os.path.join(roots[0], MODS_FOLDER, console, folder)
+
+
+def local_mods_dir(rec):
+    return os.path.join(MODS_HOME, rec["slug"])
+
+
+def mod_list(rec, cfg=None):
+    """The port's mods, as the NAS has them (this PC's copy when it is away)."""
+    nas = mods_nas_dir(rec, cfg)
+    local = os.path.join(local_mods_dir(rec), "mods.json")
+    if nas and os.path.isfile(os.path.join(nas, "mods.json")):
+        data = read_json(os.path.join(nas, "mods.json"), {}) or {}
+        if data != read_json(local, None):
+            write_json(local, data)
+        return data
+    return read_json(local, {}) or {}
+
+
+def write_mod_list(rec, data, cfg=None):
+    nas = mods_nas_dir(rec, cfg)
+    if nas:
+        os.makedirs(nas, exist_ok=True)
+        write_json(os.path.join(nas, "mods.json"), data)
+    write_json(os.path.join(local_mods_dir(rec), "mods.json"), data)
+
+
+def mods_needed(data):
+    """The mods switched on and every mod they need, in the order to load them."""
+    order, seen = [], set()
+
+    def add(mid, chain=()):
+        if mid in seen or mid in chain or mid not in data:
+            return
+        for dep in data[mid].get("deps") or []:
+            add(dep, (*chain, mid))
+        seen.add(mid)
+        order.append(mid)
+    for mid in sorted(data):
+        if data[mid].get("on"):
+            add(mid)
+    return order
+
+
+def _safe_unzip(zpath, into):
+    """Unpack a mod: every name inside its folder, nothing else."""
+    with zipfile.ZipFile(zpath) as z:
+        for info in z.infolist():
+            name = info.filename.replace("\\", "/")
+            target = os.path.join(into, *[p for p in name.split("/") if p not in ("", ".")])
+            if ".." in name.split("/") or not _within(into, target):
+                raise OSError(f"the mod has a file outside its folder ({name})")
+            if info.is_dir():
+                os.makedirs(target, exist_ok=True)
+                continue
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with z.open(info) as src, open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+
+
+def _sha256(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def unpacked(rec, mod, cfg=None):
+    """This PC's unpacked copy of a mod, from the NAS's file (checked first)."""
+    dest = os.path.join(local_mods_dir(rec), mod["id"])
+    stamp = os.path.join(dest, ".cachy-console-version")
+    try:
+        with open(stamp) as fh:
+            if fh.read().strip() == f"{mod.get('version')} {mod.get('sha256')}":
+                return dest
+    except OSError:
+        pass
+    if mod.get("source") == "own":
+        if mod["id"] == "added-by-hand":
+            nas = mods_nas_dir(rec, cfg)
+            return merge_by_hand(dest, nas and os.path.join(nas, "added-by-hand"))
+        return dest if os.path.isdir(dest) else None
+    nas = mods_nas_dir(rec, cfg)
+    zpath = nas and os.path.join(nas, mod["id"], mod.get("file", ""))
+    if not zpath or not os.path.isfile(zpath):
+        return dest if os.path.isdir(dest) else None
+    if _sha256(zpath) != mod.get("sha256"):
+        raise OSError(f"{mod['name']}: the file on the NAS changed since it was added; "
+                      "add the mod again")
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{mod['id']}-", dir=local_mods_dir(rec))
+    try:
+        if mod.get("source") == "gamebanana":
+            unpack_mod(zpath, work)
+        else:
+            _safe_unzip(zpath, work)
+        with open(os.path.join(work, ".cachy-console-version"), "w") as fh:
+            fh.write(f"{mod.get('version')} {mod.get('sha256')}\n")
+    except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise OSError(f"{mod['name']} could not be unpacked ({e})") from e
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(work, dest)
+    return dest
+
+
+def add_mod(rec, mod_id, log=say, cfg=None, switch_on=True):
+    """A mod from the port's Thunderstore page, and every mod it needs, onto
+    the NAS and this PC. The one picked is switched on."""
+    cfg = cfg or config()
+    community = thunderstore_community(rec)
+    if not community:
+        raise OSError("this port's mods aren't on Thunderstore; put them in its folder in "
+                      f"{MODS_FOLDER} on your NAS and they show up here")
+    nas = mods_nas_dir(rec, cfg)
+    if not nas:
+        raise OSError("no NAS library folder is reachable: mods are kept there, so every "
+                      "PC has them")
+    listing = {m["id"]: m for m in store_listing(community)}
+    if mod_id not in listing:
+        raise OSError(f"{mod_id} is not one of this port's mods")
+    data = mod_list(rec, cfg)
+    want, todo = [mod_id], []
+    while want:
+        mid = want.pop()
+        if mid in todo or mid not in listing:
+            continue
+        todo.append(mid)
+        want.extend(listing[mid]["deps"])
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
+    for mid in reversed(todo):
+        m = listing[mid]
+        have = data.get(mid) or {}
+        if have.get("version") == m["version"] and have.get("sha256"):
+            if mid == mod_id and switch_on:
+                have["on"] = True
+            continue
+        folder = os.path.join(nas, mid)
+        os.makedirs(folder, exist_ok=True)
+        fname = f"{mid}-{m['version']}.zip"
+        part = os.path.join(folder, fname + ".part")
+        log(f"Downloading {m['name']} {m['version']} ({max(1, m['size'] >> 20)} MB)")
+        req = urllib.request.Request(m["url"], headers={"User-Agent": NAME})
+        h, size = hashlib.sha256(), 0
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                for chunk in iter(lambda: resp.read(1 << 20), b""):
+                    h.update(chunk)
+                    size += len(chunk)
+                    out.write(chunk)
+        except (urllib.error.URLError, OSError) as e:
+            _unlink(part)
+            raise OSError(f"the download failed: {getattr(e, 'reason', e)}") from e
+        if m["size"] and size != m["size"]:
+            _unlink(part)
+            raise OSError(f"{m['name']}: the download is not the size Thunderstore lists; "
+                          "it was thrown away")
+        if not zipfile.is_zipfile(part):
+            _unlink(part)
+            raise OSError(f"{m['name']}: the download is not a mod package")
+        os.replace(part, os.path.join(folder, fname))
+        for old in os.listdir(folder):
+            if old != fname and old.endswith(".zip"):
+                _unlink(os.path.join(folder, old))
+        data[mid] = {"id": mid, "name": m["name"], "owner": m["owner"],
+                     "version": m["version"], "description": m["description"],
+                     "file": fname, "sha256": h.hexdigest(), "size": size,
+                     "deps": m["deps"], "source": "thunderstore", "icon": m["icon"],
+                     "on": (mid == mod_id and switch_on) or bool(have.get("on")),
+                     "added": int(time.time())}
+        unpacked(rec, data[mid], cfg)
+    write_mod_list(rec, data, cfg)
+    log(f"{listing[mod_id]['name']} is added and switched on." if switch_on else
+        f"{listing[mod_id]['name']} is up to date ({listing[mod_id]['version']}).")
+    return data
+
+
+def mod_updates(rec, cfg=None, refresh=False):
+    """{mod id: newer version} for the Thunderstore mods added to this port."""
+    community = thunderstore_community(rec)
+    gb = gamebanana_game(rec)
+    data = mod_list(rec, cfg)
+    out = {}
+    if community and any(m.get("source") == "thunderstore" for m in data.values()):
+        listing = {m["id"]: m for m in store_listing(community, refresh=refresh)}
+        out.update({mid: listing[mid]["version"] for mid, m in data.items()
+                    if m.get("source") == "thunderstore" and mid in listing
+                    and listing[mid]["version"] != m.get("version")})
+    if gb and any(m.get("source") == "gamebanana" for m in data.values()):
+        listing = {m["id"]: m for m in gb_listing(gb, refresh=refresh)}
+        out.update({mid: listing[mid]["version"] or "newer" for mid, m in data.items()
+                    if m.get("source") == "gamebanana" and mid in listing
+                    and listing[mid]["updated"] > m.get("updated", 0)})
+    return out
+
+
+def update_mods(rec, log=say, cfg=None):
+    """Every mod of this port to its newest version (and any new mod it needs);
+    which are on stays as it was. Returns how many were updated."""
+    cfg = cfg or config()
+    news = mod_updates(rec, cfg, refresh=True)
+    data = mod_list(rec, cfg)
+    for mid in sorted(news):
+        if data.get(mid, {}).get("source") != "gamebanana":
+            add_mod(rec, mid, log, cfg, switch_on=False)
+            continue
+        old = os.path.splitext(data[mid].get("file", ""))[0].lower()
+        files = mod_files(data[mid]["gb"])
+        if not files:
+            continue
+        # The file like the one added before, when the mod offers several.
+        pick = max(files, key=lambda f: (len(os.path.commonprefix(
+            [old, os.path.splitext(f["file"])[0].lower()])), f["added"]))
+        add_gb_mod(rec, data[mid]["gb"], pick["id"], log, cfg, switch_on=False)
+    return len(news)
+
+
+def mods_store(cfg=None):
+    """Each port set up here that takes mods: what is added, on, and newer."""
+    cfg = cfg or config()
+    rows = []
+    for slug, rec in sorted(installs().items(), key=lambda x: (x[1].get("name") or "").lower()):
+        path, sources = mods_of(rec)
+        if not path:
+            continue
+        data = mod_list(rec, cfg)
+        try:
+            news = mod_updates(rec, cfg)
+        except OSError:
+            news = {}
+        rows.append({"slug": slug, "name": rec.get("name"), "project": rec.get("project"),
+                     "console": rec.get("console"), "games": rec.get("games") or [],
+                     "added": len(data), "on": len(mods_needed(data)),
+                     "updates": len(news), "store": bool(store_names(rec)),
+                     "stores": store_names(rec),
+                     "sources": [p for p, _u in sources],
+                     "play_with": bool(rec.get("play_mods"))})
+    return rows
+
+
+def own_mods(rec, cfg=None):
+    """Mods put in the port's NAS folder by hand: shown and switched like the rest."""
+    nas = mods_nas_dir(rec, cfg)
+    if not nas or not os.path.isdir(nas):
+        return mod_list(rec, cfg)
+    data = mod_list(rec, cfg)
+    changed = False
+    for name in sorted(os.listdir(nas)):
+        path = os.path.join(nas, name)
+        if name.startswith(".") or name == "mods.json" or name in data:
+            continue
+        if not (os.path.isdir(path) or name.lower().endswith((".nrm", ".o2r", ".otr", ".zip"))):
+            continue
+        data[name] = {"id": name, "name": os.path.splitext(name)[0].replace("_", " "),
+                      "owner": "", "version": "", "source": "own", "deps": [], "on": False,
+                      "nas": name, "added": int(time.time())}
+        changed = True
+    if changed:
+        write_mod_list(rec, data, cfg)
+    return data
+
+
+def merge_by_hand(here, nas):
+    """The "added by hand" files on this PC and the NAS made the same by adding
+    what each lacks: they are someone's own, so nothing is replaced or deleted."""
+    for a, b in ((nas, here), (here, nas)):
+        if not a or not b or not os.path.isdir(a):
+            continue
+        try:
+            for rel in file_list(a):
+                if rel == ".cachy-console-version" or os.path.exists(os.path.join(b, rel)):
+                    continue
+                os.makedirs(os.path.dirname(os.path.join(b, rel)), exist_ok=True)
+                shutil.copy2(os.path.join(a, rel), os.path.join(b, rel))
+        except OSError:
+            pass                            # the NAS away: tried again next time
+    return here if os.path.isdir(here) else None
+
+
+def own_unpacked(rec, mod, cfg=None):
+    """A mod put on the NAS by hand, copied to this PC as it is."""
+    nas = mods_nas_dir(rec, cfg)
+    src = nas and os.path.join(nas, mod.get("nas", ""))
+    dest = os.path.join(local_mods_dir(rec), mod["id"])
+    if mod["id"] == "added-by-hand":
+        return merge_by_hand(dest, nas and os.path.join(nas, "added-by-hand"))
+    if not src or not os.path.exists(src):
+        return dest if os.path.isdir(dest) else None
+    stamp = os.path.join(dest, ".cachy-console-version")
+    mtime = str(int(max([os.path.getmtime(os.path.join(d, f)) for d, _s, fs in os.walk(src)
+                         for f in fs] or [os.path.getmtime(src)])))
+    try:
+        with open(stamp) as fh:
+            if fh.read().strip() == f"own {mtime}":
+                return dest
+    except OSError:
+        pass
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
+    work = tempfile.mkdtemp(prefix=".own-", dir=local_mods_dir(rec))
+    try:
+        if os.path.isdir(src):
+            shutil.rmtree(work)
+            shutil.copytree(src, work, symlinks=False)
+        elif src.lower().endswith(".zip"):
+            _safe_unzip(src, work)
+        else:
+            shutil.copy2(src, os.path.join(work, os.path.basename(src)))
+        with open(os.path.join(work, ".cachy-console-version"), "w") as fh:
+            fh.write(f"own {mtime}\n")
+    except (OSError, zipfile.BadZipFile) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        raise OSError(f"{mod['name']} could not be copied ({e})") from e
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(work, dest)
+    return dest
+
+
+def set_mod(rec, mod_id, on=None, remove=False, cfg=None):
+    data = own_mods(rec, cfg)
+    if mod_id not in data:
+        raise OSError(f"{mod_id} is not one of this port's mods")
+    if remove:
+        mod = data.pop(mod_id)
+        nas = mods_nas_dir(rec, cfg)
+        if nas and mod.get("source") != "own":
+            shutil.rmtree(os.path.join(nas, mod_id), ignore_errors=True)
+        if mod.get("source") == "own":       # the person's own: kept, only switched off
+            data[mod_id] = {**mod, "on": False}
+        else:
+            shutil.rmtree(os.path.join(local_mods_dir(rec), mod_id), ignore_errors=True)
+    else:
+        data[mod_id]["on"] = bool(on)
+    write_mod_list(rec, data, cfg)
+    return data
+
+
+def mods_summary(rec, cfg=None):
+    data = own_mods(rec, cfg)
+    needed = mods_needed(data)
+    try:
+        updates = mod_updates(rec, cfg)
+    except OSError:
+        updates = {}
+    rows = []
+    for mid, m in sorted(data.items(), key=lambda x: x[1].get("name", "").lower()):
+        by = sorted(data[o]["name"] for o in needed if mid in (data[o].get("deps") or [])
+                    and o != mid)
+        rows.append({**m, "version": m.get("shown_version", m.get("version", "")),
+                     "needed": mid in needed, "needed_by": by,
+                     "newer": updates.get(mid, "")})
+    path, sources = mods_of(rec)
+    return {"mods": rows, "on": len(needed), "folder": path,
+            "store": bool(store_names(rec)), "stores": store_names(rec),
+            "sources": [p for p, _u in sources], "play_with": bool(rec.get("play_mods"))
+            and bool(needed), "nas": mods_nas_dir(rec, cfg), "updates": updates}
+
+
+def set_play_mods(slug, on):
+    all_installs = installs()
+    if slug not in all_installs:
+        raise OSError("it is not on this PC")
+    all_installs[slug]["play_mods"] = bool(on)
+    write_json(INSTALLED, all_installs)
+
+
+# -- the port's mods folder: filled for a game with mods, empty otherwise
+
+def mods_target(rec):
+    path, _sources = mods_of(rec)
+    return os.path.join(rec["folder"], path) if path else None
+
+
+def clear_mods(rec, cfg=None):
+    """The port's mods folder back to how the port came: what was put there for
+    a game goes, and anything else put there by hand is kept as a mod (off)."""
+    target = mods_target(rec)
+    if not target or not os.path.isdir(target):
+        return
+    manifest = os.path.join(target, PLACED)
+    placed = (read_json(manifest, {}) or {}).get("placed") or []
+    for rel in sorted(placed, key=len, reverse=True):
+        p = os.path.join(target, rel)
+        if _within(target, p) and (os.path.isfile(p) or os.path.islink(p)):
+            _unlink(p)
+    _unlink(manifest)
+    shipped = set(rec.get("files") or {})
+    loose = []
+    for rel in file_list(target):
+        if os.path.relpath(os.path.join(target, rel), rec["folder"]) not in shipped:
+            loose.append(rel)
+    if loose:
+        dest = os.path.join(local_mods_dir(rec), "added-by-hand")
+        for rel in loose:
+            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+            if os.path.exists(os.path.join(dest, rel)):     # both kept
+                base, ext = os.path.splitext(rel)
+                rel_to = f"{base}-{time.strftime('%Y%m%d-%H%M%S')}{ext}"
+            else:
+                rel_to = rel
+            shutil.move(os.path.join(target, rel), os.path.join(dest, rel_to))
+        rec_mod = {"id": "added-by-hand", "name": "Added by hand", "owner": "",
+                   "version": "", "source": "own", "deps": [], "on": False,
+                   "added": int(time.time())}
+        nas = mods_nas_dir(rec, cfg)
+        if nas:                             # on the NAS too, so every PC has it
+            try:
+                shutil.copytree(dest, os.path.join(nas, "added-by-hand"), dirs_exist_ok=True)
+                rec_mod["nas"] = "added-by-hand"
+            except OSError:
+                pass
+        data = mod_list(rec, cfg)
+        data.setdefault("added-by-hand", rec_mod)
+        write_mod_list(rec, data, cfg)
+    for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
+        if dirpath != target:
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+
+
+def place_mods(rec, cfg=None, log=say):
+    """The mods switched on (and those they need) into the port's mods folder."""
+    cfg = cfg or config()
+    target = mods_target(rec)
+    if not target:
+        raise OSError("this port has no mods folder")
+    clear_mods(rec, cfg)
+    data = own_mods(rec, cfg)
+    order = mods_needed(data)
+    os.makedirs(target, exist_ok=True)
+    plan = []                                   # (source file, relative destination)
+    for mid in order:
+        mod = data[mid]
+        src = own_unpacked(rec, mod, cfg) if mod.get("source") == "own" and mod.get("nas") \
+            else unpacked(rec, mod, cfg)
+        if not src:
+            log(f"{mod['name']} is not on this PC or the NAS; left out this time")
+            continue
+        files = [r for r in file_list(src) if r != ".cachy-console-version"]
+        folder_mod = os.path.isfile(os.path.join(src, "mod.toml")) or \
+            any(os.sep in r for r in files if not r.startswith(MOD_META))
+        for rel in files:
+            if not folder_mod and (rel in MOD_META or rel.lower().endswith(DOC_EXT)):
+                continue
+            dest = os.path.join(safe_mod_name(mid), rel) if folder_mod else rel
+            plan.append((os.path.join(src, rel), dest))
+    kept, taken = [], set()
+    for src, rel in plan:
+        if rel in taken or os.path.lexists(os.path.join(target, rel)):
+            log(f"{rel} is there already; the first one is used")
+            continue
+        taken.add(rel)
+        kept.append((src, rel))
+    plan = kept
+    write_json(os.path.join(target, PLACED), {"placed": [d for _s, d in plan]})
+    for src, rel in plan:
+        dest = os.path.join(target, rel)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copy2(src, dest)
+    return [data[m]["name"] for m in order]
+
+
+def safe_mod_name(text):
+    return re.sub(r"[^A-Za-z0-9._-]+", "_", text) or "mod"
+
+
+# -- which save set is in the port's folders
+
+def slot_dir(rec):
+    return os.path.join(SLOTS, rec["slug"])
+
+
+def in_place(rec):
+    try:
+        with open(os.path.join(slot_dir(rec), "in-place")) as fh:
+            return fh.read().strip() or "plain"
+    except OSError:
+        return "plain"
+
+
+def _mark(rec, value):
+    os.makedirs(slot_dir(rec), exist_ok=True)
+    path = os.path.join(slot_dir(rec), "in-place")
+    with open(path + ".new", "w") as fh:
+        fh.write(value + "\n")
+        fh.flush()
+        os.fsync(fh.fileno())
+    os.replace(path + ".new", path)
+
+
+def _move_keys(keys, roots, into):
+    for key in sorted(keys):
+        src = key_path_of(key, roots)
+        if not src or not os.path.isfile(src):
+            continue
+        dest = os.path.join(into, key)
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        shutil.move(src, dest)
+
+
+def key_path_of(key, roots):
+    label, _, rel = key.partition("/")
+    return os.path.join(roots[label], rel) if roots.get(label) else None
+
+
+def swap_saves(rec, want):
+    """Put the `want` save set ("plain" or "mods") in the port's folders, the
+    other one in its slot. Finishes a swap a crash left half done."""
+    gm, _game, places, roots = save_setup(rec)
+    mark = in_place(rec)
+    if mark == want:
+        return
+    target, _, phase = mark.partition(":")
+    if not phase:                       # a new swap, from the set in place now
+        target, phase = want, "out"
+        gone = "mods" if want == "plain" else "plain"
+        stale = os.path.join(slot_dir(rec), gone)
+        if os.path.isdir(stale) and file_list(stale):
+            # Never expected: whatever is there is kept, never mixed in.
+            shutil.move(stale, os.path.join(STATE, "kept",
+                                            f"{rec['slug']}-{gone}-{time.strftime('%Y%m%d-%H%M%S')}"))
+        _mark(rec, f"{target}:out")
+    gone = "mods" if target == "plain" else "plain"
+    if phase == "out":
+        keys = save_keys(gm.snapshot(roots), places, rec)
+        _move_keys(keys, roots, os.path.join(slot_dir(rec), gone))
+        _mark(rec, f"{target}:in")
+    come = os.path.join(slot_dir(rec), target)
+    if os.path.isdir(come):
+        for rel in file_list(come):
+            key = rel.replace(os.sep, "/")
+            dest = key_path_of(key, roots)
+            if not dest:
+                continue
+            if os.path.exists(dest):        # nothing should be there: kept, not lost
+                gm.stash({key}, roots, f"{os.path.basename(rec['folder'])}-in-the-way")
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.move(os.path.join(come, rel), dest)
+        shutil.rmtree(come, ignore_errors=True)
+    _mark(rec, target)
+    if target != want:                  # the half-done one was the other way
+        swap_saves(rec, want)
+
+
+def slot_lock(rec, wait=True):
+    """Held by a game being played; the save watcher keeps off while it is."""
+    os.makedirs(SLOTS, exist_ok=True)
+    fh = open(os.path.join(SLOTS, f"{rec['slug']}.lock"), "w")
+    try:
+        fcntl.flock(fh, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
+    except BlockingIOError:
+        fh.close()
+        return None
+    return fh
+
+
+@contextlib.contextmanager
+def settled(rec, cfg=None):
+    """With no game of it on: the normal save back in place and the mods folder
+    empty, whatever a crash left; yields True holding the slot's lock, so no
+    game starts (and no swap begins) until the block ends. False while it is
+    being played."""
+    fh = slot_lock(rec, wait=False)
+    if fh is None or port_running(rec):
+        if fh:
+            fh.close()
+        yield False
+        return
+    try:
+        if in_place(rec) != "plain":
+            swap_saves(rec, "plain")
+        target = mods_target(rec)
+        if target and os.path.exists(os.path.join(target, PLACED)):
+            clear_mods(rec, cfg)
+        yield True
+    finally:
+        fh.close()
+
+
+def settle(rec, cfg=None):
+    with settled(rec, cfg) as ok:
+        return ok
+
+
+def modded_save(rec, player, cfg=None):
+    """Has this player played this port with mods before (here or on the NAS)?"""
+    cfg = cfg or config()
+    gm, game, _p, _r = save_setup(rec, modded=True)
+    mine = gm.load_state()["games"].get(game["id"]) or {}
+    if mine.get("owner") == player and mine.get("files"):
+        return True
+    try:
+        return bool(gm.read_save(player, game, cfg))
+    except OSError:
+        return False
+
+
 # ---- the daily run ----------------------------------------------------------
 
 
 def sync(quiet=False):
+    """Newer builds of the ports set up on this PC, never a port nobody
+    chose: a port is only made from a game when its player picks it."""
     cfg = config()
     log = (lambda *a: None) if quiet else say
-    if not is_on(cfg, "DECOMPS_AUTO_DOWNLOAD"):
-        log("Automatic downloads are off (DECOMPS_AUTO_DOWNLOAD).")
+    if not is_on(cfg, "DECOMPS_AUTO_UPDATE"):
+        log("Updates are off (DECOMPS_AUTO_UPDATE).")
+        return 0
+    mine = installs()
+    if not mine:
+        log("No ports are set up on this PC.")
         return 0
     items = catalog(refresh=True)
     failed = 0
-    for entry, _games in owned_ports(items):
-        if not pick_asset_ok(entry):
+    for slug, rec in mine.items():
+        entry = find(slug, items)
+        if not entry:
             continue
         try:
+            build = build_for(entry)
+            if build.get("none") or build.get("version") == rec.get("version"):
+                continue
             download(entry, log=log, cfg=cfg)
+            install(entry, log=log, cfg=cfg)
         except OSError as e:
             failed += 1
-            warn(f"{entry['slug']}: {e}")
+            warn(f"{slug}: {e}")
+    # The mods added to them: their newest versions, on the NAS for every PC.
+    for slug, rec in installs().items():
+        if not mods_of(rec)[0] or not is_on(cfg, "DECOMPS_MODS_UPDATE"):
             continue
-        rec = installs().get(entry["slug"])
-        if rec and is_on(cfg, "DECOMPS_AUTO_UPDATE"):
-            try:
-                install(entry, log=log, cfg=cfg)
-            except OSError as e:
-                warn(f"{entry['slug']}: {e}")
+        try:
+            update_mods(rec, log, cfg)
+        except OSError as e:
+            failed += 1
+            warn(f"{slug} mods: {e}")
     return 1 if failed else 0
 
 
@@ -1117,6 +2656,7 @@ def main(argv):
         if cmd == "list":
             items = catalog()
             games = library()
+            builds = read_json(BUILDS, {})
             rows = []
             kind = args[args.index("--kind") + 1] if "--kind" in args[:-1] else ""
             tag = args[args.index("--tag") + 1].lower() if "--tag" in args[:-1] else ""
@@ -1130,7 +2670,7 @@ def main(argv):
                     continue
                 if tag and tag not in tags(e):
                     continue
-                rows.append(summary(e, have))
+                rows.append({**summary(e, have), "build": builds.get(e["slug"])})
             if as_json:
                 print(json.dumps(rows))
             else:
@@ -1149,6 +2689,14 @@ def main(argv):
                 print(json.dumps(s))
             else:
                 for k, v in s.items():
+                    say(f"{k:12} {v}")
+            return 0
+        if cmd == "info" and pos:
+            out = info(find(pos[0]))
+            if as_json:
+                print(json.dumps(out))
+            else:
+                for k, v in out.items():
                     say(f"{k:12} {v}")
             return 0
         if cmd == "check" and pos:
@@ -1182,7 +2730,99 @@ def main(argv):
             return 0
         if cmd == "play" and pos:
             who = args[args.index("--player") + 1] if "--player" in args[:-1] else None
-            return play(pos[0], who, "new" if "--new" in args else "continue")
+            with_mods = True if "--mods" in args else False if "--no-mods" in args else None
+            start = args[args.index("--mods-start") + 1] if "--mods-start" in args[:-1] \
+                else "fresh"
+            return play(pos[0], who, "new" if "--new" in args else "continue",
+                        mods=with_mods, mods_start=start)
+        if cmd == "mods" and pos:
+            rec = installed(pos[0])
+            out = mods_summary(rec)
+            if as_json:
+                print(json.dumps(out))
+            else:
+                for m in out["mods"]:
+                    state = "on " if m.get("on") else "dep" if m["needed"] else "off"
+                    say(f"[{state}] {m['name']} {m.get('version', '')}"
+                        + (f"  (needed by {', '.join(m['needed_by'])})" if m["needed_by"] else ""))
+                say(f"{out['on']} in use; played {'with' if out['play_with'] else 'without'} mods")
+            return 0
+        if cmd == "mods-find" and pos:
+            rec = installed(pos[0])
+            community, gb = thunderstore_community(rec), gamebanana_game(rec)
+            if not community and not gb:
+                raise OSError("this port's mods aren't on Thunderstore or GameBanana")
+            items, errors = [], []
+            for ok, listing in ((community, lambda: store_listing(
+                    community, refresh="--refresh" in args)),
+                    (gb, lambda: gb_listing(gb, refresh="--refresh" in args))):
+                if ok:
+                    try:
+                        items += listing()
+                    except OSError as e:
+                        errors.append(str(e))
+            if errors and not items:
+                raise OSError(errors[0])
+            have = mod_list(rec)
+            rows = [{**m, "added": m["id"] in have} for m in items]
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                for m in rows[:50]:
+                    say(f"{m['id']:50} {m.get('downloads', 0):>8}  "
+                        f"{m.get('size', 0) >> 20:>5} MB" + ("  added" if m["added"] else ""))
+            return 0
+        if cmd == "mods-files" and len(pos) > 1:
+            rows = mod_files(pos[1].removeprefix("gb-")) if pos[1].startswith("gb-") else []
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                for f in rows:
+                    say(f"{f['id']:>9}  {f['file']}  {f['size'] >> 20} MB")
+            return 0
+        if cmd == "mods-add" and len(pos) > 1:
+            with lock():
+                if pos[1].startswith("gb-"):
+                    add_gb_mod(installed(pos[0]), pos[1].removeprefix("gb-"),
+                               pos[2] if len(pos) > 2 else None)
+                else:
+                    add_mod(installed(pos[0]), pos[1])
+            return 0
+        if cmd in ("mods-on", "mods-off", "mods-remove") and len(pos) > 1:
+            with lock():
+                set_mod(installed(pos[0]), pos[1], on=cmd == "mods-on",
+                        remove=cmd == "mods-remove")
+            return 0
+        if cmd == "mods-store":
+            rows = mods_store()
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                for r in rows:
+                    say(f"{r['project'] or r['name']}: {r['added']} added, {r['on']} on"
+                        + (f", {r['updates']} newer" if r["updates"] else ""))
+            return 0
+        if cmd == "mods-update":
+            todo = [installed(pos[0])] if pos else [installs()[s] for s in installs()]
+            n = 0
+            with lock():
+                for rec in todo:
+                    if mods_of(rec)[0]:
+                        n += update_mods(rec)
+            say(f"{n} mod{'s' if n != 1 else ''} updated." if n else "Every mod is up to date.")
+            return 0
+        if cmd == "mods-play" and len(pos) > 1:
+            set_play_mods(pos[0], pos[1] in ("on", "with", "yes", "1"))
+            return 0
+        if cmd == "mods-save" and pos:
+            who = args[args.index("--player") + 1] if "--player" in args[:-1] else None
+            rec = installed(pos[0])
+            got = modded_save(rec, who or default_player(games_module(), config()))
+            if as_json:
+                print(json.dumps({"exists": got}))
+            else:
+                say("has a modded save" if got else "no modded save yet")
+            return 0
         if cmd == "push-pending":
             return push_pending(log=(lambda *a: None) if "--quiet" in args else say)
         if cmd == "status":

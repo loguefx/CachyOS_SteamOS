@@ -28,6 +28,8 @@ import time
 
 HOME = tempfile.mkdtemp(prefix="cc-games-")
 os.environ["HOME"] = HOME
+os.environ["CACHY_DECOMPS_TOOL"] = ""    # never the expansion added on this PC
+os.environ["CACHY_DOLPHIN_TOOL"] = ""    # never this PC's Dolphin: a test brings its own
 os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
 os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
 os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
@@ -44,6 +46,13 @@ g.LIBRARY_LOOK_EVERY = 10 ** 6           # no looks at the NAS behind the tests'
 g.steam_page = lambda wait=2: None
 
 FAILURES = []
+
+
+def unarm(GLib, source):
+    """A test's safety stop taken away once its loop is over, so it can never
+    end a later test's loop."""
+    if GLib.MainContext.default().find_source_by_id(source):
+        GLib.source_remove(source)
 
 
 def check(label, got, want):
@@ -300,6 +309,11 @@ def test_scan():
           ["Crash (USA).bin", "Crash (USA).cue"])
     check("ids are stable", g.game_id(crash["rel"]), crash["id"])
     check("summary printed", "games in" in out, True)
+
+
+def read_bytes(path):
+    with open(path, "rb") as fh:
+        return fh.read()
 
 
 def snes(title="Super Metroid"):
@@ -1807,8 +1821,9 @@ def test_download_queue():
             Gtk.main_quit()
             return False
         GLib.idle_add(go)
-        GLib.timeout_add(20000, Gtk.main_quit)
+        guard = GLib.timeout_add(20000, Gtk.main_quit)
         Gtk.main()
+        unarm(GLib, guard)
         check("both downloaded, one after the other, with the player's save set up",
               ([g.is_installed(x) for x in games],
                g.load_state()["games"][games[1]["id"]].get("owner")), ([True, True], "Queue"))
@@ -1888,8 +1903,9 @@ def test_save_screens():
             Gtk.main_quit()
             return False
         GLib.idle_add(step1)
-        GLib.timeout_add(15000, Gtk.main_quit)
+        guard = GLib.timeout_add(15000, Gtk.main_quit)
         Gtk.main()
+        unarm(GLib, guard)
     finally:
         pass
     check("both saves offered, by where they were made",
@@ -1997,8 +2013,9 @@ def test_health():
         Gtk.main_quit()
         return False
     GLib.idle_add(go)
-    GLib.timeout_add(30000, Gtk.main_quit)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     check("the last tab is Check, and it ends with a bug report",
           ("Make a bug report" in seen, "Check again" in seen), (True, True))
 
@@ -2123,8 +2140,9 @@ def test_second_device():
         GLib.timeout_add(900, step)
         return False
     GLib.idle_add(go)
-    GLib.timeout_add(20000, Gtk.main_quit)
+    guard = GLib.timeout_add(20000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     g.discover_nas, g.list_shares, g.connect_share = real
     check("the NAS found is offered first", "My NAS" in seen.get("find", []), True)
     check("then its shares", "Games" in seen.get("share", []), True)
@@ -2415,6 +2433,33 @@ def test_netplay():
                  "-C", "Dolphin.NetPlay.HostCode=1a2b3c4d"])
     check("hosting: no code", "Dolphin.NetPlay.HostCode" in " ".join(
         g.netplay_command("/l/d.sh", "Logue")), False)
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "Europe/Berlin"
+    try:
+        friends = g.netplay_command("/l/d.sh", "Logue", public=False, title="Mario Kart")
+        anyone = g.netplay_command("/l/d.sh", "Logue", public=True,
+                                   title="Double Dash = 2\nplayers")
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+    check("friends only: kept out of the public list, nothing else said",
+          (friends[-2:], "IndexName" in " ".join(friends)),
+          (["-C", "Dolphin.NetPlay.UseIndex=False"], False))
+    check("anyone: listed under the game's title (no '=' or new line), no password, "
+          "the region of this PC; the player's name only as Dolphin's nickname",
+          (anyone[-8:], sum("Logue" in a for a in anyone)),
+          (["-C", "Dolphin.NetPlay.UseIndex=True",
+            "-C", "Dolphin.NetPlay.IndexName=Double Dash   2 players",
+            "-C", "Dolphin.NetPlay.IndexPassword=", "-C", "Dolphin.NetPlay.IndexRegion=EU"], 1))
+    check("joining: who can join is the host's to say", "UseIndex" in " ".join(
+        g.netplay_command("/l/d.sh", "Logue", "1a2b3c4d", public=True)), False)
+    check("regions from the time zone",
+          [g.netplay_region(z) for z in ("America/Los_Angeles", "America/Sao_Paulo",
+                                         "Europe/Paris", "Asia/Tokyo", "Australia/Sydney",
+                                         "Africa/Cairo", "UTC", "")],
+          ["NA", "SA", "EU", "EA", "OC", "AF", "NA", "NA"])
     players = [{"name": "Logue", "status": "OK", "version": "2609b Linux"},
                {"name": "Sam", "status": "OK", "version": "2609b Windows"},
                {"name": "Kai", "status": "Not Found", "version": "2603 Windows"}]
@@ -2457,8 +2502,8 @@ def test_netplay():
     g.disc_header = lambda *a: {"id": "GZLE01", "revision": "0", "name": "X"}
     g.netplay_firewall = lambda *a, **k: "blocked"
     ran, seen = [], {}
-    st.run_netplay = lambda game, launcher, player, head, version, code=None: ran.append(
-        (player, head["id"], version, code))
+    st.run_netplay = lambda game, launcher, player, head, version, code=None, public=None: \
+        ran.append((player, head["id"], version, code, public))
 
     def texts(w):
         out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
@@ -2478,6 +2523,11 @@ def test_netplay():
              lambda: typed("1A2B 3C4D"),
              lambda: st.dolphin_online(game, "/l/dolphin.sh", "Alex"),
              lambda: st.on_action("start"),                            # Start = A here
+             lambda: seen.update(who=texts(st.win)),
+             lambda: st.on_action("a"),                                # friends with the code
+             lambda: st.dolphin_online(game, "/l/dolphin.sh", "Alex"),
+             lambda: st.on_action("a"),                                # Host a game
+             lambda: (st.on_action("down"), st.on_action("a")),        # Anyone
              lambda: Gtk.main_quit()]
 
     def step():
@@ -2500,8 +2550,15 @@ def test_netplay():
            "Traversal Server" in page, "firewall" in page), (True, True, True, True))
     check("a wrong code is said, and asked again",
           any("isn't a NetPlay code" in t for t in seen.get("bad", [])), True)
-    check("joining with the code typed; hosting with the game's ID (Start as A)",
-          ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d"), ("Alex", "GZLE01", "2609b", None)])
+    check("hosting asks who can join, first choice friends with the code",
+          [t for t in seen.get("who", []) if t in ("Who can join?", "Friends with your code",
+                                                    "Anyone")],
+          ["Who can join?", "Friends with your code", "Anyone"])
+    check("joining with the code typed; hosting with the game's ID (Start as A), "
+          "friends-only or listed for anyone",
+          ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d", None),
+                ("Alex", "GZLE01", "2609b", None, False),
+                ("Alex", "GZLE01", "2609b", None, True)])
 
 
 def test_cover_sources():
@@ -3059,8 +3116,9 @@ def test_carry_on_and_coop():
         return bool(steps)
     # A step a second: the screens are drawn in time even on a busy PC.
     GLib.timeout_add(1000, step)
-    GLib.timeout_add(30000, Gtk.main_quit)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     g.physical_pads, g.order_controllers, g.load_players = real
     check("the offer names the game, the player, where and when",
           [t for t in seen.get("carry", []) if "Steam Deck" in t],
@@ -3274,16 +3332,17 @@ def test_library_screen_and_achievements():
         # Another test's leftover timer may stop the loop: go on until done.
         deadline = time.time() + 30
         while not seen.get("finished") and time.time() < deadline:
-            GLib.timeout_add(1000, Gtk.main_quit)
+            tick = GLib.timeout_add(1000, Gtk.main_quit)
             Gtk.main()
+            unarm(GLib, tick)
     finally:
         g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
         for k, v in orig.items():
             setattr(g.ach, k, v)
-    check("no Achievements tab: achievements are on Home, beside your games",
+    check("achievements beside your games on Home, and a tab of their own when on",
           ("Achievements" in seen["tabs off"], "Achievements" in seen["tabs on"],
            seen.get("sidebar"), seen.get("in panel")),
-          (False, False, True, True))
+          (False, True, True, True))
     check("Achievements on each game's page, with its count", seen["entry"], (True, True))
     check("a few cards at once, the rest soon after",
           (seen.get("cards at once"), seen.get("cards later")),
@@ -3301,6 +3360,1564 @@ def test_library_screen_and_achievements():
            any("1 of 2 unlocked" in t for t in gm)),
           (True, True, True))
     check("Ⓑ back to the list", seen.get("back"), True)
+
+
+def test_online_lobbies():
+    print("Online: every open lobby for your games, by emulator, then by game")
+    games = [{"id": "ww", "title": "Wind Waker", "system": "gc", "rel": "gc/ww.rvz"},
+             {"id": "mk", "title": "Mario Kart Wii", "system": "wii", "rel": "wii/mk.rvz"},
+             {"id": "pm", "title": "Paper Mario", "system": "gc", "rel": "gc/pm.rvz"},
+             {"id": "sm", "title": "Super Smash Bros. Ultimate", "system": "switch",
+              "rel": "switch/s.nsp"},
+             {"id": "zz", "title": "Zelda", "system": "snes", "rel": "snes/z.sfc"}]
+    codes = {"ww": "GZLE01", "mk": "RMCE01", "pm": "G8ME01"}
+    dolphin = [
+        {"name": "Kai", "region": "NA", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 2, "in_game": False, "password": False,
+         "version": "2609b", "code": "1a2b3c4d"},
+        {"name": "Lin", "region": "EU", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 3, "in_game": False, "password": True,
+         "version": "2609b", "code": "5e6f7a8b"},
+        {"name": "Old", "region": "EU", "game": "Mario Kart Wii", "id": "RMCE01",
+         "revision": 0, "players": 1, "in_game": False, "password": False,
+         "version": "2603", "code": "9c9c9c9c"},
+        {"name": "x", "region": "NA", "game": "Melee", "id": "GALE01", "revision": 0,
+         "players": 2, "in_game": True, "password": False, "version": "2609b", "code": "x"}]
+    eden = [{"name": "smash", "game": "Super Smash Bros. Ultimate", "players": 1, "max": 8,
+             "password": False, "description": ""},
+            {"name": "mh", "game": "Monster Hunter Rise", "players": 3, "max": 4,
+             "password": False, "description": ""}]
+    ports = [{"slug": "sm64coop", "name": "Super Mario 64", "project": "sm64coopdx",
+              "online": True, "os": "linux"},
+             {"slug": "sm64", "name": "Super Mario 64", "project": "Super Mario 64 Recompiled",
+              "online": False}]
+    out = g.online_listing(games, {"ww", "sm"}, ports, dolphin, eden, codes, "2609b")
+    check("by emulator: Dolphin, Eden, then PC ports",
+          [e["emu"] for e in out], ["dolphin", "eden", "ports"])
+    dol = out[0]["groups"]
+    check("Dolphin: a game with lobbies first, then one you can host; not a game you lack",
+          [x["title"] for x in dol], ["Mario Kart Wii", "Wind Waker"])
+    mk = {r["lobby"]["name"]: r for r in dol[0]["rows"]}
+    check("in a game, the fullest lobby first", [r["lobby"]["name"] for r in dol[0]["rows"]
+                                                 if r["kind"] == "lobby"], ["Lin", "Kai", "Old"])
+    busy = g.online_listing(games, set(), (), [
+        {**dolphin[0], "id": "GZLE01", "players": 1},
+        {**dolphin[0], "id": "G8ME01", "players": 3},
+        {**dolphin[0], "id": "GZLE01", "players": 1}], [], codes, "2609b")
+    check("games by everyone in their lobbies: 3 in one beats 1 + 1 in two",
+          [x["title"] for x in busy[0]["groups"]], ["Paper Mario", "Wind Waker"])
+    check("open lobby joinable; a password or another Dolphin version said",
+          (mk["Kai"]["ok"], mk["Lin"]["why"], mk["Old"]["why"]),
+          (True, "needs a password from the host", "needs Dolphin 2603 (you have 2609b)"))
+    check("Wind Waker on this PC: host it", [r["kind"] for r in dol[1]["rows"]], ["host"])
+    check("Eden: rooms matched to your Switch games by name",
+          [(x["title"], [r["kind"] for r in x["rows"]]) for x in out[1]["groups"]],
+          [("Super Smash Bros. Ultimate", ["room", "eden"])])
+    check("ports: only those with online play", [x["title"] for x in out[2]["groups"]],
+          ["Super Mario 64 (sm64coopdx)"])
+    check("nothing to play online: nothing listed", g.online_listing(games, set()), [])
+    check("a tile's name: the project, or the game and project",
+          (g.port_tile_name({"name": "Zelda", "project": "Zelda64 Recompiled"}),
+           g.port_tile_name({"name": "Super Mario 64", "project": "sm64coopdx"})),
+          ("Zelda64 Recompiled", "Super Mario 64 (sm64coopdx)"))
+    entries = g.steam_entries([], "/x/cachy-console-games", store=False,
+                              ports=[{"slug": "sm64coop", "name": "Super Mario 64",
+                                      "project": "sm64coopdx"}])
+    check("a port gets a Steam tile of its own, in the collection",
+          [(e["AppName"], e["LaunchOptions"], e["tags"]["1"]) for e in entries],
+          [("Super Mario 64 (sm64coopdx)", "port sm64coop", "PC Ports")])
+    obj = {"shortcuts": {"0": {**entries[0], "appid": 1234}}}
+    g.sync_shortcuts(obj, [], "/x/cachy-console-games", store=False, ports=[])
+    check("and goes when the port is removed", obj["shortcuts"], {})
+
+
+def test_port_choices():
+    print("PC ports: under your game, best first, by how you want to play")
+    games = [{"id": "m", "title": "Super Mario 64", "system": "n64"},
+             {"id": "z", "title": "Majora's Mask", "system": "n64"}]
+    rows = [{"slug": "a", "project": "Zeta Port", "owned": ["m"], "modes": ["single"],
+             "build": {"os": "windows"}},
+            {"slug": "b", "project": "Beta Port", "owned": ["m"], "modes": ["single", "online"],
+             "build": {"os": "linux"}, "recommended": True},
+            {"slug": "c", "project": "Alpha Port", "owned": ["m"], "modes": ["single"],
+             "build": {"os": "linux"}, "installed": {"version": "1"}},
+            {"slug": "d", "project": "Mask Port", "owned": ["z"], "modes": ["single", "couch"],
+             "build": {"none": True}}]
+    check("set up first, then recommended, then Linux, then the rest",
+          [r["slug"] for r in g.best_ports(rows[:3])], ["c", "b", "a"])
+    groups = g.port_groups(rows, games)
+    check("each game's ports under it; the game with one set up first",
+          [(x["title"], [r["slug"] for r in x["rows"]]) for x in groups],
+          [("Super Mario 64", ["c", "b", "a"]), ("Majora's Mask", ["d"])])
+    check("a tile says how it runs and how it can be played",
+          (g.port_tile_facts(rows[3] | {"build": {"os": "linux", "size": 0},
+                                        "kinds": ["decomp"]}),
+           g.port_tile_facts(rows[1] | {"online": True, "kinds": ["recomp"]})),
+          ("Decompilation  ·  Linux  ·  Co-op on this PC",
+           "Recompilation  ·  Linux  ·  Online play"))
+
+
+def test_port_mods_screens():
+    print("PC ports: playing with or without mods, and the Mods screen")
+    check("download counts read at a glance",
+          [g.count_words(n) for n in (7, 4200, 58887)], ["7", "4k", "59k"])
+    fake = os.path.join(HOME, "fake-decomps")
+    calls = os.path.join(HOME, "fake-decomps.calls")
+    write(fake, "#!/bin/sh\necho \"$@\" >> " + calls + "\ncase \"$1\" in\n"
+          "info) echo '{\"installed\": {\"version\": \"1\"}, \"build\": {\"os\": \"linux\"}}';;\n"
+          "mods) echo '{\"mods\": [{\"id\": \"A-Hud\", \"name\": \"Hud\", \"on\": true, "
+          "\"needed\": true, \"needed_by\": []}, {\"id\": \"A-Lib\", \"name\": \"Lib\", "
+          "\"on\": false, \"needed\": true, \"needed_by\": [\"Hud\"]}], \"on\": 2, "
+          "\"folder\": \"mods\", \"store\": true, \"play_with\": false, \"nas\": \"/n\"}';;\n"
+          "mods-save) echo '{\"exists\": false}';;\nesac\n")
+    os.chmod(fake, 0o755)
+    check("a port's mods, as the expansion gives them", g.port_mods(fake, "p")["on"], 2)
+    check("whether a player has played it with mods", g.port_modded_save(fake, "p", "Alex"),
+          False)
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    old_tool = os.environ.get("CACHY_DECOMPS_TOOL")
+    os.environ["CACHY_DECOMPS_TOOL"] = fake
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    r = {"slug": "p", "name": "Kart", "project": "Kart PC", "owned": [], "kinds": ["recomp"],
+         "installed": {"version": "1", "folder": "/x/KartPC"}}
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def rows():
+        return [texts(x)[0] for x in st.list.get_children()]
+
+    steps = [lambda: st.port_page(r), lambda: seen.update(port=rows()),
+             lambda: st.mods_page(g.PortModSource(fake, r), lambda: None), lambda: seen.update(mods=rows()),
+             lambda: st.handlers["a"](), lambda: None, lambda: None, lambda: None,
+             lambda: None,
+             lambda: st.ask_mods_start(r, "Alex", lambda how: seen.update(how=how),
+                                       lambda: None),
+             lambda: seen.update(start=rows()), lambda: st.handlers["a"](), Gtk.main_quit]
+
+    def step():
+        try:
+            steps.pop(0)()
+        except Exception as exc:  # noqa: BLE001
+            seen.setdefault("errors", []).append(repr(exc))
+        return bool(steps)
+    GLib.idle_add(lambda: (st.win.show_all(), GLib.timeout_add(250, step)) and False)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
+    Gtk.main()
+    if not steps:
+        GLib.source_remove(guard)
+    st.win.destroy()
+    if old_tool is None:
+        os.environ.pop("CACHY_DECOMPS_TOOL", None)
+    else:
+        os.environ["CACHY_DECOMPS_TOOL"] = old_tool
+    check("with mods on: two Play choices, as it came first unless played with mods last",
+          seen.get("port", [])[:3], ["Play without mods", "Play with mods (2)", "Mods"])
+    check("each mod shows whether it's on, or used by another",
+          seen.get("mods", [])[:3], ["●  Hud", "◐  Lib", "Find mods"])
+    check("Ⓐ switches the selected mod off",
+          "mods-off p A-Hud" in (open(calls).read() if os.path.exists(calls) else ""), True)
+    check("nothing went wrong on the screens", seen.get("errors"), None)
+    check("a first game with mods asks where to start, from a copy first",
+          (seen.get("start", [])[:2], seen.get("how")),
+          (["Start from my save", "Start fresh"], "copy"))
+
+
+def test_emulator_mods():
+    print("mods for emulator games: Eden, only for a game with mods, which has its own save")
+    import http.server
+    import zipfile as zf
+    tid = "0100ABCD12340000"
+    write(os.path.join(NAS, "Nintendo", "Switch", f"Kart Deluxe [{tid}][v0].nsp"), "kart")
+    seen = os.path.join(HOME, "eden-seen.txt")
+    eden_data = os.path.join(HOME, ".local", "share", "eden")
+    save_dir = os.path.join(eden_data, "nand", "user", "save", "0000000000000000", "U1", tid)
+    write(os.path.join(LAUNCHERS, "eden.sh"), f"""#!/bin/sh
+echo "eden $*" >> "{LOG}"
+mkdir -p "{save_dir}"
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{save_dir}/save.bin"
+ls "{eden_data}/load/{tid}" 2>/dev/null | tr '\\n' ' ' > "{seen}"
+exit 0
+""", 0o755)
+
+    def mod_zip(files):
+        buf = io.BytesIO()
+        with zf.ZipFile(buf, "w") as z:
+            for n, d in files.items():
+                z.writestr(n, d)
+        return buf.getvalue()
+    good = mod_zip({"Speed Mod/romfs/data.bin": "SPEED", "Speed Mod/readme.txt": "hi"})
+    good2 = mod_zip({"Speed Mod/romfs/data.bin": "SPEED2"})
+    bad = mod_zip({"readme.txt": "not a mod"})
+    import hashlib
+    files = {"/dl/1": good, "/dl/2": bad, "/dl/3": good2}
+    state = {"updated": 100, "file": 1}
+
+    def mod(gb, name, fid, data):
+        return {"_sName": name, "_sVersion": "1", "_tsDateUpdated": state["updated"],
+                "_aSubmitter": {"_sName": "Ann"}, "_sDescription": "<b>Fast</b>",
+                "_aFiles": [{"_idRow": fid, "_sFile": f"mod{fid}.zip",
+                             "_nFilesize": len(data), "_sDownloadUrl": f"{URL[0]}/dl/{fid}",
+                             "_sMd5Checksum": hashlib.md5(data).hexdigest(),
+                             "_sAvResult": "clean", "_tsDateAdded": fid}]}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split("?")[0]
+            if path in files:
+                body = files[path]
+            elif path.endswith("/NameMatch"):
+                body = json.dumps({"_aRecords": [{"_idRow": 77, "_sName": "Kart Deluxe"}]})
+            elif path.endswith("/Mod/Index"):
+                body = json.dumps({"_aMetadata": {"_bIsComplete": True}, "_aRecords": [
+                    {"_idRow": 11, "_sName": "Speed Mod", "_bHasFiles": True,
+                     "_tsDateUpdated": state["updated"], "_aSubmitter": {"_sName": "Ann"},
+                     "_aRootCategory": {"_sName": "Gameplay"}, "_nLikeCount": 5},
+                    {"_idRow": 12, "_sName": "Readme Only", "_bHasFiles": True,
+                     "_tsDateUpdated": 1, "_aRootCategory": {"_sName": "Other"}},
+                    {"_idRow": 13, "_sName": "Rated", "_bHasFiles": True,
+                     "_bHasContentRatings": True}]})
+            elif path.endswith("/Mod/11"):
+                fid = state["file"]
+                body = json.dumps(mod(11, "Speed Mod", fid, files[f"/dl/{fid}"]))
+            elif path.endswith("/Mod/12"):
+                body = json.dumps(mod(12, "Readme Only", 2, bad))
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = body.encode() if isinstance(body, str) else body
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    URL = [f"http://127.0.0.1:{srv.server_address[1]}"]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    old_gb = g.GAMEBANANA
+    g.GAMEBANANA = URL[0]
+    try:
+        quiet(g.cmd_scan, None)
+        game = next((x for x in g.read_library() if x["title"].startswith("Kart Deluxe")), None)
+        check("the Switch game is in the library", bool(game), True)
+        if not game:
+            return
+        check("its title id names Eden's mod folder", g.mod_target_id(game), tid)
+        found = g.gb_listing(game)
+        check("GameBanana's mods for it, none with content ratings",
+              [m["name"] for m in found], ["Speed Mod", "Readme Only"])
+        code, out = quiet(g.cmd_mods, argparse.Namespace(action="add", id=game["id"], mod="11",
+                                                         file=None, refresh=False, json=False))
+        check("a mod is added", code, 0)
+        nas_mods = os.path.join(NAS, "Mods", "switch", g.safe_name(game["stem"]))
+        check("kept on the NAS beside the games",
+              os.path.isfile(os.path.join(nas_mods, "gb-11", "mod1.zip")), True)
+        code, out = quiet(g.cmd_mods, argparse.Namespace(action="add", id=game["id"], mod="12",
+                                                         file=None, refresh=False, json=False))
+        check("one the emulator can't load is refused, nothing kept",
+              (code, os.path.exists(os.path.join(nas_mods, "gb-12", "mod2.zip"))), (1, False))
+
+        def go(player, fake, **kw):
+            os.environ["FAKE_PLAY"] = fake
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player=player,
+                                                        save=None, no_ui=True, **kw))
+
+        def nas_save(player, modded=False):
+            gm = g.modded_game(game) if modded else game
+            d = g.player_save_dir(player, gm)
+            for r, _dirs, fs in os.walk(d):
+                if "save.bin" in fs and "history" not in r:
+                    return read(os.path.join(r, "save.bin"))
+            return None
+
+        code, out = go("Alex", "p1", mods=False, mods_start="fresh")
+        check("without mods: Eden loads none", (code, read(seen)), (0, ""))
+        check("the normal save is on the NAS", nas_save("Alex"), "p1\n")
+        code, out = go("Alex", "m1", mods=True, mods_start="copy")
+        check("with mods: the ones on are where Eden loads them", (code, read(seen)),
+              (0, "Speed Mod "))
+        check("a game with mods has its own save, started from a copy of the normal one",
+              nas_save("Alex", modded=True), "p1\nm1\n")
+        check("the normal save is untouched", nas_save("Alex"), "p1\n")
+        check("Eden's mod folder is empty again",
+              os.listdir(os.path.join(eden_data, "load", tid)), [])
+        code, out = go("Alex", "p2", mods=False, mods_start="fresh")
+        check("back without mods: the normal save goes on", (nas_save("Alex"), read(seen)),
+              ("p1\np2\n", ""))
+        check("and the modded save stays as it was", nas_save("Alex", modded=True),
+              "p1\nm1\n")
+        code, out = go("Alex", "m2", mods=None, mods_start="fresh")
+        check("played as it was last played (without mods)", nas_save("Alex"), "p1\np2\nm2\n")
+        g.set_play_mods(game, True)
+        go("Alex", "m3", mods=None, mods_start="fresh")
+        check("its Steam tile plays the way it was last chosen (with mods)",
+              (nas_save("Alex", modded=True), read(seen)), ("p1\nm1\nm3\n", "Speed Mod "))
+
+        state["updated"], state["file"] = 200, 3
+        g.write_json(os.path.join(g.STATE_DIR, "gamebanana", "77.json"), {})
+        rows = g.game_mods_store(g.read_library())
+        row = next((r for r in rows if r["id"] == game["id"]), {})
+        check("the Mods tab: added, on, and an update", (row.get("added"), row.get("on"),
+                                                         row.get("updates")), (1, 1, 1))
+        check("updated to the newest file", g.update_game_mods(game, log=lambda m: None), 1)
+        local = os.path.join(g.game_mods_local(game), "gb-11", "Speed Mod", "romfs", "data.bin")
+        check("this PC has the new version, still on",
+              (read(local), g.game_mod_list(game)["gb-11"]["on"]), ("SPEED2", True))
+
+        write(os.path.join(eden_data, "load", tid, "MyOwn", "romfs", "x.bin"), "mine")
+        go("Alex", "p3", mods=False, mods_start="fresh")
+        mods = g.game_mod_list(game)
+        check("a mod someone put in Eden's folder doesn't load without mods, and is kept",
+              (read(seen), mods.get("added-by-hand", {}).get("on"),
+               os.path.isfile(os.path.join(nas_mods, "added-by-hand", "MyOwn", "romfs",
+                                           "x.bin"))), ("", False, True))
+    finally:
+        g.GAMEBANANA = old_gb
+        os.environ["FAKE_PLAY"] = ""
+        srv.shutdown()
+
+
+def test_mod_folders_dolphin_azahar():
+    print("mods for emulator games: Dolphin texture packs and Azahar's one mod folder")
+    ids = os.path.join(g.STATE_DIR, "mod-ids.json")
+    cache = g.read_json(ids, {})
+    gc = {"id": "gc-test", "system": "gc", "stem": "Wind (USA)", "title": "Wind", "rel": "x"}
+    n3 = {"id": "3ds-test", "system": "n3ds", "stem": "Pocket (USA)", "title": "Pocket",
+          "rel": "y"}
+    cache.update({"gc-test": "GZLE01", "3ds-test": "0004000000055D00"})
+    g.write_json(ids, cache)
+    for game, files in ((gc, {"GZLE01/tex1_64x64_0a084f1dd9112d0e_5.png": "T1",
+                              "GZLE01/sub/tex1_32x32_m_116606bf9702dfd3_14.dds": "T2"}),
+                        (n3, {"Pack/romfs/a.bin": "A", "Pack/code.ips": "IPS"})):
+        local = g.game_mods_local(game)
+        for rel, text in files.items():
+            write(os.path.join(local, "pack1", rel), text)
+        write(os.path.join(local, "pack1", ".cachy-console-version"), "own-stamp\n")
+        g.write_json(os.path.join(local, "mods.json"), {"pack1": {
+            "id": "pack1", "name": "HD Pack", "source": "own", "on": True, "deps": [],
+            "stamp": "own-stamp"}})
+    ini = g._dolphin_ini(gc, "dolphin")
+    write(ini, "[Core]\nCPUThread = False\n")
+    names = g.place_game_mods(gc, "dolphin", log=lambda m: None)
+    tex = g.emu_mod_dir(gc, "dolphin")
+    check("a texture pack in Dolphin's folder for the disc",
+          (names, sorted(os.path.relpath(os.path.join(r, f), tex) for r, _d, fs in os.walk(tex)
+                         for f in fs if not f.startswith("."))),
+          (["HD Pack"], ["HD Pack/sub/tex1_32x32_m_116606bf9702dfd3_14.dds",
+                         "HD Pack/tex1_64x64_0a084f1dd9112d0e_5.png"]))
+    check("with custom textures on for that game only", "HiresTextures = True" in read(ini),
+          True)
+    g.clear_game_mods(gc, "dolphin")
+    check("taken out after (no empty folder left), the game's settings exactly as they were",
+          (os.path.exists(tex), read(ini)), (False, "[Core]\nCPUThread = False\n"))
+    g.place_game_mods(n3, "azahar", log=lambda m: None)
+    az = g.emu_mod_dir(n3, "azahar")
+    check("Azahar: the mod's contents straight in the game's one mod folder",
+          sorted(os.path.relpath(os.path.join(r, f), az) for r, _d, fs in os.walk(az)
+                 for f in fs if not f.startswith(".")), ["code.ips", "romfs/a.bin"])
+    g.clear_game_mods(n3, "azahar")
+    check("and emptied after", os.listdir(az), [])
+    check("a 3DS title id read from the cartridge header",
+          g.n3ds_tid(cart3ds(0x0004000000055D00)), "0004000000055D00")
+
+
+def test_emulator_mods_safety():
+    print("mods for emulator games: nothing goes wrong when things go wrong")
+    tid = "0100FEED00000000"
+    write(os.path.join(NAS, "Nintendo", "Switch", f"Safe Racer [{tid}][v0].nsp"), "safe")
+    eden_data = os.path.join(HOME, ".local", "share", "eden")
+    save_dir = os.path.join(eden_data, "nand", "user", "save", "0000000000000000", "U1", tid)
+    seen = os.path.join(HOME, "eden-seen.txt")
+    write(os.path.join(LAUNCHERS, "eden.sh"), f"""#!/bin/sh
+echo "eden $*" >> "{LOG}"
+mkdir -p "{save_dir}"
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{save_dir}/save.bin"
+ls "{eden_data}/load/{tid}" 2>/dev/null | tr '\\n' ' ' > "{seen}"
+exit 0
+""", 0o755)
+    quiet(g.cmd_scan, None)
+    game = next(x for x in g.read_library() if x["title"].startswith("Safe Racer"))
+    local_save = os.path.join(save_dir, "save.bin")
+    nas_mods = g.game_mods_nas(game)
+    write(os.path.join(nas_mods, "Hud Mod", "romfs", "hud.bin"), "HUD")
+    g.set_game_mod(game, "Hud Mod", on=True)
+    state = g.load_state()
+    state["modes"][game["id"]] = "remove"
+    g.save_state(state)
+
+    def go(player, fake, **kw):
+        os.environ["FAKE_PLAY"] = fake
+        write(seen, "not started")
+        return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player=player, save=None,
+                                                    no_ui=True, **kw))[0]
+
+    def nas_save(player, modded=False):
+        d = g.player_save_dir(player, g.modded_game(game) if modded else game)
+        for r, _dirs, fs in os.walk(d):
+            if "save.bin" in fs and "history" not in r:
+                return read(os.path.join(r, "save.bin"))
+        return None
+
+    try:
+        code = go("Alex", "m1", mods=True, mods_start="fresh")
+        state = g.load_state()
+        check("a first game with mods on a game not copied yet: the game is what's copied",
+              (code, read(seen), (game["id"] + g.MOD_SUFFIX) in state["games"] and
+               state["games"][game["id"] + g.MOD_SUFFIX].get("installed")),
+              (0, "Hud Mod ", None))
+        check("and the game's own choice (remove after playing) is kept with mods",
+              g.is_installed(game), False)
+        state["modes"].pop(game["id"], None)
+        g.save_state(state)
+
+        go("Alex", "p1", mods=False, mods_start="fresh")
+        check("the normal save", nas_save("Alex"), "p1\n")
+        # Its record lost (as for a save made before Cachy Console knew it):
+        # a fresh game with mods still never starts on it, nor writes into it.
+        state = g.load_state()
+        state["games"][game["id"]].update(owner=None, files=[])
+        g.save_state(state)
+        state["games"].pop(game["id"] + g.MOD_SUFFIX, None)
+        g.save_state(state)
+        g.write_json(os.path.join(os.path.dirname(g.player_save_dir(
+            "Alex", g.modded_game(game))), "Alex", "save.json"), {})
+        shutil.rmtree(g.player_save_dir("Alex", g.modded_game(game)), ignore_errors=True)
+        go("Alex", "fresh", mods=True, mods_start="fresh")
+        check("a fresh game with mods starts on no save at all",
+              nas_save("Alex", modded=True), "fresh\n")
+        check("and the normal save is as it was", nas_save("Alex"), "p1\n")
+
+        # The game with mods crashed: its last progress is never left behind.
+        go("Alex", "m2", mods=True, mods_start="fresh")
+        with open(local_save, "a") as fh:
+            fh.write("crash\n")
+        go("Alex", "p2", mods=False, mods_start="fresh")
+        check("progress made before a crash reaches the NAS when switching",
+              nas_save("Alex", modded=True), "fresh\nm2\ncrash\n")
+        check("and the normal save goes on", nas_save("Alex"), "p1\np2\n")
+
+        # The NAS away: no switching between the two saves at all.
+        root = g.saves_root()
+        os.rename(root, root + ".away")
+        try:
+            code = go("Alex", "x", mods=True, mods_start="fresh")
+            check("with the NAS away, switching to the game with mods waits",
+                  (code != 0, read(seen), read(local_save)), (True, "not started", "p1\np2\n"))
+            check("and no mod is left in Eden's folder",
+                  os.listdir(os.path.join(eden_data, "load", tid))
+                  if os.path.isdir(os.path.join(eden_data, "load", tid)) else [], [])
+        finally:
+            if os.path.isdir(root):
+                shutil.rmtree(root)
+            os.rename(root + ".away", root)
+
+        # Anything going wrong before the game starts takes the mods out again.
+        real = g.prepare_saves
+
+        def broken(*a, **k):
+            raise OSError("disk full")
+        g.prepare_saves = broken
+        try:
+            code = go("Alex", "x", mods=True, mods_start="fresh")
+        finally:
+            g.prepare_saves = real
+        check("a game that couldn't start leaves no mod in place",
+              (code != 0, read(seen), os.listdir(os.path.join(eden_data, "load", tid))),
+              (True, "not started", []))
+        data = g.game_mod_list(game)
+        data["gb-5"] = {"id": "gb-5", "name": "Changed", "source": "gamebanana", "on": True,
+                        "file": "c.zip", "file_id": 1, "md5": "0" * 32, "added": 1,
+                        "deps": []}
+        write(os.path.join(nas_mods, "gb-5", "c.zip"), "not what was added")
+        g.write_game_mod_list(game, data)
+        code = go("Alex", "x", mods=True, mods_start="fresh")
+        check("a mod whose NAS file changed: the game isn't started, nothing left in place",
+              (code != 0, read(seen), os.listdir(os.path.join(eden_data, "load", tid))),
+              (True, "not started", []))
+        g.set_game_mod(game, "gb-5", remove=True)
+
+        # Files someone put in Eden's folder are theirs: never deleted.
+        write(os.path.join(eden_data, "load", tid, "Mine", "romfs", "a.bin"), "OWN")
+        go("Alex", "p3", mods=False, mods_start="fresh")
+        hand = os.path.join(g.game_mods_local(game), "added-by-hand", "Mine", "romfs", "a.bin")
+        write(os.path.join(eden_data, "load", tid, "Mine", "romfs", "a.bin"), "OWN TOO")
+        go("Alex", "p4", mods=False, mods_start="fresh")
+        check("the same file added by hand twice: both kept",
+              len(os.listdir(os.path.dirname(hand))), 2)
+        check("both versions of it kept", sorted(read(os.path.join(os.path.dirname(hand), f))
+                                                 for f in os.listdir(os.path.dirname(hand))),
+              ["OWN", "OWN TOO"])
+        g.set_game_mod(game, "added-by-hand", remove=True)
+        check("removing it only switches it off; the files stay", read(hand), "OWN")
+        check("and they are on the NAS", read(os.path.join(nas_mods, "added-by-hand", "Mine",
+                                                           "romfs", "a.bin")), "OWN")
+    finally:
+        os.environ["FAKE_PLAY"] = ""
+
+
+def test_mod_sessions():
+    print("mods, whole games: a ROM hack in RetroArch, textures in DuckStation")
+    seen = os.path.join(HOME, "mod-seen.txt")
+    ra_sh = os.path.join(LAUNCHERS, "retroarch.sh")
+    ds_sh = os.path.join(LAUNCHERS, "duckstation.sh")
+    ra_orig, ds_orig = read(ra_sh), read(ds_sh)
+    ds_data = g.ctl.data_dir("duckstation")
+
+    def go(game, player, fake, **kw):
+        os.environ["FAKE_PLAY"] = fake
+        write(seen, "not started")
+        return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player=player, save=None,
+                                                    no_ui=True, **kw))
+
+    try:
+        # -- a ROM hack: RetroArch applies the patch beside the game as it loads
+        write(os.path.join(NAS, "Nintendo", "SNES", "Hack Base (USA).sfc"), "rom-hb\n")
+        write(ra_sh, ra_orig.replace("exit 0", f"""d=$(dirname "$rom"); : > "{seen}"
+for e in ips bps ups; do
+  [ -f "$d/$stem.$e" ] && printf '%s %s' "$stem.$e" "$(cat "$d/$stem.$e")" >> "{seen}"
+done
+exit 0"""), 0o755)
+        quiet(g.cmd_scan, None)
+        hb = snes("Hack Base")
+        nas = g.game_mods_nas(hb)
+        write(os.path.join(nas, "Translation.bps"), "BPS")
+        write(os.path.join(nas, "Hard Mode", "hard.ips"), "IPS")
+        g.set_game_mod(hb, "Translation.bps", on=True)
+        code, out = go(hb, "Alex", "plain-1", mods=False, mods_start="fresh")
+        check("without mods: no patch beside the game", (code, read(seen)), (0, ""))
+        code, out = go(hb, "Alex", "hack-1", mods=True, mods_start="copy")
+        check("with mods: the translation is beside it, named after it",
+              (code, read(seen)), (0, "Hack Base (USA).bps BPS"))
+        check("the game's own file never changes", read(g.local_launch(hb)), "rom-hb\n")
+        srm = "saves/Hack Base (USA).srm"
+        check("the game with mods has its own save, from a copy of the normal one",
+              (read(os.path.join(g.player_save_dir("Alex", g.modded_game(hb)), "retroarch",
+                                 srm)),
+               read(os.path.join(g.player_save_dir("Alex", hb), "retroarch", srm))),
+              ("plain-1\nhack-1\n", "plain-1\n"))
+        g.set_game_mod(hb, "Hard Mode", on=True)
+        code, out = go(hb, "Alex", "hack-2", mods=True, mods_start="fresh")
+        check("another patch switched on replaces the first, never both",
+              read(seen), "Hack Base (USA).ips IPS")
+        code, out = go(hb, "Alex", "plain-2", mods=False, mods_start="fresh")
+        check("and without mods again: nothing beside it, the normal save goes on",
+              (read(seen), read(os.path.join(g.player_save_dir("Alex", hb), "retroarch", srm))),
+              ("", "plain-1\nplain-2\n"))
+
+        # -- textures: DuckStation, by the serial read from the disc
+        spyro = os.path.join(NAS, "playstation", "PlayStation 1", "Dragon Hero (USA)")
+        write(os.path.join(spyro, "Dragon Hero (USA).cue"),
+              'FILE "Dragon Hero (USA).bin" BINARY\n  TRACK 01 MODE2/2352\n')
+        disc_image(os.path.join(spyro, "Dragon Hero (USA).bin"), "SCUS-94228", 2352, 24)
+        rep = os.path.join(ds_data, "textures", "SCUS-94228", "replacements")
+        ini = os.path.join(ds_data, "gamesettings", "SCUS-94228.ini")
+        write(ds_sh, ds_orig.replace("exit 0", f"""ls "{rep}" 2>/dev/null | tr '\\n' ' ' > "{seen}"
+grep -c "EnableTextureReplacements = true" "{ini}" >> "{seen}" 2>/dev/null
+exit 0"""), 0o755)
+        quiet(g.cmd_scan, None)
+        dh = next(x for x in g.read_library() if x["title"].startswith("Dragon Hero"))
+        write(os.path.join(g.game_mods_nas(dh), "HD Pack", "tex", "a.png"), "PNG")
+        g.set_game_mod(dh, "HD Pack", on=True)
+        code, out = go(dh, "Alex", "", mods=True, mods_start="fresh")
+        check("with mods: the pack in DuckStation's folder for the disc, textures on",
+              (code, read(seen).strip()), (0, "HD Pack 1"))
+        check("after: DuckStation as it was", (os.path.exists(rep), os.path.exists(ini)),
+              (False, False))
+        code, out = go(dh, "Alex", "", mods=False, mods_start="fresh")
+        check("without mods: no pack, no setting", (code, read(seen).strip()), (0, ""))
+
+        # -- a disc whose serial can't be read: said plainly, never half set up
+        crash = next(x for x in g.read_library() if x["title"].startswith("Crash"))
+        write(os.path.join(g.game_mods_nas(crash), "Pack", "b.png"), "PNG")
+        g.set_game_mod(crash, "Pack", on=True)
+        code, out = go(crash, "Alex", "", mods=True, mods_start="fresh")
+        check("a disc whose serial can't be read: not started with mods, and says why",
+              (code, read(seen), "id couldn't be read" in out), (1, "not started", True))
+        code, out = go(crash, "Alex", "", mods=False, mods_start="fresh")
+        check("it still plays without mods", code, 0)
+    finally:
+        write(ra_sh, ra_orig, 0o755)
+        write(ds_sh, ds_orig, 0o755)
+        os.environ["FAKE_PLAY"] = ""
+
+
+def test_game_mods_screens():
+    print("mods on the TV, with the controller: the game's page, Mods, Find, files")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    added, toggled = [], []
+
+    class Src:
+        store, has_files, order, title = "GameBanana", True, "Most popular first.", "Kart"
+
+        def summary(self):
+            return {"mods": [{"id": "m1", "name": "Speedy", "on": True, "needed": True,
+                              "needed_by": [], "newer": ""},
+                             {"id": "m2", "name": "Slowy", "on": False, "needed": False,
+                              "needed_by": [], "newer": "update"}],
+                    "on": 1, "folder": "mods", "store": True, "play_with": False,
+                    "nas": "/n", "updates": {"m2": "Slowy"}}
+
+        def toggle(self, mid, on):
+            toggled.append((mid, on))
+            return True, "Done."
+
+        def remove(self, mid):
+            return True, "Done."
+
+        def update(self):
+            return True, "1 mod updated."
+
+        def find(self):
+            return found
+
+        def files(self, m):
+            return {1: [{"id": 11, "file": "kart-a.zip", "size": 1000},
+                        {"id": 12, "file": "kart-b.zip", "size": 2000}],
+                    2: [{"id": 21, "file": "huge.zip", "size": 600 << 20}],
+                    3: [{"id": 31, "file": "one.zip", "size": 10}]}[m["gb"]]
+
+        def add(self, m, file_id=None):
+            added.append((m["id"], file_id))
+            return True, "It loads when you play with mods."
+    found = [{"id": "gb-1", "gb": 1, "name": "Two Files", "owner": "Ann", "kind": "Skins"},
+             {"id": "gb-2", "gb": 2, "name": "Huge", "owner": "Bo"},
+             {"id": "gb-3", "gb": 3, "name": "One File", "owner": "Cy"}]
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    src, seen = Src(), {}
+    hb = snes("Hack Base")
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def rows():
+        return [(texts(x) or [""])[0] for x in st.list.get_children()] if st.list else []
+
+    def all_text():
+        return " ".join(texts(st.win))
+    back = lambda: seen.setdefault("back", 0)  # noqa: E731
+    a, down = (lambda: st.on_action("a")), (lambda: st.on_action("down"))
+    wait = lambda: None  # noqa: E731
+    steps = [lambda: st.open_game(hb), lambda: seen.update(game=rows()),
+             lambda: st.mods_page(src, back), lambda: seen.update(mods=rows(),
+                                                                  mtext=all_text()),
+             down, a, wait, wait, lambda: seen.update(after_toggle=list(toggled)),
+             lambda: st.mods_find(src, back, found), lambda: seen.update(find=rows()),
+             a, wait, wait, lambda: seen.update(files=rows(), ftext=all_text()),
+             a, wait, wait, lambda: seen.update(add1=list(added)),
+             lambda: st.mods_find(src, back, found), down, a, wait, wait,
+             lambda: seen.update(big=rows(), btext=all_text()), a, wait, wait,
+             lambda: seen.update(add2=list(added)),
+             lambda: st.mods_find(src, back, found), down, down, a, wait, wait,
+             lambda: seen.update(add3=list(added)), lambda: loop.quit()]
+    # Its own loop: a quit left over from an earlier screen test can't end it.
+    loop = GLib.MainLoop()
+
+    def step():
+        try:
+            steps.pop(0)()
+        except Exception as exc:  # noqa: BLE001
+            seen.setdefault("errors", []).append(repr(exc))
+        return bool(steps)
+    GLib.idle_add(lambda: (st.win.show_all(), GLib.timeout_add(250, step)) and False)
+    guard = GLib.timeout_add(40000, loop.quit)
+    loop.run()
+    if not steps:
+        GLib.source_remove(guard)
+    st.win.destroy()
+    check("the game's page: both ways to play, and Mods",
+          [r for r in seen.get("game", []) if "mods" in r.lower()][:3],
+          ["Play without mods", "Play with mods (1)", "Mods"])
+    check("the Mods page: the update first, then each mod, on or off",
+          seen.get("mods", [])[:3], ["Update 1 mod", "●  Speedy", "○  Slowy"])
+    check("and Find mods", "Find mods" in seen.get("mods", []), True)
+    check("and says one has an update", "update" in seen.get("mtext", "").lower(), True)
+    check("Ⓐ switches the selected mod off", seen.get("after_toggle"), [("m1", False)])
+    check("Find lists the store's mods under its name", seen.get("find", [])[:4],
+          ["GameBanana", "Two Files", "Huge", "One File"])
+    check("a mod with two files asks which", seen.get("files", [])[:3],
+          ["kart-a.zip", "kart-b.zip", "Back"])
+    check("the one picked is added", seen.get("add1"), [("gb-1", 11)])
+    check("a big download asks first", (seen.get("big", [])[:2], "600" in seen.get("btext", "")),
+          (["Download it", "Not now"], True))
+    check("and is added once you say so", seen.get("add2", [])[-1:], [("gb-2", 21)])
+    check("a mod with one small file is added straight away", seen.get("add3", [])[-1:],
+          [("gb-3", 31)])
+    check("nothing went wrong on the screens", seen.get("errors"), None)
+
+
+def test_mod_ids_hard_cases():
+    print("mods: games whose id is hard to read (several discs, no title id in the name)")
+    root = os.path.join(HOME, "idnas")
+    gcdir = os.path.join(root, "gamecube")
+    for n in (1, 2):
+        with open(os.path.join(gcdir, f"Snake (USA) (Disc {n}).rvz") if os.path.isdir(gcdir)
+                  else (os.makedirs(gcdir) or os.path.join(gcdir, f"Snake (USA) (Disc {n}).rvz")),
+                  "wb") as fh:
+            fh.write(b"RVZ\x01" + b"\0" * 0x54 + b"GGSEA4" + b"\0" * 64)
+    multi = {"id": "gc-multi", "system": "gc", "stem": "Snake (USA)", "title": "Snake",
+             "rel": "gamecube/Snake (USA) (Disc 1).rvz", "launch": "Snake (USA).m3u",
+             "files": ["Snake (USA) (Disc 1).rvz", "Snake (USA) (Disc 2).rvz"],
+             "root": root, "folder": False}
+    check("a game on two discs: the first disc says which game it is",
+          g.disc_id(multi), "GGSEA4")
+
+    tid = "0100AAAA00000000"
+    write(os.path.join(NAS, "Nintendo", "Switch", "No Id Game.nsp"), "noid")
+    eden_data = os.path.join(HOME, ".local", "share", "eden")
+    launched = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
+                            "eden", "launched.json")
+    seen = os.path.join(HOME, "eden-seen.txt")
+    write(os.path.join(LAUNCHERS, "eden.sh"), f"""#!/bin/sh
+mkdir -p "$(dirname "{launched}")"
+python3 - <<'PY'
+import json, os
+p = "{launched}"
+d = json.load(open(p)) if os.path.exists(p) else {{}}
+d.setdefault("{tid}", {{"launch_count": 0}})["launch_count"] += 1
+json.dump(d, open(p, "w"))
+PY
+ls "{eden_data}/load/{tid}" 2>/dev/null | tr '\\n' ' ' > "{seen}"
+exit 0
+""", 0o755)
+    quiet(g.cmd_scan, None)
+    game = next(x for x in g.read_library() if x["title"].startswith("No Id Game"))
+    write(os.path.join(g.game_mods_nas(game), "Fps", "exefs", "main.ips"), "IPS")
+    g.set_game_mod(game, "Fps", on=True)
+    check("a Switch game with no title id to read", g.mod_target_id(game), None)
+    code, out = quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                     no_ui=True, mods=True,
+                                                     mods_start="fresh"))
+    check("with mods before it's known: not started, and told what to do",
+          (code, "play it once without mods" in out), (1, True))
+    code, out = quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                     no_ui=True, mods=False,
+                                                     mods_start="fresh"))
+    check("played once: Eden's own count of what it started tells its title id",
+          (code, g.mod_target_id(game)), (0, tid))
+    code, out = quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                     no_ui=True, mods=True,
+                                                     mods_start="fresh"))
+    check("and from then on it plays with mods", (code, read(seen)), (0, "Fps "))
+
+
+def test_mods_each_console():
+    print("mods, console by console: the right game's mods, only ones that load, and Riivolution")
+    quietlog = lambda m: None  # noqa: E731
+
+    # -- the right game on GameBanana: another console's game of the same name never
+    pages = {"Xenoblade Chronicles": [
+        {"_idRow": 6630, "_sName": "Xenoblade Chronicles X"},
+        {"_idRow": 8221, "_sName": "Xenoblade Chronicles Definitive Edition"},
+        {"_idRow": 11610, "_sName": "Xenoblade Chronicles (Wii)"}]}
+    asked = []
+    real_get = g.gb_get
+
+    def fake_get(path, timeout=30):
+        asked.append(path)
+        q = urllib.parse.unquote(path.split("_sName=")[-1])
+        return {"_aRecords": pages.get(q, [])}
+    import urllib.parse
+    g.gb_get = fake_get
+    try:
+        check("a Wii game: the page marked Wii, not Xenoblade Chronicles X",
+              g.gb_best_match("Xenoblade Chronicles", "wii")["_idRow"], 11610)
+        pages["Xenoblade Chronicles: Definitive Edition"] = pages["Xenoblade Chronicles"]
+        check("the Switch game: its own page, never the Wii one",
+              g.gb_best_match("Xenoblade Chronicles: Definitive Edition", "switch")["_idRow"],
+              8221)
+        check("and the Switch game named like the Wii one is never given the Wii page",
+              (g.gb_best_match("Xenoblade Chronicles", "switch") or {}).get("_idRow") != 11610,
+              True)
+        pages["Super Mario Galaxy"] = [{"_idRow": 5950, "_sName": "Super Mario Galaxy"},
+                                       {"_idRow": 24083,
+                                        "_sName": "Super Mario Galaxy 1+2 Switch"}]
+        check("the Switch release: the page named for the Switch, even as 1+2",
+              g.gb_best_match("Super Mario Galaxy", "switch")["_idRow"], 24083)
+        check("the Wii game keeps its own page",
+              g.gb_best_match("Super Mario Galaxy", "wii")["_idRow"], 5950)
+        pages["Mario Kart 8"] = [{"_idRow": 1, "_sName": "Mario Kart 8 Wii U"},
+                                 {"_idRow": 2, "_sName": "Mario Kart 8"}]
+        check("a Wii game is never given a page named for the Wii U",
+              (g.gb_best_match("Mario Kart 8", "wii") or {}).get("_idRow") != 1, True)
+        check("every match asked for, not GameBanana's first five",
+              all("_nPerpage=20" in a for a in asked), True)
+    finally:
+        g.gb_get = real_get
+
+    # -- what each emulator can load, told from a download's list of files
+    wii = {"id": "wii-test", "system": "wii", "stem": "Galaxy Two (USA)", "title": "Galaxy Two",
+           "rel": "Nintendo/Wii/Galaxy Two (USA).iso", "launch": "Galaxy Two (USA).iso",
+           "files": ["Galaxy Two (USA).iso"]}
+    gc = {**wii, "id": "gc-t", "system": "gc"}
+    wiiu = {**wii, "id": "wiiu-t", "system": "wiiu"}
+    sn = {**wii, "id": "snes-t", "system": "snes"}
+    cases = [
+        ("a Mario Kart Wii character: game files and pictures, not textures", wii, "dolphin",
+         ["MKW_Sonic/Portrait & Icon textures/64x64 sonic.png", "MKW_Sonic/Readme.txt",
+          "MKW_Sonic/Driver.szs"], False),
+        ("a real Dolphin texture pack", wii, "dolphin",
+         ["CREDITS.txt", "HD-Textures-Dolphin/RMC/tex1_128x256_a8856bfaedbc8e73_2.png"], True),
+        ("a Riivolution patch for a Wii game", wii, "dolphin",
+         ["KMG2/riivolution/KMG2.xml", "KMG2/KMG2/StageData/a.arc"], True),
+        ("a Riivolution patch on GameCube, none of the disc's files: not loaded", gc, "dolphin",
+         ["KMG2/riivolution/KMG2.xml", "KMG2/KMG2/StageData/a.arc"], False),
+        ("a Wii U content/ folder", wiiu, "cemu",
+         ["Sonic NSMBU/content/Common/actor/a.szs"], True),
+        ("Wii U files with no content/ folder: where they go isn't known", wiiu, "cemu",
+         ["floor is lava/course_res_pack/1-1.szs"], False),
+        ("a Switch romfs on a Wii U game's page", wiiu, "cemu",
+         ["romfs/LayoutData/PauseMenu.szs"], False),
+        ("a SNES patch", sn, "retroarch", ["Hack/hack.bps", "readme.txt"], True),
+        ("a SNES sprite for a randomizer", sn, "retroarch", ["link.zspr"], False),
+    ]
+    real_disc = g.disc_files
+    g.disc_files = lambda game, cfg=None: ["files/data/other.arc", "sys/main.dol"]
+    try:
+        for label, game, emu, paths, want in cases:
+            check(label, g.listing_loadable(paths, game, emu), want)
+    finally:
+        g.disc_files = real_disc
+
+    # -- a mod that can't load: said before anything is downloaded, and remembered
+    real_files, real_paths, real_disc = g.gb_files, g.gb_file_paths, g.disc_files
+    g.disc_files = lambda game, cfg=None: ["files/Race/Kart/mario.szs", "sys/main.dol"]
+    g.gb_files = lambda gid: ({"_sName": "Sonic"}, [{"_idRow": 9, "_sFile": "s.zip",
+                                                    "_sDownloadUrl": "x"}])
+    g.gb_file_paths = lambda fid: ["MKW_Sonic/Driver.szs", "MKW_Sonic/icon.png"]
+    try:
+        try:
+            g.game_mod_files(wii, 4242)
+            got = "offered"
+        except OSError as exc:
+            got = str(exc)
+        check("Dolphin can't load it: said plainly, nothing downloaded",
+              ("can't be used" in got, "Nothing was downloaded" in got, "Riivolution" in got),
+              (True, True, True))
+        check("and the Find list shows it can't be used",
+              bool(g.read_json(g.GB_UNUSABLE, {}).get("4242")), True)
+        g.gb_file_paths = lambda fid: (_ for _ in ()).throw(OSError("offline"))
+        check("GameBanana not listing it: offered, looked at once downloaded",
+              [f["id"] for f in g.game_mod_files(wii, 4243)], [9])
+    finally:
+        g.gb_files, g.gb_file_paths, g.disc_files = real_files, real_paths, real_disc
+
+    # -- Riivolution, a whole game: Dolphin starts through a mod descriptor
+    tmpl = g.read_json(g.SRM_TEMPLATES, [])
+    g.write_json(g.SRM_TEMPLATES, tmpl + [{
+        "configTitle": "Nintendo Wii - Dolphin", "romDirectory": "${romsdirglobal}/wii",
+        "executable": {"path": "dolphin-emu.sh"}, "executableArgs": "-b -e \"${filePath}\"",
+        "parserInputs": {"glob": "**/${title}@(.iso|.ISO|.rvz|.RVZ)"}}])
+    iso = os.path.join(NAS, "Nintendo", "Wii", "Galaxy Two (USA).iso")
+    os.makedirs(os.path.dirname(iso), exist_ok=True)
+    with open(iso, "wb") as fh:
+        fh.write(b"SB4E01" + b"\0" * 2048)
+    seen = os.path.join(HOME, "dolphin-seen.json")
+    dsave = os.path.join(g.ctl.data_dir("dolphin"), "Wii", "title", "00010000", "53423445",
+                         "data")
+    write(os.path.join(LAUNCHERS, "dolphin-emu.sh"), f"""#!/bin/sh
+for a; do last="$a"; done
+mkdir -p "{dsave}"
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{dsave}/GameData.bin"
+case "$last" in *.json) cp "$last" "{seen}";; *) echo "\\"$last\\"" > "{seen}";; esac
+exit 0
+""", 0o755)
+    try:
+        quiet(g.cmd_scan, None)
+        game = next(x for x in g.read_library() if x["title"].startswith("Galaxy Two"))
+        nas = g.game_mods_nas(game)
+        xml = ('<wiidisc version="1"><id game="SB4"/><options><section name="Kaizo">'
+               '<option name="Kaizo Mod" default="1"><choice name="On"><patch id="k"/>'
+               '</choice></option><option id="hard" name="Hard"><choice name="Easy">'
+               '<patch id="e"/></choice><choice name="Hard"><patch id="h"/></choice>'
+               '</option></section></options><patch id="k"><folder external="/KMG2" '
+               'disc="/"/><savegame external="/riivolution/save"/></patch></wiidisc>')
+        write(os.path.join(nas, "Kaizo", "Kaizo 1.1", "riivolution", "kaizo.xml"), xml)
+        write(os.path.join(nas, "Kaizo", "Kaizo 1.1", "KMG2", "StageData", "a.arc"), "ARC")
+        write(os.path.join(nas, "Kart", "riivolution", "kart.xml"),
+              xml.replace('game="SB4"', 'game="RMC"'))
+        write(os.path.join(nas, "Kart", "KMG2", "b.arc"), "ARC")
+        g.set_game_mod(game, "Kaizo", on=True)
+        g.set_game_mod(game, "Kart", on=True)
+
+        def go(fake, mods):
+            os.environ["FAKE_PLAY"] = fake
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex",
+                                                        save=None, no_ui=True, mods=mods,
+                                                        mods_start="fresh"))
+        code, out = go("plain", False)
+        check("without mods: Dolphin starts the game itself",
+              (code, read(seen).strip().strip('"').endswith("Galaxy Two (USA).iso")),
+              (0, True))
+        code, out = go("modded", True)
+        d = g.read_json(seen, {})
+        patches = (d.get("riivolution") or {}).get("patches") or []
+        check("with mods: Dolphin starts through a mod descriptor for the game",
+              (code, d.get("type"), d.get("version"),
+               os.path.basename(d.get("base-file", ""))),
+              (0, "dolphin-game-mod-descriptor", 1, "Galaxy Two (USA).iso"))
+        check("the patch for another game is left out, and said",
+              (len(patches), "another game or region" in out), (1, True))
+        p0 = patches[0] if patches else {}
+        check("its root is where the patch's files are",
+              os.path.isfile(os.path.join(p0.get("root", "/x"), "KMG2", "StageData",
+                                          "a.arc")), True)
+        check("each option on: its default, else its first choice",
+              [(o.get("option-name") or o.get("option-id"), o["choice"])
+               for o in p0.get("options", [])], [("Kaizo Mod", 1), ("hard", 1)])
+        check("its save redirect left out of our copy, so the save stays followed",
+              "savegame" in read(p0.get("xml", "/x")) if os.path.isfile(p0.get("xml", "/x"))
+              else "missing", False)
+        check("the mod's own file never changes",
+              read(os.path.join(nas, "Kaizo", "Kaizo 1.1", "riivolution", "kaizo.xml")), xml)
+        check("after: no descriptor left", os.listdir(os.path.join(g.STATE_DIR, "riivolution"))
+              if os.path.isdir(os.path.join(g.STATE_DIR, "riivolution")) else [], [])
+        check("the game with mods has its own save",
+              (os.path.isdir(g.player_save_dir("Alex", g.modded_game(game))),
+               os.path.isdir(g.player_save_dir("Alex", game))), (True, True))
+        check("our copy of the patch never reaches the NAS",
+              [f for r, _d, fs in os.walk(nas) for f in fs if f.startswith(".cachy-console")],
+              [])
+    finally:
+        g.write_json(g.SRM_TEMPLATES, tmpl)
+        os.environ["FAKE_PLAY"] = ""
+
+    # -- Cemu: a content/ folder becomes a graphic pack, with the game's title ids
+    wu = {"id": "wiiu-c", "system": "wiiu", "stem": "Brothers U (USA)", "title": "Brothers U",
+          "rel": "Nintendo/Wii U/Brothers U (USA).wux", "launch": "Brothers U (USA).wux",
+          "root": os.path.join(HOME, "modnas-c")}
+    os.makedirs(wu["root"], exist_ok=True)
+    write(os.path.join(g.game_mods_nas(wu), "Sonic", "Sonic Release", "content", "Common",
+                       "a.szs"), "SZS")
+    g.set_game_mod(wu, "Sonic", on=True)
+    cache = os.path.join(g.ctl.data_dir("cemu"), "title_list_cache.xml")
+    _unlink = cache if os.path.exists(cache) else None
+    try:
+        g.place_game_mods(wu, "cemu", log=quietlog)
+        got = "placed"
+    except OSError as exc:
+        got = str(exc)
+    check("Cemu hasn't seen the game: not started with mods, told to play it once",
+          "play it once without mods" in got, True)
+    write(cache, '<?xml version="1.0"?><title_list><title titleId="0005000010101d00">'
+                 '<name>B</name><path>/x/Brothers U (USA).wux</path></title></title_list>')
+    try:
+        g.place_game_mods(wu, "cemu", log=quietlog)
+        target = g.emu_mod_dir(wu, "cemu")
+        rules = [os.path.join(r, f) for r, _d, fs in os.walk(target) for f in fs
+                 if f == "rules.txt"]
+        info = g.parse_rules(rules[0]) if rules else {}
+        check("once it has: a pack whose rules.txt names the game, content/ beside it",
+              (info.get("titleids"), os.path.isfile(os.path.join(
+                  os.path.dirname(rules[0]) if rules else "/x", "content", "Common",
+                  "a.szs"))), ("0005000010101D00", True))
+        check("switched on in Cemu's settings",
+              g.CEMU_OURS in (read(g.cemu_settings()) if os.path.exists(g.cemu_settings())
+                              else ""), True)
+        g.clear_game_mods(wu, "cemu")
+        check("after: the pack and its rules.txt are gone",
+              [f for r, _d, fs in os.walk(target) for f in fs] if os.path.isdir(target)
+              else [], [])
+        check("and the mod on the NAS has no rules.txt added",
+              [f for r, _d, fs in os.walk(g.game_mods_nas(wu)) for f in fs
+               if f == "rules.txt"], [])
+    finally:
+        if _unlink is None:
+            g._unlink_quiet(cache)
+
+    # -- a ROM hack made for another version of the ROM
+    import zlib
+    rom = b"ROM!" * 256
+    good = b"BPS1" + b"\0" * 8 + (zlib.crc32(rom) & 0xFFFFFFFF).to_bytes(4, "little") + \
+        b"\0" * 8
+    bad = b"BPS1" + b"\0" * 8 + (12345).to_bytes(4, "little") + b"\0" * 8
+    romdir = os.path.join(HOME, "romfit")
+    with open(os.path.join(romdir, "Fit (USA).sfc") if os.path.isdir(romdir) else
+              (os.makedirs(romdir) or os.path.join(romdir, "Fit (USA).sfc")), "wb") as fh:
+        fh.write(rom)
+    with open(os.path.join(romdir, "Head (USA).smc"), "wb") as fh:
+        fh.write(b"\0" * 512 + rom)
+    fit = {"id": "snes-fit", "system": "snes", "stem": "Fit (USA)", "title": "Fit",
+           "rel": "Fit (USA).sfc", "launch": "Fit (USA).sfc", "root": romdir}
+    head = {**fit, "id": "snes-head", "rel": "Head (USA).smc", "launch": "Head (USA).smc"}
+    for name, data in (("good.bps", good), ("bad.bps", bad)):
+        with open(os.path.join(romdir, name), "wb") as fh:
+            fh.write(data)
+    check("a patch made for this ROM fits",
+          g.patch_fits(fit, os.path.join(romdir, "good.bps")), None)
+    check("a patch made for another version: refused, saying why",
+          "different version" in (g.patch_fits(fit, os.path.join(romdir, "bad.bps")) or ""),
+          True)
+    check("a ROM with a copier's header still fits its patch",
+          g.patch_fits(head, os.path.join(romdir, "good.bps")), None)
+
+
+def test_gamecube_file_mods():
+    print("GameCube mods that replace the game's files: played from a copy, the game untouched")
+    disc = ["files/data/yoshi.szs", "files/data/mario.szs", "files/audio/bgm.aw",
+            "files/opening.bnr", "files/map/one/scene.arc", "files/map/two/scene.arc",
+            "sys/main.dol", "sys/boot.bin", "sys/bi2.bin", "sys/apploader.img", "sys/fst.bin"]
+    m = g.map_disc_files
+    check("a mod in a wrapper folder: lined up with the disc",
+          m(["Better Sunshine v2/files/data/yoshi.szs", "Better Sunshine v2/readme.txt"], disc),
+          {"Better Sunshine v2/files/data/yoshi.szs": "files/data/yoshi.szs"})
+    check("without the files/ folder too", m(["Mod/data/mario.szs"], disc),
+          {"Mod/data/mario.szs": "files/data/mario.szs"})
+    check("a new file beside the game's own goes in",
+          m(["M/data/yoshi.szs", "M/data/luigi.szs"], disc),
+          {"M/data/yoshi.szs": "files/data/yoshi.szs", "M/data/luigi.szs": "files/data/luigi.szs"})
+    check("a lone file goes where the one disc file of its name is",
+          m(["bgm.aw"], disc), {"bgm.aw": "files/audio/bgm.aw"})
+    check("a lone file whose name the disc has twice: not guessed", m(["scene.arc"], disc), {})
+    check("a new main.dol replaces the game's", m(["Hack/sys/main.dol"], disc),
+          {"Hack/sys/main.dol": "sys/main.dol"})
+    check("only a banner, notes and a picture: nothing to play",
+          m(["X/opening.bnr", "X/readme.txt", "X/preview.png"], disc), {})
+
+    # -- a whole game, with a fake dolphin-tool that lists and extracts a fixture disc
+    fixture = os.path.join(HOME, "gcdisc")
+    for rel in disc:
+        write(os.path.join(fixture, rel), f"ORIGINAL {rel}\n")
+    tool = os.path.join(HOME, "fake-dolphin-tool")
+    calls = os.path.join(HOME, "dolphin-tool.calls")
+    write(tool, f"""#!/bin/sh
+echo "$*" >> "{calls}"
+[ "$1" = extract ] || exit 1
+out=""; list=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -l) list=1;; esac; shift; done
+if [ -n "$list" ]; then cd "{fixture}/files" && find . -type f | sed 's|^\\./||'; exit 0; fi
+mkdir -p "$out" && cp -r "{fixture}/sys" "{fixture}/files" "$out/"
+""", 0o755)
+    old_tool = os.environ.get("CACHY_DOLPHIN_TOOL")
+    os.environ["CACHY_DOLPHIN_TOOL"] = tool
+    tmpl = g.read_json(g.SRM_TEMPLATES, [])
+    g.write_json(g.SRM_TEMPLATES, tmpl + [{
+        "configTitle": "Nintendo GameCube - Dolphin", "romDirectory": "${romsdirglobal}/gc",
+        "executable": {"path": "dolphin-emu.sh"}, "executableArgs": "-b -e \"${filePath}\"",
+        "parserInputs": {"glob": "**/${title}@(.iso|.ISO|.rvz|.RVZ)"}}])
+    iso = os.path.join(NAS, "Nintendo", "gamecube", "Bug Hunt (USA).iso")
+    os.makedirs(os.path.dirname(iso), exist_ok=True)
+    with open(iso, "wb") as fh:
+        fh.write(b"GBHE01" + b"\0" * 2048)
+    iso_before = read_bytes(iso)
+    seen = os.path.join(HOME, "gc-seen.txt")
+    card = os.path.join(g.ctl.data_dir("dolphin"), "GC", "USA", "Card A")
+    write(os.path.join(LAUNCHERS, "dolphin-emu.sh"), f"""#!/bin/sh
+for a; do last="$a"; done
+echo "$last" > "{seen}"
+mkdir -p "{card}" && echo played >> "{card}/01-GBHE-bughunt.gci"
+case "$last" in */sys/main.dol) d=$(dirname "$(dirname "$last")")
+  cat "$d/files/data/yoshi.szs" "$d/files/data/luigi.szs" >> "{seen}" 2>/dev/null;; esac
+exit 0
+""", 0o755)
+    try:
+        quiet(g.cmd_scan, None)
+        game = next(x for x in g.read_library() if x["title"].startswith("Bug Hunt"))
+        nas = g.game_mods_nas(game)
+        write(os.path.join(nas, "Yoshi Mod", "Yoshi v1", "files", "data", "yoshi.szs"), "MOD\n")
+        write(os.path.join(nas, "Yoshi Mod", "Yoshi v1", "files", "data", "luigi.szs"), "NEW\n")
+        write(os.path.join(nas, "Yoshi Mod", "Yoshi v1", "readme.txt"), "read me")
+        write(os.path.join(nas, "Other Yoshi", "data", "yoshi.szs"), "OTHER\n")
+        write(os.path.join(nas, "HD", "GBHE01", "tex1_64x64_0a084f1dd9112d0e_5.png"), "TEX")
+        for mod in ("Yoshi Mod", "Other Yoshi", "HD"):
+            g.set_game_mod(game, mod, on=True)
+        data = g.game_mod_list(game)
+        for i, mod in enumerate(("Yoshi Mod", "Other Yoshi", "HD")):
+            data[mod]["added"] = 1000 + i          # switched on in this order
+        g.write_game_mod_list(game, data)
+        check("what's on the NAS is offered as a mod the game can use",
+              g.mod_loadable(os.path.join(nas, "Yoshi Mod"), game, "dolphin"), True)
+
+        def go(mods):
+            write(seen, "not started")
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                        no_ui=True, mods=mods,
+                                                        mods_start="fresh"))
+        code, out = go(False)
+        check("without mods: Dolphin starts the game itself",
+              (code, read(seen).strip().endswith("Bug Hunt (USA).iso")), (0, True))
+        code, out = go(True)
+        lines = read(seen).splitlines()
+        check("with mods: Dolphin starts a copy of the game's files",
+              (code, lines[0].endswith(os.path.join("play", "sys", "main.dol"))), (0, True))
+        check("with the mod's file over the game's, and its new file beside it",
+              lines[1:], ["MOD", "NEW"])
+        check("two mods with the same file: the first one's is used, and said",
+              ("Other Yoshi" not in read(seen), "two mods have files/data/yoshi.szs" in out),
+              (True, True))
+        home = g.extracted_home(game)
+        check("the clean copy of the game's files is never changed",
+              read(os.path.join(home, "clean", "files", "data", "yoshi.szs")),
+              "ORIGINAL files/data/yoshi.szs\n")
+        check("nor the game itself", read_bytes(iso) == iso_before, True)
+        check("the copy played is gone afterwards; the clean copy stays",
+              (os.path.exists(os.path.join(home, "play")),
+               os.path.isfile(os.path.join(home, "clean", "sys", "main.dol"))), (False, True))
+        tex = g.emu_mod_dir(game, "dolphin")
+        check("a texture pack alongside still goes to Dolphin's textures, and out after",
+              os.listdir(tex) if os.path.isdir(tex) else [], [])
+        n = read(calls).count("-o ")
+        go(True)
+        check("the game's files are copied once, not every time", read(calls).count("-o "), n)
+        check("the game with mods has its own save",
+              os.path.isdir(g.player_save_dir("Alex", g.modded_game(game))), True)
+        g.remove_local(game)
+        check("removing the game from this PC takes the copy of its files too",
+              os.path.exists(home), False)
+        two = {**game, "id": "gc-two", "files": ["A (Disc 1).iso", "A (Disc 2).iso"],
+               "launch": "A.m3u"}
+        try:
+            g.disc_files(two)
+            got = "listed"
+        except OSError as exc:
+            got = str(exc)
+        check("a game on two discs: said plainly", "one-disc games only" in got, True)
+    finally:
+        g.write_json(g.SRM_TEMPLATES, tmpl)
+        if old_tool is None:
+            os.environ.pop("CACHY_DOLPHIN_TOOL", None)
+        else:
+            os.environ["CACHY_DOLPHIN_TOOL"] = old_tool
+
+
+def test_mod_review_cases():
+    print("mods: the cases a review found (patch pairs, folder entries, can't-use, by hand)")
+    import zlib
+    # -- a hack shipped as a headered and an unheadered patch: the one that fits plays
+    romdir = os.path.join(HOME, "pairnas")
+    rom = b"SNES" * 512
+    os.makedirs(romdir, exist_ok=True)
+    with open(os.path.join(romdir, "Pair (USA).sfc"), "wb") as fh:
+        fh.write(rom)
+
+    def bps(crc):
+        return b"BPS1" + b"\0" * 8 + crc.to_bytes(4, "little") + b"\0" * 8
+    game = {"id": "snes-pair", "system": "snes", "stem": "Pair (USA)", "title": "Pair",
+            "rel": "Pair (USA).sfc", "launch": "Pair (USA).sfc", "root": romdir,
+            "files": ["Pair (USA).sfc"]}
+    local = g.game_mods_local(game)
+    for name, crc in (("Hack (Headered).bps", 1), ("Hack (Unheadered).bps",
+                                                   zlib.crc32(rom) & 0xFFFFFFFF)):
+        with open(os.path.join(local, "hack", name) if os.path.isdir(
+                os.path.join(local, "hack")) else (os.makedirs(os.path.join(local, "hack")) or
+                                                   os.path.join(local, "hack", name)),
+                  "wb") as fh:
+            fh.write(bps(crc))
+    write(os.path.join(local, "hack", ".cachy-console-version"), "s\n")
+    g.write_json(os.path.join(local, "mods.json"), {"hack": {
+        "id": "hack", "name": "Hack", "source": "own", "on": True, "deps": [], "stamp": "s"}})
+    real_dir = g.emu_mod_dir
+    g.emu_mod_dir = lambda gm, emu, cfg=None: os.path.join(HOME, "pairplace")
+    try:
+        g.place_game_mods(game, "retroarch", log=lambda m: None)
+        placed = os.path.join(HOME, "pairplace", "Pair (USA).bps")
+        check("a hack with a patch per ROM version: the one made for this ROM is played",
+              read_bytes(placed)[-12:-8] == (zlib.crc32(rom) & 0xFFFFFFFF).to_bytes(4, "little"),
+              True)
+        g.clear_game_mods(game, "retroarch")
+    finally:
+        g.emu_mod_dir = real_dir
+
+    # -- GameBanana lists folders as well as files
+    wii = {"id": "wii-r", "system": "wii", "stem": "W", "title": "W", "rel": "W.iso",
+           "launch": "W.iso"}
+    check("folder entries in a download's list are folders, not files",
+          g.listing_loadable(["Pack/", "Pack/RMCE01/", "Pack/RMCE01/tex1_64x64_ab_5.png"],
+                             wii, "dolphin"), True)
+    wu = {**wii, "id": "wiiu-r", "system": "wiiu"}
+    check("and a content/ folder listed on its own line still counts",
+          g.listing_loadable(["Mod/", "Mod/content/", "Mod/content/a.szs"], wu, "cemu"), True)
+
+    # -- "can't use": only when no file of it can be, and only until it changes
+    g.write_json(g.GB_UNUSABLE, {})
+    g.note_unusable(77, "it has none", updated=500)
+    check("a mod that couldn't be used is marked so", g.unusable_why(77, 500), "it has none")
+    check("until its author updates it", g.unusable_why(77, 900), None)
+    real_files, real_paths = g.gb_files, g.gb_file_paths
+    g.gb_files = lambda gid: ({"_sName": "Two"}, [{"_idRow": 1, "_sDownloadUrl": "x"},
+                                                  {"_idRow": 2, "_sDownloadUrl": "x"}])
+    g.gb_file_paths = lambda fid: (["a/tex1_64x64_ab_5.png"] if fid == 2 else ["a/x.szs"])
+    real_disc = g.disc_files
+    g.disc_files = lambda game, cfg=None: ["files/other.szs", "sys/main.dol"]
+    try:
+        check("one of its files can be used: only that one offered, never marked",
+              ([f["id"] for f in g.game_mod_files(wii, 78)], g.unusable_why(78)), ([2], None))
+    finally:
+        g.gb_files, g.gb_file_paths, g.disc_files = real_files, real_paths, real_disc
+
+    # -- a file added by hand on two PCs with the same name: both kept on the NAS
+    gc = {"id": "gc-hand", "system": "gc", "stem": "Hand (USA)", "title": "Hand", "rel": "h",
+          "root": os.path.join(HOME, "handnas"), "launch": "Hand (USA).iso"}
+    os.makedirs(gc["root"], exist_ok=True)
+    nas_hand = os.path.join(g.game_mods_nas(gc), "added-by-hand")
+    write(os.path.join(nas_hand, "tex1_64x64_abc_5.png"), "FROM PC A")
+    target = os.path.join(HOME, "handtarget")
+    write(os.path.join(target, "tex1_64x64_abc_5.png"), "FROM PC B")
+    g.emu_mod_dir = lambda gm, emu, cfg=None: target
+    try:
+        g.clear_game_mods(gc, "dolphin")
+    finally:
+        g.emu_mod_dir = real_dir
+    check("the NAS's copy from the other PC is never replaced",
+          read(os.path.join(nas_hand, "tex1_64x64_abc_5.png")), "FROM PC A")
+    check("and this PC's is kept beside it",
+          sorted(read(os.path.join(nas_hand, f)) for f in os.listdir(nas_hand)),
+          ["FROM PC A", "FROM PC B"])
+
+    # -- Wii U games kept as folders: Cemu lists the folder
+    cemu = g.ctl.data_dir("cemu")
+    cache = os.path.join(cemu, "title_list_cache.xml")
+    had = read(cache) if os.path.exists(cache) else None
+    write(cache, '<title_list><title titleId="00050000101c9400"><path>/n/wiiu/Breath (USA)'
+                 '</path></title></title_list>')
+    try:
+        folder = {"id": "wiiu-f", "system": "wiiu", "title": "Breath", "stem": "Breath (USA)",
+                  "rel": "Nintendo/Wii U/Breath (USA)", "launch": "code/U-King.rpx"}
+        check("a Wii U game kept as a folder: its title id from Cemu's list",
+              g.cemu_title_ids(folder), ["00050000101C9400"])
+    finally:
+        if had is None:
+            g._unlink_quiet(cache)
+        else:
+            write(cache, had)
+
+    # -- Riivolution: an option its author left off stays off
+    d = os.path.join(HOME, "riivo-off")
+    write(os.path.join(d, "riivolution", "m.xml"),
+          '<wiidisc version="1"><options><section name="S"><option name="Extra" default="0">'
+          '<choice name="On"><patch id="p"/></choice></option></section></options>'
+          '<patch id="p"/></wiidisc>')
+    entry, why = g.riivolution_patch(os.path.join(d, "riivolution", "m.xml"), d, "")
+    check("an option its author left off stays off", entry["options"][0]["choice"], 0)
+
+
+def test_wii_file_mods():
+    print("Wii mods that replace the game's files: from a copy of its DATA partition")
+    disc = ["files/Race/Kart/mario.szs", "files/Scene/UI/Title.szs", "files/Boot/x.bin",
+            "sys/main.dol", "sys/boot.bin", "sys/bi2.bin", "sys/apploader.img", "sys/fst.bin"]
+    fixture = os.path.join(HOME, "wiidisc")
+    for rel in disc:
+        write(os.path.join(fixture, "DATA", rel), f"ORIGINAL {rel}\n")
+    for extra in ("ticket.bin", "tmd.bin", "cert.bin", "h3.bin", "disc/header.bin"):
+        write(os.path.join(fixture, "DATA", extra), "x")
+    tool = os.path.join(HOME, "fake-dolphin-tool-wii")
+    calls = os.path.join(HOME, "dolphin-tool-wii.calls")
+    write(tool, f"""#!/bin/sh
+echo "$*" >> "{calls}"
+[ "$1" = extract ] || exit 1
+out=""; list=""; g=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -l) list=1;; -g) g=1;; esac; shift; done
+[ -n "$g" ] || exit 3
+if [ -n "$list" ]; then echo "/// PARTITION: DATA </> ///"
+  cd "{fixture}/DATA/files" && find . -type d | sed 's|^\\./||; s|$|/|' | grep -v '^\\./$'
+  find . -type f | sed 's|^\\./||'; exit 0; fi
+mkdir -p "$out" && cp -r "{fixture}/DATA" "$out/"
+""", 0o755)
+    old_tool = os.environ.get("CACHY_DOLPHIN_TOOL")
+    os.environ["CACHY_DOLPHIN_TOOL"] = tool
+    tmpl = g.read_json(g.SRM_TEMPLATES, [])
+    g.write_json(g.SRM_TEMPLATES, tmpl + [{
+        "configTitle": "Nintendo Wii - Dolphin", "romDirectory": "${romsdirglobal}/wii",
+        "executable": {"path": "dolphin-emu.sh"}, "executableArgs": "-b -e \"${filePath}\"",
+        "parserInputs": {"glob": "**/${title}@(.iso|.ISO|.rvz|.RVZ)"}}])
+    iso = os.path.join(NAS, "Nintendo", "Wii", "Kart Wii (USA).iso")
+    os.makedirs(os.path.dirname(iso), exist_ok=True)
+    with open(iso, "wb") as fh:
+        fh.write(b"RMCE01" + b"\0" * 2048)
+    seen = os.path.join(HOME, "wii-seen.txt")
+    wsave = os.path.join(g.ctl.data_dir("dolphin"), "Wii", "title", "00010000", "524d4345",
+                         "data")
+    write(os.path.join(LAUNCHERS, "dolphin-emu.sh"), f"""#!/bin/sh
+for a; do last="$a"; done
+mkdir -p "{wsave}" && echo played >> "{wsave}/rksys.dat"
+echo "$last" > "{seen}"
+case "$last" in
+  */sys/main.dol) d=$(dirname "$(dirname "$last")"); cat "$d/files/Race/Kart/mario.szs" >> "{seen}";;
+  *.json) cp "$last" "{seen}.json";;
+esac
+exit 0
+""", 0o755)
+    try:
+        quiet(g.cmd_scan, None)
+        game = next(x for x in g.read_library() if x["title"].startswith("Kart Wii"))
+        nas = g.game_mods_nas(game)
+        write(os.path.join(nas, "Kart Skin", "Skin", "Race", "Kart", "mario.szs"), "SKIN\n")
+        write(os.path.join(nas, "Kart Skin", "Skin", "preview.png"), "PNG")
+        g.set_game_mod(game, "Kart Skin", on=True)
+
+        def go(mods):
+            write(seen, "not started")
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                        no_ui=True, mods=mods,
+                                                        mods_start="fresh"))
+        check("a skin that replaces a kart's file can be used on a Wii game",
+              g.listing_loadable(["Skin/Race/Kart/mario.szs", "Skin/preview.png"], game,
+                                 "dolphin"), True)
+        code, out = go(True)
+        lines = read(seen).splitlines()
+        check("with mods: Dolphin starts the copy's DATA partition, the skin over the kart",
+              (code, lines[0].endswith(os.path.join("play", "DATA", "sys", "main.dol")),
+               lines[1:]), (0, True, ["SKIN"]))
+        home = g.extracted_home(game)
+        check("only the game's own partition is copied, and never changed",
+              (sorted(os.listdir(os.path.join(home, "clean"))),
+               read(os.path.join(home, "clean", "DATA", "files", "Race", "Kart", "mario.szs"))),
+              (["DATA"], "ORIGINAL files/Race/Kart/mario.szs\n"))
+        check("every dolphin-tool call reads the game's partition only",
+              all("-g" in c for c in read(calls).splitlines()), True)
+
+        # a Riivolution patch and a file mod at once: the patch goes over the copy
+        xml = ('<wiidisc version="1"><id game="RMC"/><options><section name="S">'
+               '<option name="On"><choice name="Yes"><patch id="p"/></choice></option>'
+               '</section></options><patch id="p"><folder external="/Race" disc="/Race"/>'
+               '</patch></wiidisc>')
+        write(os.path.join(nas, "Track Pack", "riivolution", "tracks.xml"), xml)
+        write(os.path.join(nas, "Track Pack", "Race", "Kart", "mario.szs"), "TRACKPACK\n")
+        g.set_game_mod(game, "Track Pack", on=True)
+        code, out = go(True)
+        d = g.read_json(seen + ".json", {})
+        check("with a Riivolution patch too: Dolphin starts through it, over the copy",
+              (code, d.get("base-file", "").endswith(os.path.join("play", "DATA", "sys",
+                                                                  "main.dol"))), (0, True))
+        check("a Riivolution mod's files go in through its patch only, not the copy too",
+              "two mods have" in out, False)
+        check("after: the copy played is gone", os.path.exists(os.path.join(home, "play")),
+              False)
+    finally:
+        g.write_json(g.SRM_TEMPLATES, tmpl)
+        if old_tool is None:
+            os.environ.pop("CACHY_DOLPHIN_TOOL", None)
+        else:
+            os.environ["CACHY_DOLPHIN_TOOL"] = old_tool
+
+
+def disc_image(path, serial, size=2048, skip=0):
+    """A tiny CD image whose top folder holds SYSTEM.CNF naming the serial."""
+    def sect(data):
+        data = data.ljust(2048, b"\0")[:2048]
+        return (b"\0" * skip + data).ljust(size, b"\0")
+    cnf = f"BOOT = cdrom:\\{serial[:4]}_{serial[5:8]}.{serial[8:]};1\r\nTCB = 4\r\n".encode()
+
+    def rec(name, lba, length, flags=0):
+        n = name.encode()
+        body = bytes([0]) + struct.pack("<I", lba) + struct.pack(">I", lba) + \
+            struct.pack("<I", length) + struct.pack(">I", length) + bytes(7) + \
+            bytes([flags, 0, 0]) + struct.pack("<H", 1) + struct.pack(">H", 1) + \
+            bytes([len(n)]) + n
+        body += b"\0" * (len(body) % 2 == 1)
+        return bytes([len(body) + 1]) + body
+    root = rec("\0", 20, 2048, 2) + rec("\1", 20, 2048, 2) + rec("SYSTEM.CNF;1", 21, len(cnf))
+    pvd = bytearray(2048)
+    pvd[0:6] = b"\x01CD001"
+    pvd[156:156 + 34] = rec("\0", 20, 2048, 2)[:34]
+    with open(path, "wb") as fh:
+        for i in range(22):
+            fh.write(sect(bytes(pvd) if i == 16 else root if i == 20 else cnf if i == 21
+                          else b""))
+
+
+def test_mods_cemu_playstation_patches():
+    print("mods: Cemu graphic packs, DuckStation/PCSX2 texture packs, RetroArch patches")
+    import http.server
+    import zipfile as zf
+    root = os.path.join(HOME, "modnas")
+    os.makedirs(root, exist_ok=True)
+    quietlog = lambda m: None  # noqa: E731
+
+    def own(game, files):
+        nas = g.game_mods_nas(game)
+        for rel, text in files.items():
+            write(os.path.join(nas, rel), text)
+
+    # -- Cemu: the community release, by the game's name
+    rules = ("[Definition]\ntitleIds = 0005000010145D00\nname = Graphics\n"
+             'path = "Kart Racer U/Graphics"\ndescription = Changes the resolution.\n'
+             "version = 7\n\n[Default]\n$width = 1280\n\n[Preset]\ncategory = Resolution\n"
+             "name = 1280x720 (Default)\n$width = 1280\ndefault = 1\n\n[Preset]\n"
+             "category = Resolution\nname = 2560x1440\n$width = 2560\n")
+    other = rules.replace("Kart Racer U/Graphics", "Other Game/Graphics")
+    rel = {"tag": "Github1", "rules": rules}
+
+    def release():
+        buf = io.BytesIO()
+        with zf.ZipFile(buf, "w") as z:
+            z.writestr("KartRacerU_Graphics/rules.txt", rel["rules"])
+            z.writestr("KartRacerU_Graphics/patch.txt", "[x]")
+            z.writestr("OtherGame_Graphics/rules.txt", other)
+        return buf.getvalue()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            body = release() if self.path.endswith(".zip") else json.dumps({
+                "tag_name": rel["tag"], "assets": [{"name": "graphicPacks1.zip", "size": len(
+                    release()), "browser_download_url": f"{URL}/packs.zip"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    URL = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    old = g.GRAPHIC_PACKS
+    g.GRAPHIC_PACKS = URL + "/latest"
+    try:
+        wiiu = {"id": "wiiu-kart", "system": "wiiu", "stem": "Kart Racer U (USA)",
+                "title": "Kart Racer U", "rel": "z", "launch": "Kart Racer U (USA).wux",
+                "root": root}
+        found = g.GameModSource(wiiu).find()
+        names = [m["name"] for m in found] if isinstance(found, list) else found
+        check("graphic packs made for the game, by its name", names, ["Graphics"])
+        pid = found[0]["id"]
+        check("a pack's resolutions to pick from", [f["file"] for f in g.pack_files(found[0])],
+              ["1280x720 (Default)", "2560x1440"])
+        settings = g.cemu_settings()
+        mine = ('<?xml version="1.0" encoding="UTF-8"?>\n<content>\n    <fullscreen>true'
+                '</fullscreen>\n    <GraphicPack>\n        <Entry filename="graphicPacks/'
+                'downloadedGraphicPacks/Mine/rules.txt"/>\n    </GraphicPack>\n</content>\n')
+        write(settings, mine)
+        ok, text = g.GameModSource(wiiu).add(found[0], "2560x1440")
+        check("added to the NAS as a folder", (ok, os.path.isfile(os.path.join(
+            g.game_mods_nas(wiiu), pid, "KartRacerU_Graphics", "rules.txt"))), (True, True))
+        g.place_game_mods(wiiu, "cemu", log=quietlog)
+        packdir = g.emu_mod_dir(wiiu, "cemu")
+        text = read(settings)
+        check("in Cemu's graphic packs, switched on with the resolution picked",
+              (os.path.isfile(os.path.join(packdir, "Graphics", "rules.txt")),
+               f'filename="graphicPacks/cachy-console/wiiu-kart/Graphics/rules.txt"' in text,
+               "<category>Resolution</category>" in text,
+               "<preset>2560x1440</preset>" in text, "Mine/rules.txt" in text),
+              (True, True, True, True, True))
+        write(settings, read(settings).replace("<fullscreen>true", "<fullscreen>false"))
+        g.clear_game_mods(wiiu, "cemu")
+        check("after: only our entry taken out; Cemu's own changes and packs kept",
+              (read(settings), os.path.exists(packdir)),
+              (mine.replace("<fullscreen>true", "<fullscreen>false"), True))
+        check("and its folder emptied", os.listdir(packdir), [])
+        rel.update(tag="Github2", rules=rules.replace("version = 7", "version = 8"))
+        g.write_json(os.path.join(g.STATE_DIR, "graphicpacks", "index.json"),
+                     {**g.read_json(os.path.join(g.STATE_DIR, "graphicpacks", "index.json"), {}),
+                      "checked": 0})
+        check("a newer release of the pack is an update", list(g.game_mod_updates(wiiu)), [pid])
+        g.update_game_mods(wiiu, log=quietlog)
+        m = g.game_mod_list(wiiu)[pid]
+        check("updated, still on, same resolution",
+              (m["release"], m["on"], m["preset"]["preset"]), ("Github2", True, "2560x1440"))
+    finally:
+        g.GRAPHIC_PACKS = old
+        srv.shutdown()
+
+    # -- DuckStation: by the disc's serial, custom textures on for that game only
+    psx = {"id": "psx-spyro", "system": "psx", "stem": "Dragon (USA)", "title": "Dragon",
+           "rel": "PSX/Dragon (USA)", "launch": "Dragon (USA)/Dragon (USA).cue", "root": root,
+           "folder": True}
+    disc = g.local_launch(psx)
+    write(disc, 'FILE "Dragon (USA).bin" BINARY\n  TRACK 01 MODE2/2352\n')
+    disc_image(os.path.join(os.path.dirname(disc), "Dragon (USA).bin"), "SCUS-94228", 2352, 24)
+    check("the serial read from the disc", g.mod_target_id(psx), "SCUS-94228")
+    iso = os.path.join(HOME, "ps2.iso")
+    disc_image(iso, "SLUS-20946")
+    check("a PS2 DVD image too", g.disc_serial(iso), "SLUS-20946")
+    own(psx, {"HD Pack/SCUS-94228/replacements/vram-1.png": "P1",
+              "HD Pack/SCUS-94228/replacements/sub/vram-2.png": "P2"})
+    g.set_game_mod(psx, "HD Pack", on=True)
+    g.place_game_mods(psx, "duckstation", log=quietlog)
+    rep = g.emu_mod_dir(psx, "duckstation")
+    ini = g.texture_switches(psx, "duckstation")[0][0]
+    check("texture pack in DuckStation's replacements for the disc",
+          sorted(os.path.relpath(os.path.join(r, f), rep) for r, _d, fs in os.walk(rep)
+                 for f in fs if not f.startswith(".")),
+          ["HD Pack/replacements/sub/vram-2.png", "HD Pack/replacements/vram-1.png"])
+    check("texture replacement on for this game only",
+          read(ini), "[TextureReplacements]\nEnableTextureReplacements = true\n"
+          "EnableVRAMWriteReplacements = true\n")
+    g.clear_game_mods(psx, "duckstation")
+    check("after: the folder and the game's settings file gone again",
+          (os.path.exists(rep), os.path.exists(ini)), (False, False))
+
+    # -- PCSX2: its setting is for every game, so on only while this one runs
+    ps2 = {**psx, "id": "ps2-x", "system": "ps2", "stem": "Ratchet (USA)"}
+    g.write_json(os.path.join(g.STATE_DIR, "mod-ids.json"),
+                 {**g.read_json(os.path.join(g.STATE_DIR, "mod-ids.json"), {}),
+                  "ps2-x": "SCUS-97199"})
+    pcsx2_ini = g.texture_switches(ps2, "pcsx2")[0][0]
+    before = "[EmuCore/GS]\nUpscaleMultiplier = 3\nLoadTextureReplacements = false\n\n[UI]\nX = 1\n"
+    write(pcsx2_ini, before)
+    own(ps2, {"Textures/a.png": "A"})
+    g.set_game_mod(ps2, "Textures", on=True)
+    g.place_game_mods(ps2, "pcsx2", log=quietlog)
+    check("PCSX2: textures in place and loading switched on",
+          (os.path.isfile(os.path.join(g.emu_mod_dir(ps2, "pcsx2"), "Textures", "a.png")),
+           "LoadTextureReplacements = true" in read(pcsx2_ini)), (True, True))
+    g.clear_game_mods(ps2, "pcsx2")
+    check("and put back exactly after", read(pcsx2_ini), before)
+
+    # -- RetroArch: one patch beside the game, never the game itself
+    snes = {"id": "snes-x", "system": "snes", "stem": "Quest (Japan)", "title": "Quest",
+            "rel": "SNES/Quest (Japan).sfc", "launch": "Quest (Japan).sfc", "root": root}
+    rom = g.local_launch(snes)
+    write(rom, "ROM")
+    write(os.path.join(os.path.dirname(rom), "Other Game.sfc"), "OTHER")
+    write(os.path.join(os.path.dirname(rom), "Other Game.ips"), "THEIRS")
+    own(snes, {"Translation.bps": "BPS", "Hard Mode/hack.ips": "IPS"})
+    g.set_game_mod(snes, "Translation.bps", on=True)
+    g.set_game_mod(snes, "Hard Mode", on=True)
+    mods = g.game_mod_list(snes)
+    check("a cartridge game takes one patch: switching one on switches the other off",
+          (mods["Hard Mode"]["on"], mods["Translation.bps"]["on"]), (True, False))
+    names = g.place_game_mods(snes, "retroarch", log=quietlog)
+    side = os.path.join(os.path.dirname(rom), "Quest (Japan).ips")
+    check("the patch beside the game, named after it, for RetroArch to apply",
+          (names, read(side), read(rom)), (["Hard Mode"], "IPS", "ROM"))
+    g.clear_game_mods(snes, "retroarch")
+    check("taken away after; the game and other games' files untouched",
+          (os.path.exists(side), read(rom), read(os.path.join(os.path.dirname(rom),
+                                                               "Other Game.ips"))),
+          (False, "ROM", "THEIRS"))
+    write(os.path.join(os.path.dirname(rom), "Quest (Japan).bps"), "MINE")
+    g.clear_game_mods(snes, "retroarch")
+    mods = g.game_mod_list(snes)
+    check("a patch someone put beside it doesn't load without mods; kept as a mod, off",
+          (os.path.exists(os.path.join(os.path.dirname(rom), "Quest (Japan).bps")),
+           mods.get("added-by-hand", {}).get("on")), (False, False))
+    g.set_game_mod(snes, "added-by-hand", on=True)
+    g.place_game_mods(snes, "retroarch", log=quietlog)
+    check("and loads again when switched on", read(os.path.join(os.path.dirname(rom),
+                                                               "Quest (Japan).bps")), "MINE")
+    g.clear_game_mods(snes, "retroarch")
+
+
+def cart3ds(tid):
+    path = os.path.join(HOME, "cart.3ds")
+    head = bytearray(0x200)
+    head[0x100:0x104] = b"NCSD"
+    head[0x108:0x110] = struct.pack("<Q", tid)
+    with open(path, "wb") as fh:
+        fh.write(bytes(head))
+    return path
 
 
 def test_device_player_and_fetch_ahead():
@@ -3556,10 +5173,14 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_cover_sources, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_port_choices, test_port_mods_screens, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
-             test_on_this_pc_sections_and_search):
+             test_on_this_pc_sections_and_search, test_emulator_mods,
+             test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
+             test_mod_sessions, test_game_mods_screens, test_mod_ids_hard_cases,
+             test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
+             test_wii_file_mods):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

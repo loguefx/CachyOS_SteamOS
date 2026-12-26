@@ -820,15 +820,21 @@ def cmd_restore(wait):
     except (OSError, ValueError):
         return 0
     deadline = time.monotonic() + wait
+    answered = False            # a desktop client was there to take it
     while time.monotonic() < deadline:
         if console_running():
-            time.sleep(2)
-            continue
+            # Console mode is back (the TV came back, or it was opened again):
+            # that session needs the setting on, and puts it back itself when
+            # it ends. Nothing has gone wrong; nothing to tell anyone.
+            say("console mode is running again; the PlayStation setting is put back "
+                "when it ends")
+            return 0
         page = connect(min(5, max(0, deadline - time.monotonic())))
         if page is None:
             continue
         try:
             if ps_support(page) is not None and not console_running():
+                answered = True
                 set_ps_support(page, saved)
                 time.sleep(1)
                 if ps_support(page) == saved:
@@ -840,7 +846,13 @@ def cmd_restore(wait):
         finally:
             page.close()
         time.sleep(1)
-    say("no desktop Steam client took the PlayStation setting back; "
+    if not answered:
+        # No desktop Steam came up in time (closed, or still starting): the
+        # setting waits, and is put back at the next login or session end.
+        say("no desktop Steam client answered; the PlayStation setting is put back "
+            "at the next login or after the next session")
+        return 1
+    say("the desktop Steam client did not keep the PlayStation setting; "
         "it is tried again at the next login and after the next session")
     notify_failed("Controller setting not put back",
                   "Steam still sends PlayStation controllers through Steam Input in "

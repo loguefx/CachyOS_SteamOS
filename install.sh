@@ -86,10 +86,10 @@ ask_expansions() {
     (( UPDATING )) && return
     say
     say "== expansion: Decomps & PC ports =="
-    say "  Native PC versions of console games you own (decompilations, recompilations"
-    say "  and ports): matched to the games on your NAS, kept up to date, and started"
-    say "  from the Game Library. Works with Quiver Launcher's catalog. You bring the"
-    say "  games; no game files are ever downloaded."
+    say "  Play a game from your NAS as a native PC port (decompilations, recompilations"
+    say "  and remakes): on your own, co-op on this PC or online. A port is only set up"
+    say "  when you pick one, from your own copy of the game. Works with Quiver"
+    say "  Launcher's catalog; no game files are ever downloaded."
     if [[ ! -t 0 ]]; then
         say "  (no terminal to ask in; add it later in Cachy Console -> Expansions)"
         return

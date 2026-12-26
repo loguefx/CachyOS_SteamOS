@@ -211,13 +211,105 @@ through the NAS; Steam's Game Mode stays as it is. See
 Optional parts you can add when installing (`./install.sh` asks) or any time
 later in **Cachy Console → Expansions**:
 
-- **Decomps & PC ports**: native PC versions of the console games on your NAS
-  (decompilations, recompilations and ports), matched to your games, kept up
-  to date, and started from the Game Library's **PC Ports** list. Works with
-  Quiver Launcher's catalog; only builds it verified are used, each checked
-  against its pinned checksum. You bring the games: no game files are ever
-  downloaded, and when a port needs one exact dump, your file is checked
-  against it first.
+- **Decomps & PC ports**: play a game from your NAS as a native PC port
+  (decompilations, recompilations and remakes). On a game's page, **Play as a
+  PC port** asks how you want to play (on your own, co-op on this PC, or
+  online with friends) and offers the best port for it. Nothing is set up
+  until you pick one: the port is made from your own copy of the game, which
+  is checked first when the port needs one exact version, and only the
+  ports you set up are kept up to date. Works with Quiver Launcher's
+  catalog; only builds it verified are used, each checked against its pinned
+  checksum, and no game files are ever downloaded. Each port you set up gets
+  its own tile in Steam, and its saves sync to the NAS per player like every
+  other game's. **PC Ports** in the sidebar lists them all, by game.
+  When your copy isn't the version a port needs, its page says what yours
+  is (the Europe version, revision 1, an encrypted 3DS copy, a compressed
+  RVZ disc…) and which other port takes it. An N64 ROM in another byte order
+  (.v64, .n64) is still the right game: the port gets a copy put in order,
+  and the file on your NAS stays as it is. In **Controllers**, the Recompiled
+  N64 ports and 2 Ship 2 Harkinian are listed with the emulators: set the
+  controls in the game's own menu, save them as a layout there, and switch
+  between layouts or use them on your other PCs (through the NAS).
+- **Mods for PC ports**: **Mods** in the sidebar works like a store. Pick a
+  game, browse its port's mods on Thunderstore and GameBanana (whichever the
+  port's catalog entry names, most popular first; GameBanana files are
+  checked against its checksum and virus check, and a mod with several files
+  asks which) and add one with Ⓐ: it and every mod it needs go to
+  `Mods/<console>/<port>/` on
+  the NAS, so every PC has them. A port's page then offers **Play with mods**
+  and **Play without mods**, and its Steam tile plays the way you last
+  chose. Mods are only put in the port for a game with mods and taken out
+  after, so without mods it is always the game as it came. A game with mods
+  has its own save on the NAS (`<port> (mods)`), started from a copy of your
+  normal save or fresh, so the normal save is never touched. Mods are
+  updated once a day (or with **Update all**), keeping which ones are on.
+  Your own mods dropped into that NAS folder show up too. Mods come from
+  their authors, not checked by Cachy Console.
+- **Mods for emulator games**: the same for Switch games in Eden, 3DS games
+  in Azahar, and GameCube/Wii texture packs in Dolphin. **Mods** on a game's
+  page (or **Find mods for a game** in the Mods tab) browses GameBanana for
+  it, most downloaded first; a mod with several files asks which. Each file
+  is checked against GameBanana's checksum and must have passed its virus
+  check, and a mod the emulator can't load is refused. Mods are kept in
+  `Mods/<console>/<game>/` on the NAS and put where the emulator loads them
+  (by the game's title or disc id) only for a game with mods, then taken
+  out; Dolphin's custom textures are switched on for that game only and its
+  settings put back exactly. A game with mods has its own save
+  (`<game> (mods)`), and the save not being played is always on the NAS
+  first: a game never starts while it can't be. Updated once a day
+  (`GAMES_MODS_UPDATE`), keeping which mods are on.
+  - **Wii U (Cemu)**: Cemu's community graphic packs, matched by the game's
+    name (a pack with resolutions asks which), and GameBanana's. They go in
+    Cemu's `graphicPacks/cachy-console/` and are switched on in Cemu's
+    settings for a game with mods; afterwards only those entries come out,
+    so anything Cemu or you changed stays. A mod that is a `content/` folder
+    of game files is made into a graphic pack when played, with the game's
+    title ids from Cemu's own game list (so play it once without mods first).
+  - **Wii (Dolphin)**: texture packs, Riivolution patches (most level mods):
+    Dolphin starts the game through a mod descriptor, with each option on
+    its default, the patch's save redirect left out so the game with mods
+    keeps its own save where Cachy Console follows it; and mods that replace
+    the game's files (most character and kart mods), from a copy of the
+    game's own partition, as for GameCube below. With both on, the patches
+    go over that copy.
+  - **GameCube (Dolphin)**: texture packs, and mods that replace the game's
+    own files. For those (and Wii's), the disc's files are copied once (with Dolphin's
+    `dolphin-tool`) into `nas-games/.modded/<game>/clean/`, never changed
+    after; each game with mods is a fresh folder of links to that copy with
+    the mods' files linked over theirs, which Dolphin starts from its
+    `sys/main.dol` and which goes afterwards. Where each file goes is read
+    from the disc's own file list, so a mod that fits nowhere says so before
+    it downloads. One-disc games only; the copy goes when the game is
+    removed from the PC.
+  - **PlayStation (DuckStation) and PS2 (PCSX2)**: texture packs, by the
+    serial read from the disc, in `textures/<serial>/replacements/`, with
+    texture replacement on for that game only (PCSX2's setting is for every
+    game, so it is on only while that game runs, then set back).
+  - **Cartridge games in RetroArch** (NES, SNES, N64, Game Boy, Genesis…):
+    ROM hacks and translations (`.ips`, `.bps`, `.ups`), one at a time. The
+    patch is put beside the game's copy on this PC, named after it, and
+    RetroArch applies it as the game loads; the game's file never changes.
+    A `.bps` or `.ups` made for another version of the ROM is refused, since
+    it would only garble the game. Drop your own patches (from
+    romhacking.net, say) in the game's `Mods/` folder on the NAS.
+  Settings changed for a game with mods are put back key by key, never by
+  rewriting the file. Before anything is downloaded, GameBanana's list of
+  what is in the mod is checked: one the emulator can't load says so (and
+  shows as **Can't use** in Find) instead of downloading. A game is matched
+  to GameBanana's page for its console ("Xenoblade Chronicles (Wii)" is not
+  the Switch game). A Switch game whose file name has no title id
+  (`[0100…]`) learns it from Eden the first time it is played without mods.
+  Mods you drop into the emulator's own folder are kept, under **Added by
+  hand**, switched off, and copied to the NAS.
+
+The Game Library's sidebar is split into **Games**, **Online** and
+**Achievements**. Online lists the open public lobbies for games you have,
+grouped by emulator (Dolphin NetPlay, Eden rooms, PC ports with online play)
+and then by game: join one with Ⓐ, or host your own. Hosting a Dolphin game
+asks who can join: friends with your code (not listed anywhere) or anyone
+(listed in Dolphin's public games under the game's name). The code is shown
+on the TV; a friend with Cachy Console types it in **Join a friend** with the
+controller, and on Windows in Dolphin's own NetPlay window.
 
 ```bash
 cachy-console-expansions add decomps     # or: list, update, remove

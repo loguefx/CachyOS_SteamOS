@@ -244,6 +244,92 @@ check("AutoMap switched on again in the EmuDeck app stays on",
       (c.hand_over_automap(), c.automap(dolphin)), ([], True))
 c.installed, c.running = real_installed, real_running
 
+print("\nPC ports: a port's controls saved as layouts, like an emulator's")
+PORTS = os.path.join(HOME, ".local", "share", "cachy-console", "ports")
+MK = os.path.join(PORTS, "MarioKart64-MarioKart64Recompiled")
+SHIP = os.path.join(PORTS, "TheLegendOfZeldaMajorasMask-2Ship2Harkinian")
+SMB = os.path.join(PORTS, "SuperMonkeyBall2-Smb2Pc")
+write(os.path.join(MK, "portable.txt"), "")
+write(os.path.join(SHIP, "2ship.appimage"), "")
+write(os.path.join(SMB, "smb2_pc_port.exe"), "")
+write(c.PORTS_INSTALLED, json.dumps({
+    "mariokart64-mariokart64recompiled": {"name": "Mario Kart 64", "project": "MarioKart64Recompiled",
+                                          "folder": MK, "program": "MarioKart64Recompiled",
+                                          "os": "linux"},
+    "2ship2harkinian": {"name": "Majora's Mask", "project": "2 Ship 2 Harkinian", "folder": SHIP,
+                        "program": "2ship.appimage", "os": "linux"},
+    "super-monkey-ball-2-smb2-pc": {"name": "Super Monkey Ball 2", "folder": SMB,
+                                    "program": "smb2_pc_port.exe", "os": "windows"},
+    "../evil": {"name": "x", "folder": MK, "program": "MarioKart64Recompiled", "os": "linux"}}))
+c.add_ports()
+mk, ship = c.EMULATORS.get("port-mariokart64-mariokart64recompiled"), \
+    c.EMULATORS.get("port-2ship2harkinian")
+check("the ports whose controls Cachy knows are listed; a Windows port and a bad name aren't",
+      sorted(k for k in c.EMULATORS if k.startswith("port-")),
+      ["port-2ship2harkinian", "port-mariokart64-mariokart64recompiled"])
+check("listed before it has saved any controls, as it's installed",
+      (c.installed(mk), c.installed(ship), mk.port, c.in_use(mk)), (True, True, True, None))
+try:
+    c.save_current(mk, "Mine")
+    said = None
+except c.LayoutError as exc:
+    said = str(exc)
+check("nothing to save yet: said how to get there", "settings menu" in (said or ""), True)
+
+CONTROLS = os.path.join(MK, "controls.json")
+A_SOUTH = json.dumps({"controller": {"A": [{"input_id": 0, "input_type": 3}]}}, indent=4)
+A_EAST = json.dumps({"controller": {"A": [{"input_id": 1, "input_type": 3}]}}, indent=4)
+write(CONTROLS, A_SOUTH)
+c.save_current(mk, "Xbox")
+write(CONTROLS, A_EAST)
+c.save_current(mk, "Nintendo")
+c.use_for_every_game(mk, "Xbox")
+check("Recompiled: the whole controls file put back exactly", (read(CONTROLS), c.in_use(mk)),
+      (A_SOUTH, "Xbox"))
+
+SHIPCONF = os.path.join(SHIP, "2ship2harkinian.json")
+ship_cfg = {"CVars": {"gSettings": {"Language": 2, "Controllers": {"Port1": {"Buttons": {"A": "x"}}},
+                                    "Volume": 80}, "gWindows": {"Menu": 1}},
+            "Window": {"Width": 1920}}
+write(SHIPCONF, json.dumps(ship_cfg))
+c.save_current(ship, "Mine")
+ship_cfg["CVars"]["gSettings"]["Controllers"]["Port1"]["Buttons"]["A"] = "y"
+ship_cfg["CVars"]["gSettings"]["Volume"] = 30
+ship_cfg["Window"]["Width"] = 1280
+write(SHIPCONF, json.dumps(ship_cfg))
+check("2 Ship: changed controls seen as unsaved", c.in_use(ship), None)
+c.use_for_every_game(ship, "Mine")
+now = json.loads(read(SHIPCONF))
+check("2 Ship: only its controls put back; volume, window and the rest as they are now",
+      (now["CVars"]["gSettings"]["Controllers"]["Port1"]["Buttons"]["A"],
+       now["CVars"]["gSettings"]["Volume"], now["CVars"]["gSettings"]["Language"],
+       now["CVars"]["gWindows"], now["Window"]["Width"]),
+      ("x", 30, 2, {"Menu": 1}, 1280))
+check("2 Ship: the controls changed before were kept as Previous buttons",
+      json.loads(c.find_layout(ship.key, "Previous buttons")["parts"]["0"])
+      ["CVars/gSettings/Controllers"]["Port1"]["Buttons"]["A"], "y")
+os.remove(SHIPCONF)
+c.use_for_every_game(ship, "Mine")
+check("2 Ship on a PC where it never ran: the file made with its controls only",
+      json.loads(read(SHIPCONF)),
+      {"CVars": {"gSettings": {"Controllers": {"Port1": {"Buttons": {"A": "x"}}}}}})
+write(os.path.join(proc, "88", "comm"), "2s2h.elf\n")
+check("2 Ship open: seen, by its program's name", REAL_RUNNING(ship, proc), True)
+
+nas = os.path.join(HOME, "nas", "controllers")
+os.makedirs(nas)
+c.sync(nas)
+check("port layouts go to the NAS for the other PCs",
+      sorted(os.listdir(os.path.join(nas, mk.key))), ["Nintendo", "Xbox"])
+shutil.rmtree(SHIP)
+recs = json.loads(read(c.PORTS_INSTALLED))
+del recs["2ship2harkinian"]
+write(c.PORTS_INSTALLED, json.dumps(recs))
+c.add_ports()
+check("a port removed: no longer listed; its layouts kept",
+      ("port-2ship2harkinian" in c.EMULATORS, bool(c.layouts("port-2ship2harkinian"))),
+      (False, True))
+
 shutil.rmtree(HOME, ignore_errors=True)
 print()
 if FAILURES:

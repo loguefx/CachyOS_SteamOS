@@ -111,7 +111,7 @@ class FakeSteam:
                 data = base64.b64decode(m.group(1))
                 tag, pos = decode_varint(data, 0)
                 value, _ = decode_varint(data, pos)
-                if tag >> 3 == 14003:
+                if tag >> 3 == 14003 and not getattr(self, "refuse", False):
                     self.ps_support = value
                 return None
             m = re.match(r"SteamClient\.Input\.SwapControllerOrder\((-?\d+),(-?\d+)\)", expr)
@@ -190,12 +190,24 @@ class World:
 
     def env(self, **extra):
         env = dict(os.environ)
+        # notify-send here writes to a file: a test never shows a notification
+        # on the desktop of the person running it.
+        fake = os.path.join(self.dir, "bin")
+        os.makedirs(fake, exist_ok=True)
+        with open(os.path.join(fake, "notify-send"), "w") as fh:
+            fh.write(f"#!/bin/sh\necho \"$@\" >> {self.dir}/notified\n")
+        os.chmod(os.path.join(fake, "notify-send"), 0o755)
+        env["PATH"] = fake + os.pathsep + env.get("PATH", "")
         env["CACHY_CONSOLE_CDP_PORT"] = str(self.steam.port)
         env["XDG_STATE_HOME"] = self.dir
         env["CACHY_CONSOLE_PADS_RECONNECT"] = "1"
         env["CACHY_CONSOLE_GAMESCOPE_COMM"] = "cachy-test-no-such-comm"
         env.update(extra)
         return env
+
+    def notified(self):
+        path = os.path.join(self.dir, "notified")
+        return open(path).read() if os.path.exists(path) else ""
 
     @property
     def saved_path(self):
@@ -348,6 +360,27 @@ check("and the note is cleared once it has taken", w.saved(), None)
 w.clean()
 
 w = World([pad(STEAM_CONTROLLER, 0)], ps_support=2)
+os.makedirs(os.path.dirname(w.saved_path))
+with open(w.saved_path, "w") as fh:
+    fh.write("1\n")
+w.steam.refuse = True
+res = subprocess.run([TARGET, "restore", "--wait", "4"], capture_output=True,
+                     text=True, timeout=30, env=w.env())
+check("a desktop client that won't keep it: then, and only then, a notification",
+      (res.returncode, "not put back" in w.notified(), w.saved()), (1, True, "1"))
+w.clean()
+
+w = World([pad(STEAM_CONTROLLER, 0)], ps_support=2)
+os.makedirs(os.path.dirname(w.saved_path))
+with open(w.saved_path, "w") as fh:
+    fh.write("1\n")
+res = subprocess.run([TARGET, "restore", "--wait", "3"], capture_output=True, text=True,
+                     timeout=30, env=w.env(CACHY_CONSOLE_CDP_PORT="1"))
+check("no desktop Steam answering: it waits for the next login, without a notification",
+      (res.returncode, w.notified(), w.saved()), (1, "", "1"))
+w.clean()
+
+w = World([pad(STEAM_CONTROLLER, 0)], ps_support=2)
 res = subprocess.run([TARGET, "restore", "--wait", "3"], capture_output=True,
                      text=True, timeout=30, env=w.env())
 check("with nothing written down, nothing is changed",
@@ -368,6 +401,8 @@ res = subprocess.run([TARGET, "restore", "--wait", "3"], capture_output=True,
                      env=w.env(CACHY_CONSOLE_GAMESCOPE_COMM="cachy-fake-gs"))
 check("while console mode is running, the session's client is left alone",
       (w.steam.ps_support, w.saved()), (2, "1"))
+check("and nobody is told something went wrong: that session puts it back itself",
+      (res.returncode, w.notified()), (0, ""))
 fake_gs.kill()
 fake_gs.wait()
 w.clean()

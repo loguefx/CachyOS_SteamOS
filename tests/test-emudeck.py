@@ -26,6 +26,7 @@ HOME_DIR = tempfile.mkdtemp()
 os.environ.update(HOME=HOME_DIR, XDG_CONFIG_HOME=os.path.join(HOME_DIR, ".config"),
                   XDG_STATE_HOME=os.path.join(HOME_DIR, ".local", "state"),
                   XDG_DATA_HOME=os.path.join(HOME_DIR, ".local", "share"))
+os.environ["CACHY_DECOMPS_TOOL"] = ""    # never the expansion added on this PC
 loader = importlib.machinery.SourceFileLoader("ced", TARGET)
 ed = importlib.util.module_from_spec(importlib.util.spec_from_loader("ced", loader))
 loader.exec_module(ed)

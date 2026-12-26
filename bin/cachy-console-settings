@@ -332,6 +332,10 @@ ALL_SETTINGS = (
                      "its player's newest save, so taken offline it carries on from your "
                      "latest progress. A save changed here goes to the NAS first; nothing "
                      "is ever overwritten without being kept."),
+        Setting("GAMES_MODS_UPDATE", "bool", "Keep games' mods up to date", "on",
+                hint="Once a day, the mods you added to Switch, 3DS, GameCube and Wii games "
+                     "get their newest versions on the NAS. Which mods are on stays as you "
+                     "set it, and a game with mods keeps its own save."),
         Setting("GAMES_AFTER_PLAY", "choice", "When you finish playing", "keep",
                 (("keep", "Keep the game on this PC until I remove it"),
                  ("remove", "Delete it from this PC (it downloads again next time)")),
@@ -382,15 +386,16 @@ ALL_SETTINGS = (
                      "here after playing and newer ones come back before."),
     )),
     ("expansions", "Decomps & PC ports", (
-        Setting("DECOMPS_AUTO_DOWNLOAD", "bool",
-                "Download new builds of ports for games on my NAS", "on",
-                hint="Once a day, the newest verified build of each port made from a game "
-                     "in your library goes to \"PC Ports\" on the NAS, checked against "
-                     "the catalog's checksum. Game files are never downloaded."),
-        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports installed on this PC", "on",
-                hint="A new build replaces the one installed here; saves and settings the "
+        Setting("DECOMPS_AUTO_UPDATE", "bool", "Update the ports set up on this PC", "on",
+                hint="Ports are only set up when you pick one for a game in your library; "
+                     "nothing else is ever downloaded. A new build replaces the one here; "
+                     "saves and settings the "
                      "port made itself are carried over, and the version before is kept "
                      "until the new one has started once."),
+        Setting("DECOMPS_MODS_UPDATE", "bool", "Keep their mods up to date", "on",
+                hint="Once a day, the mods you added get their newest versions (and any "
+                     "mod a new version needs), on the NAS for every PC. Which mods are on "
+                     "stays as you set it."),
     )),
 )
 
