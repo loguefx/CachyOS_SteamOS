@@ -417,8 +417,8 @@ def test_game_menu_wiring():
     print("The in-game menu: started beside the emulator in console mode only")
     game = snes("Secret of Mana (USA)")
     gm = g.gamemenu
-    real = (gm.wanted, gm.bind, gm.extra_args, gm.start)
-    calls = {"bind": [], "start": [], "stopped": 0}
+    real = (gm.wanted, gm.bind, gm.extra_args, gm.start, gm.restart_pending, gm.take_restart)
+    calls = {"bind": [], "start": [], "stopped": 0, "rom": []}
 
     class FakeMenu:
         def terminate(self):
@@ -429,8 +429,9 @@ def test_game_menu_wiring():
     gm.wanted = lambda cfg=None: ":7"
     gm.bind = lambda emu: calls["bind"].append(emu) or {"save"}
     gm.extra_args = lambda emu: ["--appendconfig=/menu.cfg"] if emu == "retroarch" else []
-    gm.start = lambda pid, emu, title="", flatpak=None, log=None: (
-        calls["start"].append((emu, title, isinstance(pid, int))) or FakeMenu())
+    gm.start = lambda pid, emu, title="", flatpak=None, log=None, system="", rom="": (
+        calls["start"].append((emu, title, isinstance(pid, int))) or
+        calls["rom"].append((system, os.path.basename(rom))) or FakeMenu())
     try:
         code, out = play(game, "Alex", save="continue", fake="menu")
         check("played", code, 0)
@@ -440,6 +441,27 @@ def test_game_menu_wiring():
         check("the menu started with the game's pid, emulator and title", calls["start"],
               [("retroarch", game["title"], True)])
         check("and stopped when the game ended", calls["stopped"], 1)
+        check("told the game's system and its file", [(sy, r.endswith((".sfc", ".smc", ".zip")))
+                                                    for sy, r in calls["rom"]],
+              [("snes", True)])
+
+        # "Change controls": the menu closes the game, then it starts again.
+        state = os.path.join(HOME, "resume-test.sav")
+        open(state, "w").close()
+        pending = [True]
+        gm.restart_pending = lambda pid: bool(pending) and pending.pop()
+        gm.take_restart = lambda pid: {"again": True, "state": state, "changed": True}
+        calls.update(bind=[], start=[], stopped=0, rom=[])
+        open(LOG, "w").close()
+        code, out = play(game, "Alex", save="continue", fake="menu-again")
+        check("played through the restart", code, 0)
+        check("the game started twice, a menu with each",
+              (read(LOG).count("--appendconfig=/menu.cfg"), len(calls["start"])), (2, 2))
+        check("the menu that changed the controls isn't stopped; the second one is",
+              calls["stopped"], 1)
+        check("said in the log", "Controls changed: the game starts again." in out, True)
+        check("the spot kept for the restart is cleaned up after", os.path.exists(state), False)
+        gm.restart_pending, gm.take_restart = real[4], real[5]
         gm.wanted = lambda cfg=None: None
         calls.update(bind=[], start=[])
         open(LOG, "w").close()
@@ -447,7 +469,8 @@ def test_game_menu_wiring():
         check("on the desktop: no keys, no args, no menu",
               (calls["bind"], calls["start"], "--appendconfig" in read(LOG)), ([], [], False))
     finally:
-        gm.wanted, gm.bind, gm.extra_args, gm.start = real
+        (gm.wanted, gm.bind, gm.extra_args, gm.start, gm.restart_pending,
+         gm.take_restart) = real
 
 
 def test_nas_offline():

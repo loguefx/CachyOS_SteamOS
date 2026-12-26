@@ -31,13 +31,28 @@ PlayStation pad, the Xbox button on an Xbox pad and Home on a Switch pad.
 
 The in-game menu works in console mode with every emulator. Save and load
 state follow the slot picked in the emulator (Dolphin, PCSX2, DuckStation,
-PPSSPP and RetroArch). Change controls opens the emulator's own
-controller-friendly menu where it has one (PCSX2, DuckStation, PPSSPP,
-RetroArch). Screenshots go to **Pictures › Cachy Console › the game**, and Quit
+PPSSPP and RetroArch), and Azahar's quick save. Change controls opens the
+emulator's own controller-friendly menu where it has one (PCSX2, DuckStation,
+PPSSPP, RetroArch).
+
+Dolphin, Cemu, Eden and Azahar get Cachy Console's own **Change controls**
+screen instead. It lists player one's buttons (A → the button on your
+controller). Pick one with A, then press the button you want for it. **Done**
+starts the game again with the new buttons, and **Put back how they were**
+undoes your changes on this screen. The emulator is closed while its controls
+change:
+
+- **Dolphin** comes back at the exact spot. It keeps a hidden save state for
+  this, and your own state slots are left alone.
+- **Cemu, Eden and Azahar** have no state the menu can keep, so the menu asks
+  first: anything not saved in the game itself is lost.
+
+Screenshots go to **Pictures › Cachy Console › the game**, and Quit
 closes the emulator its own way, so the save goes to the NAS as usual. A tap of
 Select still reaches the game, and EmuDeck's Select + button hotkeys keep
-working. To do this, Cachy Console adds four keys to those emulators' hotkeys:
-Page Up, Page Down, Scroll Lock and Pause. `GAME_MENU=off` in the config turns
+working. To do this, Cachy Console adds Page Up, Page Down, Scroll Lock and
+Pause to those emulators' hotkeys. In Azahar it uses Page Up and Scroll Lock,
+because Page Down leaves full screen there. `GAME_MENU=off` in the config turns
 the menu off.
 
 **Steam's guide-button chords:** hold the guide button, then press the second

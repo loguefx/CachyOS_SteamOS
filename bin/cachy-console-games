@@ -5193,16 +5193,41 @@ class Session:
         self.log("Starting: " + " ".join(shlex.quote(a) for a in argv))
         eden_before = eden_launched() if self.emu == "eden" else None
         started = time.time()
+        resume_states = []
         try:
-            proc = subprocess.Popen(argv, env={**os.environ, **env})
-            if popups:
-                ach.start_watch(proc.pid, log=self.log)
-            if menu_here:
-                how = ctl.program(self.emu) if self.emu in ctl.PROGRAMS else None
-                menu = gamemenu.start(proc.pid, self.emu, self.base.get("title", ""),
-                                      how[1] if how and how[0] == "flatpak" else None,
-                                      log=self.log)
-            code = proc.wait()
+            again, run_argv = True, argv
+            while again:
+                again = False
+                proc = subprocess.Popen(run_argv, env={**os.environ, **env})
+                if popups:
+                    ach.start_watch(proc.pid, log=self.log)
+                if menu_here:
+                    how = ctl.program(self.emu) if self.emu in ctl.PROGRAMS else None
+                    menu = gamemenu.start(proc.pid, self.emu, self.base.get("title", ""),
+                                          how[1] if how and how[0] == "flatpak" else None,
+                                          log=self.log, system=self.game.get("system", ""),
+                                          rom=local_launch(self.base, self.cfg))
+                code = proc.wait()
+                if menu is not None and gamemenu.restart_pending(proc.pid):
+                    # Its controls are being changed: the game comes back after.
+                    menu.wait()
+                    menu = None
+                    again_with = gamemenu.take_restart(proc.pid)
+                    if again_with is not None:
+                        again = True
+                        extra = gamemenu.resume_args(self.emu, again_with)
+                        if again_with.get("state"):
+                            resume_states.append(again_with["state"])
+                        run_argv = argv[:1] + extra + argv[1:]
+                        self.log("Controls " + ("changed" if again_with.get("changed")
+                                                else "kept") + ": the game starts again.")
+                elif menu is not None:
+                    menu.terminate()
+                    try:
+                        menu.wait(5)
+                    except subprocess.TimeoutExpired:
+                        menu.kill()
+                    menu = None
         finally:
             if menu is not None:
                 menu.terminate()
@@ -5210,6 +5235,11 @@ class Session:
                     menu.wait(5)
                 except subprocess.TimeoutExpired:
                     menu.kill()
+            for state in resume_states:
+                try:
+                    os.remove(state)
+                except OSError:
+                    pass
             if self.emu == "cemu":
                 try:
                     put_back_cemu_players(cemu_folder, log=self.log)

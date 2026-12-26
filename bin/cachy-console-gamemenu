@@ -67,7 +67,16 @@ KEYS = {"save": "Prior", "load": "Next", "menu": "Scroll_Lock", "quit": "Pause"}
 DOLPHIN_KEYBOARD = "XInput2/0/Virtual core pointer"
 DOLPHIN_HOTKEYS = {"save": "Save State/Save to Selected Slot",
                    "load": "Load State/Load from Selected Slot",
+                   "hidden": "Save State/Save State Slot 10",
                    "quit": "General/Stop"}
+# "hidden": the spot kept while the controls change (slot 10's own state is
+# put back straight after).
+DOLPHIN_KEYS = {"save": "Prior", "load": "Next", "hidden": "Scroll_Lock", "quit": "Pause"}
+DOLPHIN_HIDDEN_SLOT = 10
+# Azahar: Qt shortcuts. Page Down is its "leave full screen", so load is Scroll
+# Lock there; it has no quit key worth using (Alt+F4), its window is closed.
+AZAHAR_SHORTCUTS = {"save": ("Quick%20Save", "PgUp"), "load": ("Quick%20Load", "ScrollLock")}
+EMU_KEYS = {"dolphin": DOLPHIN_KEYS, "azahar": {"save": "Prior", "load": "Scroll_Lock"}}
 # PCSX2 and DuckStation: "Keyboard/<Qt name>", several bindings per hotkey as
 # repeated lines.
 QT_KEYS = {"Prior": "PageUp", "Next": "PageDown", "Scroll_Lock": "ScrollLock",
@@ -178,7 +187,7 @@ def edit_ini(text, section, change):
 
 
 def bind_dolphin(path):
-    token = {a: f"`{DOLPHIN_KEYBOARD}:{KEYS[a]}`" for a in DOLPHIN_HOTKEYS}
+    token = {a: f"`{DOLPHIN_KEYBOARD}:{DOLPHIN_KEYS[a]}`" for a in DOLPHIN_HOTKEYS}
 
     def change(body):
         body = list(body)
@@ -197,7 +206,7 @@ def bind_dolphin(path):
     new = edit_ini(text, "Hotkeys", change)
     if new != text:
         _write(path, new)
-    return set(DOLPHIN_HOTKEYS)
+    return {"save", "load", "quit", "controls"}
 
 
 def bind_qt(path, names):
@@ -244,6 +253,23 @@ def bind_ppsspp(path):
     return set(PPSSPP_HOTKEYS)
 
 
+def bind_azahar(path):
+    text = _read(path)
+    if text is None:
+        return {"controls"}
+    new = text
+    for _action, (name, key) in AZAHAR_SHORTCUTS.items():
+        base = rf"Shortcuts\\Main%20Window\\{name}\\KeySeq"
+        new = re.sub(rf"(?m)^({base})=.*$", lambda m: f"{m.group(1)}={key}", new)
+        new = re.sub(rf"(?m)^({base}\\default)=.*$", lambda m: f"{m.group(1)}=false", new)
+    if not all(re.search(rf"(?m)^Shortcuts\\Main%20Window\\{n}\\KeySeq={k}$", new)
+               for n, k in AZAHAR_SHORTCUTS.values()):
+        return {"controls"}          # an Azahar without these shortcuts
+    if new != text:
+        _write(path, new)
+    return {"save", "load", "controls"}
+
+
 def retroarch_config():
     """The extra settings RetroArch is started with for a game played here."""
     path = os.path.join(STATE_DIR, "retroarch.cfg")
@@ -270,6 +296,7 @@ def hotkey_files():
         "pcsx2": os.path.join(c.conf_dir("pcsx2"), "inis", "PCSX2.ini"),
         "duckstation": duckstation_settings(),
         "ppsspp": os.path.join(c.conf_dir("ppsspp"), "PSP", "SYSTEM", "controls.ini"),
+        "azahar": os.path.join(c.conf_dir("azahar"), "qt-config.ini"),
     }
 
 
@@ -284,6 +311,10 @@ def bind(emu, files=None):
         return bind_ppsspp(files["ppsspp"])
     if emu == "retroarch":
         return set(RETROARCH_COMMANDS)
+    if emu == "azahar":
+        return bind_azahar(files["azahar"])
+    if emu in ("cemu", "eden"):
+        return {"controls"}
     return set()
 
 
@@ -304,8 +335,399 @@ def items(actions):
     out.append(("screenshot", "Take a screenshot"))
     if "menu" in actions:
         out.append(("menu", "Change controls"))
+    elif "controls" in actions:
+        out.append(("controls", "Change controls"))
     out.append(("quit", "Quit to the Library"))
     return out
+
+
+# ---- changing the controls ------------------------------------------------------------
+# Dolphin, Cemu, Eden and Azahar have no controller-friendly controls screen,
+# so the menu has one of its own: pick a console button, press the button you
+# want for it. Presses are read from the grabbed controllers (nothing behind
+# the screen sees them) and named by position as SDL names them, which is
+# what each emulator's settings keep. The emulator is closed
+# while its settings change (none reads them again while running) and started
+# again after; Dolphin comes back to the exact spot (a hidden save state).
+
+# A controller's buttons as SDL3 numbers them (positions: south is the bottom
+# face button, whatever is printed on it); the triggers are axes 4 and 5.
+SDL_BUTTONS = {"south": 0, "east": 1, "west": 2, "north": 3, "back": 4, "guide": 5,
+               "start": 6, "lstick": 7, "rstick": 8, "lshoulder": 9, "rshoulder": 10,
+               "dup": 11, "ddown": 12, "dleft": 13, "dright": 14}
+SDL_TRIGGERS = {"ltrigger": 4, "rtrigger": 5}
+PAD_LABELS = {"south": "A (bottom)", "east": "B (right)", "west": "X (left)",
+              "north": "Y (top)", "back": "View", "guide": "Guide", "start": "Menu",
+              "lstick": "Left stick press", "rstick": "Right stick press",
+              "lshoulder": "LB", "rshoulder": "RB", "ltrigger": "LT", "rtrigger": "RT",
+              "dup": "D-pad up", "ddown": "D-pad down", "dleft": "D-pad left",
+              "dright": "D-pad right"}
+DOLPHIN_PAD_NAMES = {"south": "Button S", "east": "Button E", "west": "Button W",
+                     "north": "Button N", "back": "Back", "guide": "Guide", "start": "Start",
+                     "lstick": "Thumb L", "rstick": "Thumb R", "lshoulder": "Shoulder L",
+                     "rshoulder": "Shoulder R", "dup": "Pad N", "ddown": "Pad S",
+                     "dleft": "Pad W", "dright": "Pad E", "ltrigger": "Trigger L",
+                     "rtrigger": "Trigger R"}
+# Cemu: SDL's button numbers, and its own for the triggers (kTriggerXP/YP).
+CEMU_CODES = {**SDL_BUTTONS, "ltrigger": 42, "rtrigger": 43}
+DPAD = [("D-pad up", "up"), ("D-pad down", "down"), ("D-pad left", "left"),
+        ("D-pad right", "right")]
+DOLPHIN_GC = [("A", "Buttons/A"), ("B", "Buttons/B"), ("X", "Buttons/X"), ("Y", "Buttons/Y"),
+              ("Z", "Buttons/Z"), ("Start", "Buttons/Start"), ("L", "Triggers/L"),
+              ("R", "Triggers/R")] + [(lab, f"D-Pad/{k.title()}") for lab, k in DPAD]
+DOLPHIN_WII = [("A", "Buttons/A"), ("B", "Buttons/B"), ("1", "Buttons/1"), ("2", "Buttons/2"),
+               ("−", "Buttons/-"), ("+", "Buttons/+"), ("Home", "Buttons/Home")] + \
+    [(lab, f"D-Pad/{k.title()}") for lab, k in DPAD]
+DOLPHIN_NUNCHUK = [("Nunchuk C", "Nunchuk/Buttons/C"), ("Nunchuk Z", "Nunchuk/Buttons/Z")]
+CEMU_PRO = [("A", 1), ("B", 2), ("X", 3), ("Y", 4), ("L", 5), ("R", 6), ("ZL", 7), ("ZR", 8),
+            ("+", 9), ("−", 10), ("Home", 11), ("D-pad up", 12), ("D-pad down", 13),
+            ("D-pad left", 14), ("D-pad right", 15), ("Left stick press", 16),
+            ("Right stick press", 17)]
+CEMU_GAMEPAD = [("A", 1), ("B", 2), ("X", 3), ("Y", 4), ("L", 5), ("R", 6), ("ZL", 7),
+                ("ZR", 8), ("+", 9), ("−", 10), ("D-pad up", 11), ("D-pad down", 12),
+                ("D-pad left", 13), ("D-pad right", 14), ("Left stick press", 15),
+                ("Right stick press", 16), ("Home", 27)]
+EDEN_ROWS = [("A", "a"), ("B", "b"), ("X", "x"), ("Y", "y"), ("L", "l"), ("R", "r"),
+             ("ZL", "zl"), ("ZR", "zr"), ("+", "plus"), ("−", "minus"), ("D-pad up", "dup"),
+             ("D-pad down", "ddown"), ("D-pad left", "dleft"), ("D-pad right", "dright"),
+             ("Left stick press", "lstick"), ("Right stick press", "rstick"),
+             ("Home", "home"), ("Capture", "screenshot")]
+AZAHAR_ROWS = [("A", "a"), ("B", "b"), ("X", "x"), ("Y", "y"), ("L", "l"), ("R", "r"),
+               ("ZL", "zl"), ("ZR", "zr"), ("Start", "start"), ("Select", "select")] + \
+    [(lab, k) for lab, k in DPAD] + [("Home", "home")]
+HATS = {1: "up", 2: "right", 4: "down", 8: "left"}
+# Steam's virtual pad (every controller in console mode) is laid out like an
+# Xbox 360 pad; used when it isn't connected while the controls are read.
+STEAM_PAD_BINDINGS = [[1, i, 0, 0, 1, o] for i, o in
+                      ((0, 0), (1, 1), (2, 2), (3, 3), (4, 9), (5, 10), (6, 4), (7, 6),
+                       (8, 5), (9, 7), (10, 8))] + \
+    [[3, 0, m, 0, 1, o] for m, o in ((1, 11), (4, 12), (8, 13), (2, 14))] + \
+    [[2, 2, 0, 32767, 2, 4], [2, 5, 0, 32767, 2, 5], [2, 0, -32768, 32767, 2, 0],
+     [2, 1, -32768, 32767, 2, 1], [2, 3, -32768, 32767, 2, 2], [2, 4, -32768, 32767, 2, 3]]
+
+
+def steam_pad(guid):
+    """A stand-in for Steam's virtual pad (vendor 28de, product 11ff) by its id."""
+    if guid and len(guid) == 32 and guid[8:12] == "de28" and guid[16:20] == "ff11":
+        return {"guid": guid, "name": "Steam Virtual Gamepad", "bindings": STEAM_PAD_BINDINGS}
+    return None
+
+
+class Controls:
+    """Player 1's buttons in one emulator: rows of (console button, the
+    controller's input it is on), changed in memory, written all at once."""
+
+    title = ""
+
+    def __init__(self):
+        self.rows = []              # [label, key, input or None]
+        self.start = {}
+
+    def loaded(self):
+        self.start = {r[1]: r[2] for r in self.rows}
+        return self
+
+    def set(self, key, pad_input):
+        for r in self.rows:
+            if r[1] == key:
+                r[2] = pad_input
+
+    def put_back(self):
+        for r in self.rows:
+            r[2] = self.start.get(r[1])
+
+    def changed(self):
+        return {r[1]: r[2] for r in self.rows if r[2] != self.start.get(r[1]) and r[2]}
+
+    def save(self):
+        raise NotImplementedError
+
+
+def _ini_body(text, section):
+    lines = text.splitlines()
+    where = _section(lines, section)
+    return (lines, where) if where else (lines, None)
+
+
+class DolphinControls(Controls):
+    def __init__(self, folder, wii=False):
+        super().__init__()
+        self.path = os.path.join(folder, "WiimoteNew.ini" if wii else "GCPadNew.ini")
+        self.section = "Wiimote1" if wii else "GCPad1"
+        self.title = "Wii Remote" if wii else "GameCube controller"
+        text = _read(self.path)
+        if text is None:
+            raise OSError("Dolphin hasn't set up its controllers yet: start a game once")
+        lines, where = _ini_body(text, self.section)
+        values = {}
+        if where:
+            for line in lines[where[0]:where[1]]:
+                k = _key_of(line)
+                if k:
+                    values[k] = line.split("=", 1)[1].strip()
+        rows = DOLPHIN_WII if wii else DOLPHIN_GC
+        if wii and values.get("Extension") == "Nunchuk":
+            rows = rows + DOLPHIN_NUNCHUK
+        self.values = values
+        self.rows = [[lab, key, self.decode(values.get(key, ""))] for lab, key in rows]
+        self.loaded()
+
+    @staticmethod
+    def tokens(value):
+        return [t.strip() for t in value.split("|")] if value.strip() else []
+
+    @staticmethod
+    def decode(value):
+        back = {v: k for k, v in DOLPHIN_PAD_NAMES.items()}
+        for tok in DolphinControls.tokens(value):
+            name = tok.strip("`").strip()
+            if name in back:
+                return back[name]
+        return None
+
+    @staticmethod
+    def encode(pad_input):
+        name = DOLPHIN_PAD_NAMES[pad_input]
+        return f"`{name}`" if " " in name else name
+
+    def save(self):
+        changes = self.changed()
+        if not changes:
+            return False
+        for side in ("L", "R"):              # the analog half follows the trigger
+            if f"Triggers/{side}" in changes and self.section.startswith("GCPad"):
+                changes[f"Triggers/{side}-Analog"] = changes[f"Triggers/{side}"]
+        text = _read(self.path) or ""
+
+        def change(body):
+            body = list(body)
+            for key, pad_input in changes.items():
+                new = self.encode(pad_input)
+                for i, line in enumerate(body):
+                    if _key_of(line) == key:
+                        toks = self.tokens(line.split("=", 1)[1])
+                        for j, tok in enumerate(toks):
+                            if self.decode(tok):
+                                toks[j] = new
+                                break
+                        else:
+                            toks = [new]
+                        body[i] = f"{key} = {'|'.join(toks)}"
+                        break
+                else:
+                    body.append(f"{key} = {new}")
+            return body
+        _write(self.path, edit_ini(text, self.section, change))
+        return True
+
+
+class CemuControls(Controls):
+    def __init__(self, folder):
+        super().__init__()
+        self.path = os.path.join(folder, "controller0.xml")
+        text = _read(self.path)
+        if text is None:
+            raise OSError("Cemu has no player 1 controller set up yet")
+        kind = re.search(r"<type>([^<]*)</type>", text)
+        self.kind = kind.group(1) if kind else ""
+        if self.kind == "Wii U Pro Controller":
+            rows, self.title = CEMU_PRO, "Wii U Pro Controller"
+        elif self.kind == "Wii U GamePad":
+            rows, self.title = CEMU_GAMEPAD, "Wii U GamePad"
+        else:
+            raise OSError(f"player 1 is a {self.kind or 'controller'} Cemu's own settings set up")
+        block = self.block(text)
+        if block is None:
+            raise OSError("player 1 isn't on a controller in Cemu")
+        have = {int(m): int(b) for m, b in re.findall(
+            r"<mapping>(\d+)</mapping>\s*<button>(\d+)</button>", block.group(0))}
+        back = {v: k for k, v in CEMU_CODES.items()}
+        self.rows = [[lab, key, back.get(have.get(key))] for lab, key in rows]
+        self.loaded()
+
+    @staticmethod
+    def block(text):
+        for m in re.finditer(r"<controller>.*?</controller>", text, re.S):
+            if "<api>SDLController</api>" in m.group(0):
+                return m
+        return None
+
+    def save(self):
+        changes = self.changed()
+        if not changes:
+            return False
+        text = _read(self.path)
+        m = self.block(text)
+        body = m.group(0)
+        for key, pad_input in changes.items():
+            code = CEMU_CODES[pad_input]
+            pat = re.compile(rf"(<mapping>{key}</mapping>\s*<button>)\d+(</button>)")
+            if pat.search(body):
+                body = pat.sub(lambda x: f"{x.group(1)}{code}{x.group(2)}", body, count=1)
+            else:
+                entry = (f"\t\t\t<entry>\n\t\t\t\t<mapping>{key}</mapping>\n"
+                         f"\t\t\t\t<button>{code}</button>\n\t\t\t</entry>\n\t\t")
+                body = body.replace("</mappings>", entry + "</mappings>", 1)
+        _write(self.path, text[:m.start()] + body + text[m.end():])
+        return True
+
+
+def parse_sdl_binding(value):
+    """{"engine": "sdl", "button": "1", ...} from an Eden/Azahar binding."""
+    out = {}
+    for part in value.strip().strip('"').split(","):
+        if ":" in part:
+            k, v = part.split(":", 1)
+            out[k.strip()] = v.strip()
+    return out
+
+
+def pad_input_of(binding, pad):
+    """The controller input (south, ltrigger...) an Eden/Azahar binding is on,
+    from the controller's SDL layout, or None."""
+    for b in (pad or {}).get("bindings") or []:
+        kind, i0, i1, _i2, out_type, out = b[:6]
+        if "button" in binding and kind == 1 and str(i0) == binding["button"]:
+            pass
+        elif "hat" in binding and kind == 3 and str(i0) == binding["hat"] and \
+                HATS.get(i1) == binding.get("direction"):
+            pass
+        elif "axis" in binding and kind == 2 and str(i0) == binding["axis"]:
+            pass
+        else:
+            continue
+        if out_type == 1:
+            return next((k for k, v in SDL_BUTTONS.items() if v == out), None)
+        if out_type == 2:
+            return next((k for k, v in SDL_TRIGGERS.items() if v == out), None)
+    return None
+
+
+def raw_binding(pad_input, pad):
+    """{button: N} / {hat, direction} / {axis, direction, threshold}: where a
+    controller input is on the controller itself (what Eden and Azahar keep)."""
+    if pad_input in SDL_BUTTONS:
+        want = (1, SDL_BUTTONS[pad_input])
+    elif pad_input in SDL_TRIGGERS:
+        want = (2, SDL_TRIGGERS[pad_input])
+    else:
+        return None
+    for b in (pad or {}).get("bindings") or []:
+        kind, i0, i1, i2, out_type, out = b[:6]
+        if (out_type, out) != want:
+            continue
+        if kind == 1:
+            return {"button": str(i0)}
+        if kind == 3 and i1 in HATS:
+            return {"hat": str(i0), "direction": HATS[i1]}
+        if kind == 2:
+            return {"axis": str(i0), "direction": "-" if i2 < 0 else "+",
+                    "threshold": "0.5"}
+    return None
+
+
+class QtSdlControls(Controls):
+    """Eden (player_0_button_a=...) and Azahar (profiles\\N\\button_a=...)."""
+
+    def __init__(self, path, emu, pads):
+        super().__init__()
+        self.path, self.emu, self.pads = path, emu, pads or []
+        text = _read(path)
+        if text is None:
+            raise OSError(f"{'Eden' if emu == 'eden' else 'Azahar'} hasn't been started yet")
+        if emu == "eden":
+            self.prefix, rows, self.title = "player_0_button_", EDEN_ROWS, "Switch controller"
+        else:
+            prof = re.search(r"(?m)^profile=(\d+)$", text)
+            self.prefix = f"profiles\\{prof.group(1) if prof else '1'}\\button_"
+            rows, self.title = AZAHAR_ROWS, "3DS"
+        self.values = {}
+        for lab, key in rows:
+            m = re.search(rf"(?m)^{re.escape(self.prefix + key)}=(.*)$", text)
+            self.values[key] = parse_sdl_binding(m.group(1)) if m else {}
+        self.rows = [[lab, key, pad_input_of(self.values[key], self.pad_for(self.values[key]))]
+                     for lab, key in rows]
+        self.loaded()
+
+    def same_guid(self, pad, guid):
+        g = pad.get("guid") or ""
+        return g == guid or (g[:4] + "0000" + g[8:]) == guid
+
+    def pad_for(self, binding):
+        guid = binding.get("guid")
+        if not guid:
+            return None
+        return next((p for p in self.pads if self.same_guid(p, guid)), None) or steam_pad(guid)
+
+    def where(self):
+        """(guid, port, pad) player 1's controller is on in this emulator."""
+        for b in self.values.values():
+            if b.get("engine") == "sdl" and b.get("guid"):
+                return b["guid"], b.get("port", "0"), self.pad_for(b)
+        pad = self.pads[0] if self.pads else None
+        if not pad:
+            return None, "0", None
+        guid = pad["guid"]
+        return (guid[:4] + "0000" + guid[8:] if self.emu == "eden" else guid), "0", pad
+
+    def text_of(self, raw, guid, port):
+        if self.emu == "eden":
+            head = f"engine:sdl,port:{port},guid:{guid}"
+            if "button" in raw:
+                return f"{head},button:{raw['button']}"
+            if "hat" in raw:
+                return f"{head},hat:{raw['hat']},direction:{raw['direction']}"
+            return (f"{head},axis:{raw['axis']},threshold:0.500000,"
+                    f"invert:{raw['direction']}")
+        parts = {**raw, "engine": "sdl", "guid": guid, "port": port}
+        return ",".join(f"{k}:{parts[k]}" for k in sorted(parts))
+
+    def save(self):
+        changes = self.changed()
+        if not changes:
+            return False
+        guid, port, pad = self.where()
+        if not guid or not pad:
+            raise OSError("no controller found to put these buttons on")
+        text = _read(self.path)
+        for key, pad_input in changes.items():
+            raw = raw_binding(pad_input, pad)
+            if raw is None:
+                raise OSError(f"{PAD_LABELS.get(pad_input, pad_input)} isn't on this controller")
+            name = self.prefix + key
+            line = f'{name}="{self.text_of(raw, guid, port)}"'
+            if re.search(rf"(?m)^{re.escape(name)}=.*$", text):
+                text = re.sub(rf"(?m)^{re.escape(name)}=.*$", lambda _m: line, text, count=1)
+            else:
+                text = edit_ini(text, "Controls", lambda body: list(body) + [line])
+            text = re.sub(rf"(?m)^({re.escape(name)}\\default)=.*$",
+                          lambda m: f"{m.group(1)}=false", text)
+        _write(self.path, text)
+        return True
+
+
+def controls_for(emu, system="", pads=None, files=None):
+    """The Controls of player 1 in emu, or OSError saying why not."""
+    c = ctl()
+    if emu == "dolphin":
+        return DolphinControls((files or {}).get("dolphin") or c.conf_dir("dolphin"),
+                               wii=system == "wii")
+    if emu == "cemu":
+        return CemuControls((files or {}).get("cemu") or
+                            os.path.join(c.CONFIG_HOME, "Cemu", "controllerProfiles"))
+    if emu in ("eden", "azahar"):
+        path = (files or {}).get(emu) or os.path.join(c.conf_dir(emu), "qt-config.ini")
+        return QtSdlControls(path, emu, pads)
+    raise OSError("this emulator's controls are changed in its own menu")
+
+
+def sdl_pads():
+    """The controllers with their SDL layouts, from cachy-console-games."""
+    try:
+        games = _load("cc_games_gm", f"{NAME}-games")
+        return games.sdl_pads() or []
+    except Exception:  # noqa: BLE001
+        return []
 
 
 # ---- the game's processes -------------------------------------------------------------
@@ -373,6 +795,12 @@ BTN_SELECT = 0x13a
 BUTTONS = {0x130: "a", 0x131: "b", 0x13b: "start", BTN_SELECT: "select",
            0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right"}
 ABS_Y, ABS_HAT0Y = 0x01, 0x11
+ABS_Z, ABS_RZ, ABS_HAT0X = 0x02, 0x05, 0x10
+# evdev -> SDL's names for a controller's inputs (positions).
+EV_PAD = {0x130: "south", 0x131: "east", 0x133: "north", 0x134: "west",
+          0x136: "lshoulder", 0x137: "rshoulder", 0x138: "ltrigger", 0x139: "rtrigger",
+          0x13a: "back", 0x13b: "start", 0x13c: "guide", 0x13d: "lstick", 0x13e: "rstick",
+          0x220: "dup", 0x221: "ddown", 0x222: "dleft", 0x223: "dright"}
 EVIOCGRAB = 0x40044590
 EVENT = "llHHi"
 EVENT_SIZE = struct.calcsize(EVENT)
@@ -435,6 +863,7 @@ class Pads:
     def __init__(self, nodes=gamepad_nodes):
         self.find, self.fds, self.grabbed = nodes, {}, False
         self.centre = {}                 # fd -> (middle, half) of its left stick's up/down
+        self.xbox, self.triggers = {}, {}
         self.lock = threading.Lock()
         self.rescan()
 
@@ -453,6 +882,7 @@ class Pads:
                     continue
                 self.fds[fd] = node
                 self._range(fd)
+                self._kind(fd, node)
                 if self.grabbed:
                     self._grab(fd, True)
 
@@ -466,6 +896,36 @@ class Pads:
                 self.centre[fd] = ((lo + hi) / 2, (hi - lo) / 2)
         except OSError:
             pass
+
+    def _kind(self, fd, node):
+        """Xbox-style pads (xpad, Steam's virtual pad) put X on BTN_X (0x133)
+        and Y on BTN_Y (0x134): the other way round from the kernel's
+        north/west, which other drivers follow. Also the triggers' ranges."""
+        import fcntl
+        xbox = False
+        try:
+            buf = bytearray(8)
+            fcntl.ioctl(fd, 0x80084502, buf)                   # EVIOCGID
+            _bus, vendor, product, _ver = struct.unpack("HHHH", bytes(buf))
+            xbox = vendor == 0x045e or (vendor, product) == (0x28de, 0x11ff)
+        except OSError:
+            pass
+        try:
+            drv = os.path.basename(os.path.realpath(
+                f"/sys/class/input/{os.path.basename(node)}/device/device/driver"))
+            xbox = xbox or drv == "xpad"
+        except OSError:
+            pass
+        self.xbox[fd] = xbox
+        for code in (ABS_Z, ABS_RZ):
+            try:
+                buf = bytearray(24)
+                fcntl.ioctl(fd, 0x80184540 + code, buf)
+                _v, lo, hi = struct.unpack("iii", bytes(buf[:12]))
+                if hi > lo:
+                    self.triggers[(fd, code)] = (lo, hi)
+            except OSError:
+                pass
 
     def _grab(self, fd, on):
         import fcntl
@@ -551,6 +1011,50 @@ class Nav:
         if not name:
             return None
         if name == self.last and now - self.at < 0.15:
+            return None
+        self.last, self.at = name, now
+        return name
+
+
+class PadPress:
+    """Presses for the controls screen, named as SDL names them (south, ltrigger,
+    dleft...), plus stick_up/stick_down to move. Two devices reporting the same
+    press (the controller and Steam's pad) give it once."""
+
+    def __init__(self, pads):
+        self.pads, self.last, self.at = pads, None, 0.0
+        self.held, self.stick = {}, {}
+
+    def feed(self, fd, etype, code, value, now):
+        name = None
+        if etype == EV_KEY and value == 1 and code in EV_PAD:
+            name = EV_PAD[code]
+            if self.pads.xbox.get(fd) and name in ("north", "west"):
+                name = "west" if name == "north" else "north"
+        elif etype == EV_ABS and code in (ABS_HAT0X, ABS_HAT0Y):
+            was = self.held.get((fd, code), 0)
+            self.held[(fd, code)] = value
+            if value and value != was:
+                name = {(ABS_HAT0X, -1): "dleft", (ABS_HAT0X, 1): "dright",
+                        (ABS_HAT0Y, -1): "dup", (ABS_HAT0Y, 1): "ddown"}[(code, 1 if value > 0
+                                                                         else -1)]
+        elif etype == EV_ABS and code in (ABS_Z, ABS_RZ) and (fd, code) in self.pads.triggers:
+            lo, hi = self.pads.triggers[(fd, code)]
+            pos = (value - lo) / (hi - lo)
+            was = self.held.get((fd, code), False)
+            on = pos > 0.6 or (was and pos > 0.3)
+            self.held[(fd, code)] = on
+            if on and not was:
+                name = "ltrigger" if code == ABS_Z else "rtrigger"
+        elif etype == EV_ABS and code == ABS_Y and fd in self.pads.centre:
+            mid, half = self.pads.centre[fd]
+            pos = (value - mid) / half
+            was = self.stick.get(fd, 0)
+            d = -1 if pos < -0.6 else 1 if pos > 0.6 else 0
+            self.stick[fd] = d if abs(pos) > 0.3 else 0
+            if d and d != was:
+                name = "stick_up" if d < 0 else "stick_down"
+        if not name or (name == self.last and now - self.at < 0.15):
             return None
         self.last, self.at = name, now
         return name
@@ -679,6 +1183,11 @@ def confirm_box(display_name, pids):
         d.close()
 
 
+CONTROLS_END = [("save", "Done: start the game again with these"),
+                ("putback", "Put back how they were"),
+                ("cancel", "Back to the game without changes")]
+
+
 class Menu:
     """The menu, drawn as a gamescope overlay."""
 
@@ -695,6 +1204,11 @@ window.gm-overlay { background-color: rgba(0, 0, 0, 0.55); }
             border: 1px solid rgba(255, 255, 255, 0.10); padding: 14px 22px;
             color: #ffffff; font-size: 19px; }
 window.gm-clear { background-color: transparent; }
+window.gm-solid { background-color: #101318; }
+.gm-row { font-size: 19px; padding: 7px 16px; border-radius: 10px; color: #c4c9d4; }
+.gm-row.gm-on { color: #ffffff; background-color: rgba(143, 184, 255, 0.22); }
+.gm-row.gm-wait { color: #101318; background-color: #ffd25a; }
+.gm-changed { color: #ffd25a; }
 """
 
     def __init__(self, display_name):
@@ -743,7 +1257,7 @@ window.gm-clear { background-color: transparent; }
         ach.mark_overlay(self.name, GdkX11.X11Window.get_xid(win.get_window()))
         win.show_all()
 
-    def show(self, title, entries):
+    def show(self, title, entries, note=""):
         Gtk = self.Gtk
         self.hide()
         self.entries, self.pos = entries, 0
@@ -758,6 +1272,12 @@ window.gm-clear { background-color: transparent; }
             lab.set_ellipsize(3)                 # Pango.EllipsizeMode.END
             lab.get_style_context().add_class(cls)
             card.pack_start(lab, False, False, 0)
+        if note:
+            lab = Gtk.Label(label=note, xalign=0)
+            lab.set_line_wrap(True)
+            lab.set_max_width_chars(44)
+            lab.get_style_context().add_class("gm-hint")
+            card.pack_start(lab, False, False, 4)
         card.pack_start(Gtk.Box(), False, False, 6)
         self.labels = []
         for _action, label in entries:
@@ -791,6 +1311,112 @@ window.gm-clear { background-color: transparent; }
             self.win = None
         self.labels = []
 
+    def controls_screen(self, controls, game_title):
+        """The controls of player 1, over the whole screen (the game is closed
+        meanwhile). Presses come in by press(); done is set with the result:
+        "save" or "cancel"."""
+        Gtk = self.Gtk
+        self.hide()
+        self.ctl, self.ctl_pos, self.ctl_wait = controls, 0, False
+        self.ctl_done = threading.Event()
+        self.ctl_result = "cancel"
+        win = self._window("gm-solid")
+        outer = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        outer.set_halign(Gtk.Align.CENTER)
+        outer.set_margin_top(36)
+        outer.set_margin_bottom(28)
+        outer.set_size_request(760, -1)
+        for words, cls in (("CHANGE CONTROLS", "gm-sub"),
+                           (f"{game_title or 'Game'} · {controls.title}", "gm-title")):
+            lab = Gtk.Label(label=words, xalign=0)
+            lab.set_ellipsize(3)
+            lab.get_style_context().add_class(cls)
+            outer.pack_start(lab, False, False, 0)
+        self.ctl_hint = Gtk.Label(xalign=0)
+        self.ctl_hint.get_style_context().add_class("gm-hint")
+        outer.pack_start(self.ctl_hint, False, False, 4)
+        scroll = Gtk.ScrolledWindow()
+        scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+        mon = self.display.get_monitor(0) if self.display.get_n_monitors() else None
+        scroll.set_min_content_height(int((mon.get_geometry().height if mon else 720) * 0.62))
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        scroll.add(box)
+        outer.pack_start(scroll, True, True, 0)
+        self.ctl_scroll, self.ctl_labels = scroll, []
+        for _ in controls.rows + CONTROLS_END:
+            lab = Gtk.Label(xalign=0)
+            lab.get_style_context().add_class("gm-row")
+            box.pack_start(lab, False, False, 0)
+            self.ctl_labels.append(lab)
+        win.add(outer)
+        self.win = win
+        self._draw_controls()
+        self._over_game(win)
+
+    def _draw_controls(self):
+        c = self.ctl
+        for i, lab in enumerate(self.ctl_labels):
+            if i < len(c.rows):
+                label, key, now = c.rows[i]
+                waiting = self.ctl_wait and i == self.ctl_pos
+                text = "Press the button you want…" if waiting else \
+                    PAD_LABELS.get(now, "not on the controller") if now else "not on the controller"
+                mark = "  •" if now != c.start.get(key) else ""
+                lab.set_markup(f"<b>{self._esc(label)}</b>    →    {self._esc(text)}{mark}")
+            else:
+                lab.set_text(CONTROLS_END[i - len(c.rows)][1])
+            ctx = lab.get_style_context()
+            for cls in ("gm-on", "gm-wait"):
+                ctx.remove_class(cls)
+            if i == self.ctl_pos:
+                ctx.add_class("gm-wait" if self.ctl_wait else "gm-on")
+        self.ctl_hint.set_text("Press the button you want for it" if self.ctl_wait
+                               else "Ⓐ change    Ⓑ back to the game without changes")
+        adj = self.ctl_scroll.get_vadjustment()
+        row_h = max(adj.get_upper() / max(len(self.ctl_labels), 1), 1)
+        top = self.ctl_pos * row_h
+        if top < adj.get_value():
+            adj.set_value(top)
+        elif top + row_h > adj.get_value() + adj.get_page_size():
+            adj.set_value(top + row_h - adj.get_page_size())
+
+    @staticmethod
+    def _esc(text):
+        from gi.repository import GLib
+        return GLib.markup_escape_text(str(text))
+
+    def press(self, name):
+        """One press on the controls screen (SDL's name for it)."""
+        c = self.ctl
+        rows = len(c.rows)
+        if self.ctl_wait:
+            if name in PAD_LABELS and name != "guide":
+                c.set(c.rows[self.ctl_pos][1], name)
+                self.ctl_wait = False
+            elif name == "east":
+                self.ctl_wait = False
+            self._draw_controls()
+            return False
+        if name in ("dup", "stick_up"):
+            self.ctl_pos = (self.ctl_pos - 1) % len(self.ctl_labels)
+        elif name in ("ddown", "stick_down"):
+            self.ctl_pos = (self.ctl_pos + 1) % len(self.ctl_labels)
+        elif name == "south":
+            if self.ctl_pos < rows:
+                self.ctl_wait = True
+            else:
+                what = CONTROLS_END[self.ctl_pos - rows][0]
+                if what == "putback":
+                    c.put_back()
+                else:
+                    self.ctl_result = what
+                    self.ctl_done.set()
+        elif name == "east":
+            self.ctl_result = "cancel"
+            self.ctl_done.set()
+        self._draw_controls()
+        return False
+
     def toast(self, text, ms=2500):
         Gtk = self.Gtk
         if self.toast_win is not None:
@@ -818,9 +1444,11 @@ class GameMenu:
     """The whole thing for one game: watch for the hold, pause, show, do."""
 
     def __init__(self, pid, emu, display_name, title="", flatpak=None, actions=None,
-                 pads=None, menu=None):
+                 pads=None, menu=None, system="", rom="", files=None):
         self.pid, self.emu, self.name = pid, emu, display_name
         self.title, self.flatpak = title, flatpak
+        self.system, self.rom, self.files = system, rom, files
+        self.restarting = self.confirming = False
         self.actions = set(actions if actions is not None else bind(emu))
         self.pads = pads or Pads()
         self.menu = menu
@@ -853,7 +1481,7 @@ class GameMenu:
         if self.emu == "retroarch":
             retroarch_command(RETROARCH_COMMANDS[action])
         else:
-            press_key(self.name, KEYS[action])
+            press_key(self.name, EMU_KEYS.get(self.emu, KEYS)[action])
 
     def quit(self):
         """The emulator's own quit (its saves written as on any quit), else its
@@ -899,10 +1527,118 @@ class GameMenu:
                 toast = "Screenshot saved in Pictures › Cachy Console"
             elif action == "quit":
                 self.quit()
+            elif action == "controls":
+                toast = self.change_controls()
         except Exception as exc:  # noqa: BLE001 -- said on the TV, never a crash
             toast = f"That didn't work: {exc}"
         if toast and self.menu:
             self.menu.GLib.idle_add(lambda: self.menu.toast(toast) and False)
+
+    # -- changing the controls --
+    def state_id(self):
+        """The game's disc ID (Dolphin names its state files by it), or ""."""
+        try:
+            with open(self.rom, "rb") as fh:
+                head = fh.read(6)
+            if re.fullmatch(rb"[A-Z0-9]{6}", head):
+                return head.decode()
+        except OSError:
+            return ""
+        try:
+            games = _load("cc_games_gm", f"{NAME}-games")
+            return (games.disc_header(self.rom) or {}).get("id", "")
+        except Exception:  # noqa: BLE001
+            return ""
+
+    def hidden_save(self, folder=None, wait=30.0):
+        """The game's exact spot in a state file of its own: Dolphin saves to
+        slot 10, that file is taken away and slot 10's own state put back.
+        Returns the file, or None when it couldn't be made."""
+        sid = self.state_id()
+        if not sid:
+            return None
+        folder = folder or os.path.join(ctl().data_dir("dolphin"), "StateSaves")
+        slot = os.path.join(folder, f"{sid}.s{DOLPHIN_HIDDEN_SLOT:02d}")
+        kept = slot + ".cachy-console-kept"
+        out = os.path.join(STATE_DIR, f"resume-{sid}.sav")
+        os.makedirs(STATE_DIR, exist_ok=True)
+        if os.path.exists(kept):                 # left by a run that never finished
+            os.replace(kept, slot)
+        moved = False
+        try:
+            if os.path.exists(slot):
+                os.replace(slot, kept)
+                moved = True
+            press_key(self.name, DOLPHIN_KEYS["hidden"])
+            end, size = time.time() + wait, -1
+            while time.time() < end:
+                if os.path.exists(slot):
+                    now = os.path.getsize(slot)
+                    if now and now == size:
+                        break
+                    size = now
+                time.sleep(0.5)
+            else:
+                return None
+            shutil.move(slot, out)
+            return out
+        finally:
+            if moved and os.path.exists(kept):
+                os.replace(kept, slot)
+
+    def ask_controls(self, controls):
+        """The controls screen until it's left; "save" or "cancel"."""
+        if not self.menu:
+            return "cancel"
+        self.menu.GLib.idle_add(lambda: self.menu.controls_screen(controls, self.title)
+                                and False)
+        presses = PadPress(self.pads)
+        end = time.time() + 3                 # the buttons let go of first
+        while self.pads.any_down() and time.time() < end:
+            time.sleep(0.03)
+        self.pads.grab(True)                  # nothing behind the screen sees these
+        try:
+            while not getattr(self.menu, "ctl_done", None):
+                time.sleep(0.05)
+            while not self.menu.ctl_done.is_set() and not self.stop.is_set():
+                self.pads.rescan()
+                for fd, etype, code, value in self.pads.events():
+                    name = presses.feed(fd, etype, code, value, time.monotonic())
+                    if name:
+                        self.menu.GLib.idle_add(self.menu.press, name)
+            return self.menu.ctl_result
+        finally:
+            self.pads.grab(False)
+            self.menu.GLib.idle_add(lambda: self.menu.hide() and False)
+
+    def change_controls(self):
+        """Close the game (Dolphin: its spot kept), the controls screen, then
+        the game started again by cachy-console-games. Returns a message for
+        the TV when it can't."""
+        pads = sdl_pads()
+        controls_for(self.emu, self.system, pads, self.files)     # fails before closing
+        state = None
+        if self.emu == "dolphin":
+            state = self.hidden_save()
+            if not state:
+                return "Your spot in the game couldn't be kept, so the controls weren't changed"
+        write_restart(self.pid, {"pending": True})
+        self.restarting = True
+        try:
+            self.quit()
+            if alive(self.pid):
+                raise OSError("the game didn't close")
+            controls = controls_for(self.emu, self.system, pads, self.files)   # as it left them
+            result = self.ask_controls(controls)
+            saved = result == "save" and controls.save()
+            write_restart(self.pid, {"again": True, "state": state, "changed": bool(saved)})
+        except BaseException:
+            write_restart(self.pid, {"again": True, "state": state, "changed": False})
+            raise
+        finally:
+            if self.menu:
+                self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
+        return None
 
     # -- the loop --
     def opened(self):
@@ -925,7 +1661,10 @@ class GameMenu:
     def watch(self):
         hold, nav, last_scan = Hold(), Nav(self.pads.centre), time.time()
         try:
-            while not self.stop.is_set() and alive(self.pid):
+            while not self.stop.is_set() and (alive(self.pid) or self.restarting):
+                if self.restarting:            # the controls screen reads the pads
+                    time.sleep(0.1)
+                    continue
                 now = time.time()
                 if now - last_scan > 2:
                     self.pads.rescan()
@@ -948,10 +1687,19 @@ class GameMenu:
                         self.menu.GLib.idle_add(
                             lambda: (got.update(a=self.menu.chosen()), ev.set()) and False)
                         ev.wait(2)
-                        self.closed(got.get("a", "resume"))
+                        choice = got.get("a", "resume")
+                        if choice == "controls" and self.emu != "dolphin" and \
+                                not self.confirming:
+                            self.confirming = True
+                            self.menu.GLib.idle_add(lambda: self.menu.show(
+                                self.title, CONFIRM_RESTART, RESTART_NOTE) and False)
+                            continue
+                        self.confirming = False
+                        self.closed(choice)
                     elif press in ("b", "start"):
+                        self.confirming = False
                         self.closed("resume")
-                if not self.open and hold.due(time.monotonic()):
+                if not self.open and not self.restarting and hold.due(time.monotonic()):
                     self.opened()
                 self.grab_when_up()
         finally:
@@ -959,8 +1707,53 @@ class GameMenu:
                 signal_all(self.paused, signal.SIGCONT)
                 self.paused = set()
             self.pads.grab(False)
-            if self.menu:
+            if self.menu and not self.restarting:
                 self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
+
+
+CONFIRM_RESTART = [("controls", "Close the game and change controls"),
+                   ("resume", "Back to the game")]
+RESTART_NOTE = ("The game closes while its controls change and starts again after. "
+                "Anything not saved in the game itself is lost: save first.")
+
+
+def restart_file(pid):
+    return os.path.join(STATE_DIR, f"restart-{pid}.json")
+
+
+def write_restart(pid, data):
+    import json
+    _write(restart_file(pid), json.dumps(data))
+
+
+def restart_pending(pid):
+    """Is the menu changing the game's controls (so the game is coming back)?"""
+    return os.path.exists(restart_file(pid))
+
+
+def take_restart(pid):
+    """{"state": ..., "changed": ...} when the game is to start again, else None."""
+    import json
+    path = restart_file(pid)
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    return data if data.get("again") else None
+
+
+def resume_args(emu, data):
+    """What the emulator's command line gets to come back to the spot kept."""
+    state = (data or {}).get("state")
+    if emu == "dolphin" and state and os.path.isfile(state):
+        return [f"--save_state={state}"]
+    return []
 
 
 def console_display():
@@ -980,11 +1773,12 @@ def wanted(cfg=None):
     return console_display()
 
 
-def start(pid, emu, title="", flatpak=None, log=say):
+def start(pid, emu, title="", flatpak=None, log=say, system="", rom=""):
     """The menu for a game that just started, in the background."""
     try:
         argv = [sys.executable, os.path.realpath(__file__), "run", "--pid", str(pid),
-                "--emu", emu, "--title", title or ""]
+                "--emu", emu, "--title", title or "", "--system", system or "",
+                "--rom", rom or ""]
         if flatpak:
             argv += ["--flatpak", flatpak]
         import subprocess
@@ -1000,7 +1794,8 @@ def cmd_run(args):
         say("not in console mode: no menu")
         return 0
     menu = Menu(name)
-    gm = GameMenu(args.pid, args.emu, name, args.title, args.flatpak, menu=menu)
+    gm = GameMenu(args.pid, args.emu, name, args.title, args.flatpak, menu=menu,
+                  system=args.system, rom=args.rom)
 
     def stop(*_a):
         gm.stop.set()
@@ -1028,6 +1823,8 @@ def main(argv=None):
     p.add_argument("--emu", required=True)
     p.add_argument("--title", default="")
     p.add_argument("--flatpak")
+    p.add_argument("--system", default="")
+    p.add_argument("--rom", default="")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("bind", help="add the menu's keys to an emulator's hotkeys")
     p.add_argument("emu")
