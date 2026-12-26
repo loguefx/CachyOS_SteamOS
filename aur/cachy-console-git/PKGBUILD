@@ -14,6 +14,7 @@ optdepends=(
     'cifs-utils: connecting a NAS share (games and saves)'
     'libnotify: Analogue Pocket sync notifications'
     'rsync: copying EmuDeck ROMs and saves to and from a NAS'
+    '7zip: PC ports and mods packed as .7z or in setup programs'
     'libayatana-appindicator: tray icon on the desk while console mode runs (with python-gobject, gtk3)'
     'libextest-git: trackpad mouse on a gamescope built without libeis'
     'discord: couch voice-chat tile'
