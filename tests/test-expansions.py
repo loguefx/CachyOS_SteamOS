@@ -766,6 +766,118 @@ def test_port_gamebanana():
            os.listdir(os.path.join(nas_mod_dir, "gb-901"))), ("RETRO2", ["retro-v2.zip"]))
 
 
+def test_port_mods_safety():
+    print("mods for a port: nothing goes wrong when things go wrong")
+    folder = os.path.join(ROOT, "data", "cachy-console", "ports", "ModKart")
+    seen = os.path.join(ROOT, "data", "modkart-seen.txt")
+    local = os.path.join(folder, "saves", "a.sav")
+    mods_dir = os.path.join(folder, "mods")
+    nas_mod_dir = os.path.join(GAMES, "Mods", "n64", "ModKart")
+    marker = os.path.join(ROOT, "state", "cachy-console", "decomps", "slots", "mod-kart",
+                          "in-place")
+
+    def text(path):
+        return open(path).read() if os.path.isfile(path) else None
+
+    def write(path, data):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as fh:
+            fh.write(data)
+
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    save_before = text(local)
+
+    # Already open (started some other way, or the Game Library closed under it):
+    # Play again changes nothing under the running game.
+    write(os.path.join(mods_dir, "running.nrm"), "IN USE")
+    with open(os.path.join(mods_dir, ".cachy-console-mods.json"), "w") as fh:
+        json.dump({"placed": ["running.nrm"]}, fh)
+    hold = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)",
+                             os.path.join(folder, "game")])
+    try:
+        write(seen, "untouched")
+        r = real("play", "mod-kart", "--player", "Alex", "--mods")
+        check("Play while it is already open is refused",
+              (r.returncode != 0, "already open" in r.stderr + r.stdout), (True, True))
+        check("and nothing is taken from under the running game",
+              (text(os.path.join(mods_dir, "running.nrm")), text(local), text(seen)),
+              ("IN USE", save_before, "untouched"))
+        r = real("push-pending")
+        check("the save watcher keeps off it too", text(os.path.join(mods_dir, "running.nrm")),
+              "IN USE")
+    finally:
+        hold.kill()
+        hold.wait()
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    check("once it has closed, what it left is put right",
+          os.path.exists(os.path.join(mods_dir, "running.nrm")), False)
+    save_before = text(local)
+
+    # A mod's file on the NAS changed: the game with mods doesn't start at all.
+    zpath = os.path.join(nas_mod_dir, "gb-901", "retro-v2.zip")
+    good = open(zpath, "rb").read()
+    shutil.rmtree(os.path.join(ROOT, "data", "cachy-console", "mods", "mod-kart", "gb-901"))
+    with open(zpath, "ab") as fh:
+        fh.write(b"tampered")
+    try:
+        write(seen, "untouched")
+        r = real("play", "mod-kart", "--player", "Alex", "--mods")
+        check("a mod that can't be put in place: the game isn't started",
+              (r.returncode != 0, text(seen)), (True, "untouched"))
+        check("and says why", "mods couldn't be put in place" in r.stderr + r.stdout, True)
+        check("the normal save is back in place, the swap undone",
+              (text(local), text(marker).strip()), (save_before, "plain"))
+        check("the mods folder is empty", [f for f in os.listdir(mods_dir)], [])
+    finally:
+        with open(zpath, "wb") as fh:
+            fh.write(good)
+
+    # A file the port itself ships in its mods folder is never taken away.
+    installed = os.path.join(ROOT, "state", "cachy-console", "decomps", "installed.json")
+    recs = json.load(open(installed))
+    recs["mod-kart"].setdefault("files", {})["mods/shipped.nrm"] = [7, 0]
+    with open(installed, "w") as fh:
+        json.dump(recs, fh)
+    write(os.path.join(mods_dir, "shipped.nrm"), "SHIPPED")
+    write(os.path.join(nas_mod_dir, "shipped.nrm"), "A MOD OF THE SAME NAME")
+    real("mods", "mod-kart")
+    real("mods-on", "mod-kart", "shipped.nrm")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    check("a mod named like a file the port ships: the port's own file stays",
+          text(os.path.join(mods_dir, "shipped.nrm")), "SHIPPED")
+    real("mods-off", "mod-kart", "shipped.nrm")
+
+    # "Added by hand" is someone's own: never deleted, new files reach the NAS.
+    hand = os.path.join(ROOT, "data", "cachy-console", "mods", "mod-kart", "added-by-hand")
+    write(os.path.join(hand, "only-here.nrm"), "MINE")
+    real("mods-on", "mod-kart", "added-by-hand")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    check("a file added by hand on this PC alone is played",
+          "only-here.nrm" in (text(seen) or ""), True)
+    check("and copied to the NAS, so every PC has it",
+          text(os.path.join(nas_mod_dir, "added-by-hand", "only-here.nrm")), "MINE")
+    real("mods-remove", "mod-kart", "added-by-hand")
+    check("removing it only switches it off; the files stay",
+          (text(os.path.join(hand, "only-here.nrm")),
+           text(os.path.join(nas_mod_dir, "added-by-hand", "only-here.nrm"))),
+          ("MINE", "MINE"))
+
+    # The NAS away and the save on this PC someone else's: never played on.
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    alex_save = text(local)
+    os.rename(SAVES, SAVES + ".away")
+    try:
+        write(seen, "untouched")
+        r = real("play", "mod-kart", "--player", "Bea", "--no-mods")
+        check("with the NAS away, Bea's save isn't replaced by a new one, nor Alex's used",
+              (r.returncode != 0, text(local), text(seen)), (True, alex_save, "untouched"))
+        check("and nothing is written where the NAS should be", os.path.exists(SAVES), False)
+    finally:
+        if os.path.isdir(SAVES):
+            shutil.rmtree(SAVES)
+        os.rename(SAVES + ".away", SAVES)
+
+
 def run_port(folder):
     subprocess.run(["sh", os.path.join(folder, "game")], cwd=folder, check=True,
                    env={**os.environ, "HOME": ROOT, "XDG_DATA_HOME": os.path.join(ROOT, "data")},
@@ -818,7 +930,7 @@ def games_hooks(what, between=None):
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
              test_builds_and_unpacking, test_port_saves, test_port_mods,
-             test_port_gamebanana):
+             test_port_gamebanana, test_port_mods_safety):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

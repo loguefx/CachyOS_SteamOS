@@ -254,7 +254,22 @@ later in **Cachy Console → Expansions**:
     name (a pack with resolutions asks which), and GameBanana's. They go in
     Cemu's `graphicPacks/cachy-console/` and are switched on in Cemu's
     settings for a game with mods; afterwards only those entries come out,
-    so anything Cemu or you changed stays.
+    so anything Cemu or you changed stays. A mod that is a `content/` folder
+    of game files is made into a graphic pack when played, with the game's
+    title ids from Cemu's own game list (so play it once without mods first).
+  - **Wii (Dolphin)**: texture packs, and Riivolution patches (most level and
+    character mods): Dolphin starts the game through a mod descriptor, with
+    each option on its default. The patch's save redirect is left out, so
+    the game with mods keeps its own save where Cachy Console follows it.
+  - **GameCube (Dolphin)**: texture packs, and mods that replace the game's
+    own files. For those, the disc's files are copied once (with Dolphin's
+    `dolphin-tool`) into `nas-games/.modded/<game>/clean/`, never changed
+    after; each game with mods is a fresh folder of links to that copy with
+    the mods' files linked over theirs, which Dolphin starts from its
+    `sys/main.dol` and which goes afterwards. Where each file goes is read
+    from the disc's own file list, so a mod that fits nowhere says so before
+    it downloads. One-disc games only; the copy goes when the game is
+    removed from the PC.
   - **PlayStation (DuckStation) and PS2 (PCSX2)**: texture packs, by the
     serial read from the disc, in `textures/<serial>/replacements/`, with
     texture replacement on for that game only (PCSX2's setting is for every
@@ -263,9 +278,18 @@ later in **Cachy Console → Expansions**:
     ROM hacks and translations (`.ips`, `.bps`, `.ups`), one at a time. The
     patch is put beside the game's copy on this PC, named after it, and
     RetroArch applies it as the game loads; the game's file never changes.
-    Drop your own patches in the game's `Mods/` folder on the NAS.
+    A `.bps` or `.ups` made for another version of the ROM is refused, since
+    it would only garble the game. Drop your own patches (from
+    romhacking.net, say) in the game's `Mods/` folder on the NAS.
   Settings changed for a game with mods are put back key by key, never by
-  rewriting the file.
+  rewriting the file. Before anything is downloaded, GameBanana's list of
+  what is in the mod is checked: one the emulator can't load says so (and
+  shows as **Can't use** in Find) instead of downloading. A game is matched
+  to GameBanana's page for its console ("Xenoblade Chronicles (Wii)" is not
+  the Switch game). A Switch game whose file name has no title id
+  (`[0100…]`) learns it from Eden the first time it is played without mods.
+  Mods you drop into the emulator's own folder are kept, under **Added by
+  hand**, switched off, and copied to the NAS.
 
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,

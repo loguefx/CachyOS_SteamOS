@@ -49,6 +49,7 @@ then taken out again. A game with mods has saves of its own on the NAS
 (<port> (mods)), so the normal save is never touched by it.
 """
 
+import contextlib
 import fcntl
 import fnmatch
 import hashlib
@@ -977,17 +978,14 @@ def uninstall(slug, log=say):
     if not rec:
         log("It is not on this PC.")
         return
-    if not settle(rec):
-        raise OSError("it is being played: close it first")
+    with settled(rec) as ok:
+        if not ok:
+            raise OSError("it is being played: close it first")
+        try:                    # saves not sent yet go to the NAS first, modded too
+            push_both(rec, config(), log)
+        except (OSError, AttributeError, KeyError, TypeError) as e:
+            warn(f"its save could not reach the NAS ({e}); it is kept on this PC")
     all_installs.pop(slug)
-    try:                        # a save not sent yet goes to the NAS first
-        gm, game, _places, roots = save_setup(rec)
-        mine = gm.load_state()["games"].get(game["id"]) or {}
-        if mine.get("pending") and mine.get("owner"):
-            gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []),
-                          config(), log)
-    except (OSError, AttributeError, KeyError, TypeError) as e:
-        warn(f"its save could not reach the NAS ({e}); it is kept on this PC")
     folder = rec["folder"]
     # Saves the port made in its own folder are kept, never deleted.
     keep = os.path.join(STATE, "kept", os.path.basename(folder) + time.strftime("-%Y%m%d-%H%M%S"))
@@ -1244,23 +1242,28 @@ def push_pending(log=say):
     cfg = config()
     for rec in installs().values():
         try:
-            if not settle(rec, cfg):
-                continue                # being played: the game sends its own save
-            gm, game, _places, roots = save_setup(rec)
-            mine = gm.load_state()["games"].get(game["id"]) or {}
-            if mine.get("pending") and mine.get("owner"):
-                gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []),
-                              cfg, log)
-            # The modded save waits in its slot while the normal one is in place.
-            gm, game, _places, _roots = save_setup(rec, modded=True)
-            mine = gm.load_state()["games"].get(game["id"]) or {}
-            if mine.get("pending") and mine.get("owner"):
-                gm.push_saves(game, mine["owner"], EMU_KEY, slot_roots(rec, "mods"),
-                              mine.get("files", []), cfg, log)
+            with settled(rec, cfg) as ok:
+                if not ok:
+                    continue            # being played: the game sends its own save
+                push_both(rec, cfg, log)
         except OSError as e:
             warn(f"{rec.get('name')}: save still not sent ({e})")
             code = 1
     return code
+
+
+def push_both(rec, cfg, log):
+    """The normal save and the modded one waiting in its slot, each sent if it
+    has not been yet. Called holding the slot's lock, with plain in place."""
+    gm, game, _places, roots = save_setup(rec)
+    mine = gm.load_state()["games"].get(game["id"]) or {}
+    if mine.get("pending") and mine.get("owner"):
+        gm.push_saves(game, mine["owner"], EMU_KEY, roots, mine.get("files", []), cfg, log)
+    gm, game, _places, _roots = save_setup(rec, modded=True)
+    mine = gm.load_state()["games"].get(game["id"]) or {}
+    if mine.get("pending") and mine.get("owner"):
+        gm.push_saves(game, mine["owner"], EMU_KEY, slot_roots(rec, "mods"),
+                      mine.get("files", []), cfg, log)
 
 
 def slot_roots(rec, which):
@@ -1368,11 +1371,19 @@ def watch_once(memory, now, cfg=None, log=lambda *a: None):
         if not gm.saves_root(cfg) or not gm.reachable(gm.saves_root(cfg)):
             log(f"{game['title']}: saved; sent when the NAS is back.")
             continue
+        held = slot_lock(rec, wait=False) if which == "plain" else None
+        if which == "plain" and (held is None or in_place(rec) != which):
+            if held:
+                held.close()
+            continue                        # a game is starting: it sends it itself
         try:
             gm.push_saves(game, player, EMU_KEY, roots, sorted(view), cfg, log)
             sent.append(game["title"])
         except OSError as e:
             log(f"{game['title']}: saved here; not sent yet ({e}).")
+        finally:
+            if held:
+                held.close()
     return sent
 
 
@@ -1402,6 +1413,11 @@ def fetch_once(cfg=None, log=lambda *a: None):
         if not nas or nas.get("emulator") != EMU_KEY or \
                 gm.save_version(nas) <= mine["synced_version"]:
             continue
+        held = slot_lock(rec, wait=False)
+        if held is None or in_place(rec) != "plain":
+            if held:
+                held.close()
+            continue                        # a game is starting
         here = {k: gm.key_path(k, roots) for k in mine.get("files", [])
                 if gm.key_path(k, roots) and os.path.isfile(gm.key_path(k, roots))}
         if mine.get("synced_hash") is not None and here and \
@@ -1410,12 +1426,9 @@ def fetch_once(cfg=None, log=lambda *a: None):
                 gm.push_saves(game, owner, EMU_KEY, roots, mine.get("files", []), cfg, log)
             except OSError as e:
                 log(f"{game['title']}: {e}")
-            continue
-        held = slot_lock(rec, wait=False)
-        if held is None or in_place(rec) != "plain":
-            if held:
+            finally:
                 held.close()
-            continue                        # a game is starting
+            continue
         try:
             gm.prepare_saves(game, owner, "continue", EMU_KEY, roots, cfg, log=lambda m: None)
         except OSError as e:
@@ -1440,9 +1453,11 @@ def play(slug, player=None, choice="continue", log=say, mods=None, mods_start="f
     cfg = config()
     gm = games_module()
     lock_fh = slot_lock(rec)
+    if port_running(rec):
+        # Its saves are in use: nothing is swapped or cleared under it.
+        lock_fh.close()
+        raise OSError("it is already open")
     try:
-        if port_running(rec):
-            raise OSError("it is already open")
         if in_place(rec) != "plain":
             swap_saves(rec, "plain")        # a game a crash ended: finished first
         clear_mods(rec, cfg)
@@ -1461,6 +1476,10 @@ def play(slug, player=None, choice="continue", log=say, mods=None, mods_start="f
                 swap_saves(rec, "plain")
         finally:
             lock_fh.close()
+
+
+class ModsNotReady(OSError):
+    """The game with mods couldn't be set up: it isn't started at all."""
 
 
 def _play(rec, player, choice, log, cfg, gm, mods, mods_start):
@@ -1483,28 +1502,39 @@ def _play(rec, player, choice, log, cfg, gm, mods, mods_start):
             if first and mods_start == "copy":
                 before_play(rec, player, "continue", cfg, log)   # their normal save
             swap_saves(rec, "mods")
-            names = place_mods(rec, cfg, log)
+            try:
+                names = place_mods(rec, cfg, log)
+            except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+                raise ModsNotReady(f"the mods couldn't be put in place ({e})") from e
             log(f"With mods: {', '.join(names)}")
         start_files = before_play(rec, player, choice, cfg, log, modded=mods)
         if mods and first and mods_start == "copy":
             # Their modded save is empty now: it starts as a copy of the normal one.
             _gm, _g, places, roots = save_setup(rec, modded=True)
             src = os.path.join(slot_dir(rec), "plain")
-            for rel in file_list(src) if os.path.isdir(src) else []:
-                key = rel.replace(os.sep, "/")
-                dest = key_path_of(key, roots)
-                if dest and not os.path.exists(dest):
-                    os.makedirs(os.path.dirname(dest), exist_ok=True)
-                    shutil.copy2(os.path.join(src, rel), dest)
-                    start_files = set(start_files) | {key}
+            try:
+                for rel in file_list(src) if os.path.isdir(src) else []:
+                    key = rel.replace(os.sep, "/")
+                    dest = key_path_of(key, roots)
+                    if dest and not os.path.exists(dest):
+                        os.makedirs(os.path.dirname(dest), exist_ok=True)
+                        shutil.copy2(os.path.join(src, rel), dest)
+                        start_files = set(start_files) | {key}
+            except OSError as e:
+                raise ModsNotReady(f"your save couldn't be copied for the game with mods "
+                                   f"({e})") from e
             log("Your modded game starts from a copy of your save; the normal one "
                 "stays as it is.")
     except OSError as e:
-        if mods and in_place(rec) != "mods":
+        if isinstance(e, ModsNotReady) or (mods and in_place(rec) != "mods"):
             raise
+        here = gm.load_state()["games"].get(save_setup(rec, mods)[1]["id"]) or {}
+        if here.get("owner") not in (None, player):
+            # Never someone else's save: it waits until the NAS has theirs.
+            raise OSError(f"the NAS can't be reached and the save on this PC is "
+                          f"{here['owner']}'s; try again once the NAS is back ({e})") from e
         warn(f"the NAS can't be reached ({e}); playing with the save on this PC")
-        start_files = set((gm.load_state()["games"].get(save_setup(rec, mods)[1]["id"]) or {})
-                          .get("files", []))
+        start_files = set(here.get("files", []))
     except (AttributeError, KeyError, TypeError) as e:
         if mods:
             raise OSError(f"mods need the Game Library's saves ({e!r})") from e
@@ -1565,7 +1595,8 @@ def mods_of(rec):
         items = (read_json(CATALOG) or {}).get("items") or []
         entry = next((e for e in items if e.get("slug") == rec.get("slug")), None)
         m = ((entry or {}).get("launcher") or {}).get("mods") or {}
-    path = [x for x in str(m.get("path") or "").split("/") if x and x != ".."]
+    path = [x for x in str(m.get("path") or "").replace("\\", "/").split("/")
+            if x and x not in (".", "..")]
     sources = [(s.get("provider", ""), s.get("sourceUrl", "")) for s in m.get("sources") or []]
     return ("/".join(path) if path else ""), sources
 
@@ -1886,6 +1917,9 @@ def unpacked(rec, mod, cfg=None):
     except OSError:
         pass
     if mod.get("source") == "own":
+        if mod["id"] == "added-by-hand":
+            nas = mods_nas_dir(rec, cfg)
+            return merge_by_hand(dest, nas and os.path.join(nas, "added-by-hand"))
         return dest if os.path.isdir(dest) else None
     nas = mods_nas_dir(rec, cfg)
     zpath = nas and os.path.join(nas, mod["id"], mod.get("file", ""))
@@ -2067,11 +2101,30 @@ def own_mods(rec, cfg=None):
     return data
 
 
+def merge_by_hand(here, nas):
+    """The "added by hand" files on this PC and the NAS made the same by adding
+    what each lacks: they are someone's own, so nothing is replaced or deleted."""
+    for a, b in ((nas, here), (here, nas)):
+        if not a or not b or not os.path.isdir(a):
+            continue
+        try:
+            for rel in file_list(a):
+                if rel == ".cachy-console-version" or os.path.exists(os.path.join(b, rel)):
+                    continue
+                os.makedirs(os.path.dirname(os.path.join(b, rel)), exist_ok=True)
+                shutil.copy2(os.path.join(a, rel), os.path.join(b, rel))
+        except OSError:
+            pass                            # the NAS away: tried again next time
+    return here if os.path.isdir(here) else None
+
+
 def own_unpacked(rec, mod, cfg=None):
     """A mod put on the NAS by hand, copied to this PC as it is."""
     nas = mods_nas_dir(rec, cfg)
     src = nas and os.path.join(nas, mod.get("nas", ""))
     dest = os.path.join(local_mods_dir(rec), mod["id"])
+    if mod["id"] == "added-by-hand":
+        return merge_by_hand(dest, nas and os.path.join(nas, "added-by-hand"))
     if not src or not os.path.exists(src):
         return dest if os.path.isdir(dest) else None
     stamp = os.path.join(dest, ".cachy-console-version")
@@ -2112,9 +2165,10 @@ def set_mod(rec, mod_id, on=None, remove=False, cfg=None):
         nas = mods_nas_dir(rec, cfg)
         if nas and mod.get("source") != "own":
             shutil.rmtree(os.path.join(nas, mod_id), ignore_errors=True)
-        shutil.rmtree(os.path.join(local_mods_dir(rec), mod_id), ignore_errors=True)
-        if mod.get("source") == "own":       # its file on the NAS is the person's own
+        if mod.get("source") == "own":       # the person's own: kept, only switched off
             data[mod_id] = {**mod, "on": False}
+        else:
+            shutil.rmtree(os.path.join(local_mods_dir(rec), mod_id), ignore_errors=True)
     else:
         data[mod_id]["on"] = bool(on)
     write_mod_list(rec, data, cfg)
@@ -2179,7 +2233,12 @@ def clear_mods(rec, cfg=None):
         dest = os.path.join(local_mods_dir(rec), "added-by-hand")
         for rel in loose:
             os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
-            shutil.move(os.path.join(target, rel), os.path.join(dest, rel))
+            if os.path.exists(os.path.join(dest, rel)):     # both kept
+                base, ext = os.path.splitext(rel)
+                rel_to = f"{base}-{time.strftime('%Y%m%d-%H%M%S')}{ext}"
+            else:
+                rel_to = rel
+            shutil.move(os.path.join(target, rel), os.path.join(dest, rel_to))
         rec_mod = {"id": "added-by-hand", "name": "Added by hand", "owner": "",
                    "version": "", "source": "own", "deps": [], "on": False,
                    "added": int(time.time())}
@@ -2227,12 +2286,17 @@ def place_mods(rec, cfg=None, log=say):
                 continue
             dest = os.path.join(safe_mod_name(mid), rel) if folder_mod else rel
             plan.append((os.path.join(src, rel), dest))
+    kept, taken = [], set()
+    for src, rel in plan:
+        if rel in taken or os.path.lexists(os.path.join(target, rel)):
+            log(f"{rel} is there already; the first one is used")
+            continue
+        taken.add(rel)
+        kept.append((src, rel))
+    plan = kept
     write_json(os.path.join(target, PLACED), {"placed": [d for _s, d in plan]})
     for src, rel in plan:
         dest = os.path.join(target, rel)
-        if os.path.exists(dest):
-            log(f"two mods have {rel}; the first one's is used")
-            continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         try:
             os.link(src, dest)
@@ -2335,23 +2399,32 @@ def slot_lock(rec, wait=True):
     return fh
 
 
-def settle(rec, cfg=None):
+@contextlib.contextmanager
+def settled(rec, cfg=None):
     """With no game of it on: the normal save back in place and the mods folder
-    empty, whatever a crash left. False while it is being played."""
+    empty, whatever a crash left; yields True holding the slot's lock, so no
+    game starts (and no swap begins) until the block ends. False while it is
+    being played."""
     fh = slot_lock(rec, wait=False)
     if fh is None or port_running(rec):
         if fh:
             fh.close()
-        return False
+        yield False
+        return
     try:
         if in_place(rec) != "plain":
             swap_saves(rec, "plain")
         target = mods_target(rec)
         if target and os.path.exists(os.path.join(target, PLACED)):
             clear_mods(rec, cfg)
+        yield True
     finally:
         fh.close()
-    return True
+
+
+def settle(rec, cfg=None):
+    with settled(rec, cfg) as ok:
+        return ok
 
 
 def modded_save(rec, player, cfg=None):

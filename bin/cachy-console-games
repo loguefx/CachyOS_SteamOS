@@ -54,6 +54,7 @@ game ever played through here.
 """
 
 import argparse
+import collections
 import contextlib
 import errno
 import fnmatch
@@ -2182,6 +2183,8 @@ def remove_bad_copy(game, cfg=None):
 
 def remove_local(game, cfg=None):
     dest = local_dir(game, cfg)
+    if game.get("system") == "gc":
+        remove_extracted(game, cfg)
     if game.get("extras"):
         shutil.rmtree(extras_dir(game, cfg), ignore_errors=True)
     for item in game["files"]:
@@ -2602,6 +2605,12 @@ def prepare_saves(game, player, choice, emu_key, roots, cfg=None, log=say):
     state = load_state()
     rec = state["games"].setdefault(game["id"], {})
     emu = EMULATORS[emu_key]
+    mine_here = rec.get("owner") == player and rec.get("emulator") == emu_key
+    if choice == "continue" and not mine_here and saves_root(cfg) and \
+            not reachable(saves_root(cfg)):
+        # Their save is on the NAS: never a new one in its place unasked.
+        raise OSError(f"the NAS can't be reached, so {player}'s save can't be fetched; "
+                      "try again once it is back")
     nas = read_save(player, game, cfg)
     nas_dir = save_files_dir(player, game, emu_key, cfg)
     nas_ok = bool(nas) and nas.get("emulator") == emu_key and os.path.isdir(nas_dir)
@@ -3412,6 +3421,15 @@ def disc_id(game, cfg=None):
     else:
         path = os.path.join(game.get("root") or library_root(cfg),
                             os.path.dirname(game["rel"]), game["launch"])
+    if path.lower().endswith(".m3u") and game.get("files"):
+        # Several discs: the first one says which game it is.
+        first = next(iter(sorted(f for f in game["files"]
+                                 if not f.lower().endswith(".m3u"))), "")
+        here = os.path.join(os.path.dirname(path), first)
+        if not first:
+            return ""
+        path = here if os.path.exists(here) else os.path.join(
+            game.get("root") or library_root(cfg), os.path.dirname(game["rel"]), first)
     ext = path.lower().rsplit(".", 1)[-1]
     at = {"rvz": 0x58, "wia": 0x58, "ciso": 0x8000, "wbfs": 0x200, "gcz": None}.get(ext, 0)
     if at is None:
@@ -5013,22 +5031,22 @@ class Session:
             return True
         state = load_state()
         rec = state["games"].get(self.game["id"], {})
-        if not is_installed(self.game, state, self.cfg):
+        if not is_installed(self.base, state, self.cfg):
             return True
         return rec.get("owner") not in (None, player)
 
     def install(self, progress=None, cancel=None):
-        if is_installed(self.game, cfg=self.cfg):
+        if is_installed(self.base, cfg=self.cfg):
             return False
-        self.log(f"Copying {self.game['title']} from the NAS ({human(self.game['size'])})…")
-        copy_game(self.game, progress, cancel, self.cfg)
+        self.log(f"Copying {self.base['title']} from the NAS ({human(self.base['size'])})…")
+        copy_game(self.base, progress, cancel, self.cfg)
         return True
 
     def run(self, player, choice):
-        why = game_problem(self.game, local_dir(self.game, self.cfg))
+        why = game_problem(self.base, local_dir(self.base, self.cfg))
         if why:
             # A copy cut off can never play: it goes, so a good one takes its place.
-            if remove_bad_copy(self.game, self.cfg):
+            if remove_bad_copy(self.base, self.cfg):
                 why += " The copy on this PC was removed; Play downloads it again."
             raise GameFileProblem(why)
         rec = load_state()["games"].get(self.game["id"], {})
@@ -5057,63 +5075,85 @@ class Session:
                               "game waits rather than risk it. Try again once the NAS is "
                               f"back ({exc}).") from exc
             if self.modded:
-                names = place_game_mods(self.base, self.emu, self.cfg, self.log)
+                try:
+                    names = place_game_mods(self.base, self.emu, self.cfg, self.log)
+                except (OSError, ValueError) as exc:
+                    _quiet(clear_game_mods, self.base, self.emu, self.cfg)
+                    raise OSError(f"The mods couldn't be put in place, so the game wasn't "
+                                  f"started ({exc}).") from exc
                 self.log(f"With mods: {', '.join(names) or 'none could be put in place'}")
             else:
                 clear_game_mods(self.base, self.emu, self.cfg)
         else:
             first = False
-        if self.roots or EMULATORS.get(self.emu):
-            start = prepare_saves(self.game, player, choice, self.emu, self.roots,
-                                  self.cfg, self.log)
-            if first and self.mods_start == "copy":
-                # Their first game with mods starts as a copy of their normal save.
-                plain = self.base
-                nas = read_save(player, plain, self.cfg)
-                if nas and nas.get("emulator") == self.emu:
-                    restore_files(save_files_dir(player, plain, self.emu, self.cfg),
-                                  self.roots, nas.get("files", []))
-                    start = set(start) | set(nas.get("files", []))
-                    self.log("Your modded game starts from a copy of your save; the normal "
-                             "one stays as it is.")
-        else:
-            start = set()
-            self.log(f"{self.emu}: its saves are not followed, so they stay on this PC.")
-        before = snapshot(self.roots)
-        argv, env = build_command(self.parser, local_launch(self.game, self.cfg))
-        if getattr(self, "online", False) and self.emu == "eden":
-            # In a window, so Eden's Multiplayer menu can be reached.
-            argv = [a for a in argv if a not in ("-f", "--fullscreen")]
-            self.log(f"Online as {eden_online_setup(player)}")
-        buttons = None
         try:
-            buttons = ctl.before_game(self.emu, self.game["id"])
-            if buttons:
-                self.log(f"Buttons: {buttons['name']}")
-        except (OSError, ValueError) as exc:
-            self.log(f"The game's own buttons could not be put in place: {exc}")
-        pads = primary_first(sdl_pads({**os.environ, **env})) or []
-        match_pads(self.emu, pads=pads, log=self.log)
-        cemu_folder = os.path.join(ctl.CONFIG_HOME, "Cemu", "controllerProfiles")
-        if self.emu == "cemu":
+            if self.roots or EMULATORS.get(self.emu):
+                start = prepare_saves(self.game, player, choice, self.emu, self.roots,
+                                      self.cfg, self.log)
+                if first and self.mods_start == "copy":
+                    # Their first game with mods starts as a copy of their normal save.
+                    plain = self.base
+                    nas = read_save(player, plain, self.cfg)
+                    if nas and nas.get("emulator") == self.emu:
+                        restore_files(save_files_dir(player, plain, self.emu, self.cfg),
+                                      self.roots, nas.get("files", []))
+                        start = set(start) | set(nas.get("files", []))
+                        self.log("Your modded game starts from a copy of your save; the normal "
+                                 "one stays as it is.")
+            else:
+                start = set()
+                self.log(f"{self.emu}: its saves are not followed, so they stay on this PC.")
+            before = snapshot(self.roots)
+            rom = (self.modded and mod_launch(self.game, self.emu, self.cfg)) or \
+                local_launch(self.base, self.cfg)
+            if rom.endswith(".json"):
+                self.log("Riivolution patches: Dolphin starts the game through them.")
+            elif rom != local_launch(self.base, self.cfg):
+                self.log("Mods replace some of the game's files: Dolphin starts a copy of "
+                         "them, the game itself stays as it is.")
+            argv, env = build_command(self.parser, rom)
+            if getattr(self, "online", False) and self.emu == "eden":
+                # In a window, so Eden's Multiplayer menu can be reached.
+                argv = [a for a in argv if a not in ("-f", "--fullscreen")]
+                self.log(f"Online as {eden_online_setup(player)}")
+            buttons = None
             try:
-                hold_cemu_players(cemu_folder, len(pads), log=self.log)
-                if wiiu_controller(self.game["id"]) == "pro":
-                    cemu_pro_controller(cemu_folder, log=self.log)
-            except OSError as exc:
-                self.log(f"Cemu's other players could not be set aside: {exc}")
-        elif self.emu in ("dolphin", "primehack", "eden"):
-            try:
-                plug_players(self.emu, len(pads), log=self.log)
-            except OSError as exc:
-                self.log(f"The players playing could not be plugged in: {exc}")
-        popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
-        if popups:
-            try:
-                ach.sync_emulators(log=lambda m: None)
-            except Exception as exc:  # noqa: BLE001 -- achievements never stop a game
-                self.log(f"Achievements not set up in the emulator: {exc}")
+                buttons = ctl.before_game(self.emu, self.base["id"])
+                if buttons:
+                    self.log(f"Buttons: {buttons['name']}")
+            except (OSError, ValueError) as exc:
+                self.log(f"The game's own buttons could not be put in place: {exc}")
+            pads = primary_first(sdl_pads({**os.environ, **env})) or []
+            match_pads(self.emu, pads=pads, log=self.log)
+            cemu_folder = os.path.join(ctl.CONFIG_HOME, "Cemu", "controllerProfiles")
+            if self.emu == "cemu":
+                try:
+                    hold_cemu_players(cemu_folder, len(pads), log=self.log)
+                    if wiiu_controller(self.base["id"]) == "pro":
+                        cemu_pro_controller(cemu_folder, log=self.log)
+                except OSError as exc:
+                    self.log(f"Cemu's other players could not be set aside: {exc}")
+            elif self.emu in ("dolphin", "primehack", "eden"):
+                try:
+                    plug_players(self.emu, len(pads), log=self.log)
+                except OSError as exc:
+                    self.log(f"The players playing could not be plugged in: {exc}")
+            popups = achievements_on(self.cfg) and self.emu in RA_EMULATORS
+            if popups:
+                try:
+                    ach.sync_emulators(log=lambda m: None)
+                except Exception as exc:  # noqa: BLE001 -- achievements never stop a game
+                    self.log(f"Achievements not set up in the emulator: {exc}")
+        except BaseException:
+            # Not started after all: the mods and settings put in place come out.
+            if self.modded:
+                try:
+                    clear_game_mods(self.base, self.emu, self.cfg)
+                except OSError as exc:
+                    self.log(f"The mods could not be taken out yet: {exc}")
+            raise
         self.log("Starting: " + " ".join(shlex.quote(a) for a in argv))
+        eden_before = eden_launched() if self.emu == "eden" else None
         started = time.time()
         try:
             proc = subprocess.Popen(argv, env={**os.environ, **env})
@@ -5141,6 +5181,10 @@ class Session:
                 except (OSError, ValueError) as exc:
                     self.log(f"The usual buttons could not be put back: {exc}")
         self.log(f"The emulator closed after {int(time.time() - started)} s (exit {code}).")
+        if eden_before is not None and mods_supported(self.base):
+            learnt = _quiet(learn_eden_id, self.base, eden_before)
+            if learnt:
+                self.log(f"Eden says its title id is {learnt}: it can take mods now.")
         files = collect_after(self.game, player, self.emu, self.roots, before, start)
         return files
 
@@ -5170,10 +5214,10 @@ class Session:
         state["last_player"] = player
         state["games"].setdefault(base_id(self.game["id"]), {})["played"] = time.time()
         save_state(state)
-        if game_mode(self.game, cfg=self.cfg) == "remove":
+        if game_mode(self.base, cfg=self.cfg) == "remove":
             if sent:
-                remove_local(self.game, self.cfg)
-                self.log(f"Removed {self.game['title']} from this PC.")
+                remove_local(self.base, self.cfg)
+                self.log(f"Removed {self.base['title']} from this PC.")
             else:
                 self.log("Kept the game on this PC until its save reaches the NAS.")
         prune_stash()
@@ -5300,7 +5344,11 @@ def play_cli(game, args):
     except OSError as exc:
         warn(str(exc))
         return 1
-    files = session.run(player, choice)
+    try:
+        files = session.run(player, choice)
+    except OSError as exc:
+        warn(f"the game could not start: {exc}")
+        return 1
     return 0 if session.finish(player, files) else 1
 
 
@@ -9962,8 +10010,8 @@ def mod_target_id(game, cfg=None):
     if game["system"] == "wiiu" or game["system"] in PATCH_SYSTEMS:
         return safe_name(base_id(game["id"]))       # packs know their game; patches sit beside it
     cache = read_json(os.path.join(STATE_DIR, "mod-ids.json"), {})
-    if game["id"] in cache:
-        return cache[game["id"]]
+    if base_id(game["id"]) in cache:
+        return cache[base_id(game["id"])]
     if game["system"] in ("gc", "wii"):
         tid = disc_ids([game], cfg).get(game["id"])
     elif game["system"] in ("psx", "ps2"):
@@ -9986,9 +10034,32 @@ def mod_target_id(game, cfg=None):
         if tid and game["system"] == "switch":
             kind, tid = tid_kind(tid)
     if tid:
-        cache[game["id"]] = tid
+        cache[base_id(game["id"])] = tid
         write_json(os.path.join(STATE_DIR, "mod-ids.json"), cache)
     return tid
+
+
+def eden_launched():
+    """Eden's own record of the games it has started: {title id: launch count}."""
+    path = os.path.join(os.environ.get("XDG_CACHE_HOME") or os.path.join(HOME, ".cache"),
+                        "eden", "launched.json")
+    data = read_json(path, {}) or {}
+    return {k.upper(): int((v or {}).get("launch_count") or 0) for k, v in data.items()
+            if isinstance(v, dict) and re.fullmatch(r"[0-9A-Fa-f]{16}", k)}
+
+
+def learn_eden_id(game, before):
+    """A Switch game whose files don't say its title id: the one Eden counted
+    one more start of while it played is it, remembered for its mods."""
+    after = eden_launched()
+    grew = [t for t, n in after.items() if n > before.get(t, 0)]
+    if len(grew) != 1 or mod_target_id(game):
+        return None
+    path = os.path.join(STATE_DIR, "mod-ids.json")
+    cache = read_json(path, {})
+    cache[base_id(game["id"])] = grew[0]
+    write_json(path, cache)
+    return grew[0]
 
 
 def mods_supported(game):
@@ -10031,11 +10102,11 @@ def gb_get(path, timeout=30):
 
 def gb_game_id(game):
     """The game's page on GameBanana, by its title (asked once, kept)."""
-    path = os.path.join(STATE_DIR, "gamebanana-games.json")
+    path = os.path.join(STATE_DIR, "gamebanana-pages.json")     # not -games: matched by name only
     known = read_json(path, {})
     if base_id(game["id"]) in known:
         return known[base_id(game["id"])]
-    best = gb_best_match(game["title"])
+    best = gb_best_match(game["title"], game.get("system"))
     gid = best["_idRow"] if best else 0
     if gid:                     # none found is asked again next time
         known[base_id(game["id"])] = gid
@@ -10066,9 +10137,32 @@ def title_score(mine, theirs):
     return (2 * common / len(a) + common / len(b)) / 3
 
 
-def gb_best_match(title):
+# How GameBanana tells one console's game from another's of the same name:
+# "Xenoblade Chronicles (Wii)" is not the Switch or Wii U game.
+GB_CONSOLE = {"switch": ("switch", "nx", "nintendo switch"), "n3ds": ("3ds", "n3ds"),
+              "wiiu": ("wii u", "wiiu"), "wii": ("wii",), "gc": ("gamecube", "gc", "ngc"),
+              "n64": ("n64", "nintendo 64"), "snes": ("snes", "super nintendo", "sfc"),
+              "nes": ("nes", "famicom"), "gba": ("gba", "game boy advance"),
+              "gbc": ("gbc", "game boy color"), "gb": ("gb", "game boy"),
+              "psx": ("ps1", "psx", "playstation", "playstation 1"), "ps2": ("ps2",),
+              "genesis": ("genesis", "mega drive"), "nds": ("ds", "nds")}
+
+
+def gb_console_fit(name, system):
+    """1 for a name that says it is this console's, 0 for another console's,
+    0.5 for one that doesn't say."""
+    tags = {t.strip().lower() for t in re.findall(r"\(([^)]*)\)", name)}
+    known = {t for ts in GB_CONSOLE.values() for t in ts}
+    said = tags & known
+    if not said or not system:
+        return 0.5
+    return 1 if said & set(GB_CONSOLE.get(system, ())) else 0
+
+
+def gb_best_match(title, system=None):
     """GameBanana's game for a title. Its search only matches unbroken runs of
-    words, so runs of the title are asked for and the names found scored."""
+    words, so runs of the title are asked for and the names found scored; a
+    name marked as another console's is never it."""
     import urllib.parse
     words = [w for w in re.findall(r"[^\s:/\-–]+", re.sub(r"\([^)]*\)|\[[^]]*\]", " ",
                                                          title))]
@@ -10081,16 +10175,20 @@ def gb_best_match(title):
             continue
         seen.add(q.lower())
         try:
-            got = gb_get("Util/Game/NameMatch?_sName=" + urllib.parse.quote(q[:60]))
+            got = gb_get("Util/Game/NameMatch?_nPerpage=20&_sName=" +
+                         urllib.parse.quote(q[:60]))
         except (OSError, ValueError) as exc:
             raise OSError(f"GameBanana didn't answer ({exc})") from exc
         for r in (got or {}).get("_aRecords") or []:
             cands[r["_idRow"]] = r
-        if any(title_score(title, r.get("_sName", "")) >= 0.99 for r in cands.values()):
+        if any(title_score(title, r.get("_sName", "")) >= 0.99 and
+               gb_console_fit(r.get("_sName", ""), system) == 1 for r in cands.values()):
             break
-    scored = sorted(((title_score(title, r.get("_sName", "")), r) for r in cands.values()),
-                    key=lambda x: -x[0])
-    return scored[0][1] if scored and scored[0][0] >= 0.7 else None
+    scored = sorted(((title_score(title, r.get("_sName", "")),
+                      gb_console_fit(r.get("_sName", ""), system), r) for r in cands.values()
+                     if gb_console_fit(r.get("_sName", ""), system)),
+                    key=lambda x: (-x[0], -x[1]))
+    return scored[0][2] if scored and scored[0][0] >= 0.7 else None
 
 
 def gb_listing(game, refresh=False):
@@ -10143,28 +10241,36 @@ def gb_files(gb_mod):
 def _unpack_mod(archive, into):
     """Any zip, 7z or rar: bsdtar (never a name outside the folder), else 7z."""
     os.makedirs(into, exist_ok=True)
+
+    def inside():
+        for dirpath, dirs, files in os.walk(into):
+            for n in dirs + files:
+                p = os.path.join(dirpath, n)
+                if os.path.islink(p) or not os.path.realpath(p).startswith(
+                        os.path.realpath(into) + os.sep):
+                    raise OSError("the mod has a link or a file outside its folder")
     if shutil.which("bsdtar"):
         res = subprocess.run(["bsdtar", "-xf", archive, "-C", into, "--no-same-owner"],
                              capture_output=True, text=True)
         if res.returncode == 0:
-            return
+            return inside()
     seven = shutil.which("7z") or shutil.which("7za")
     if seven:
         res = subprocess.run([seven, "x", "-y", f"-o{into}", archive], capture_output=True,
                              text=True)
         if res.returncode == 0:
-            for dirpath, dirs, files in os.walk(into):
-                for n in dirs + files:
-                    p = os.path.join(dirpath, n)
-                    if os.path.islink(p) or not os.path.realpath(p).startswith(
-                            os.path.realpath(into) + os.sep):
-                        raise OSError("the mod has a file outside its folder")
-            return
+            return inside()
     raise OSError("the mod could not be unpacked (it needs bsdtar or 7z)")
 
 
 MOD_DIRS = {"eden": ("romfs", "exefs", "cheats"), "azahar": ("romfs", "exefs")}
 TEXTURE_EXT = (".png", ".dds", ".jpg", ".jpeg")
+DOC_EXT = (".txt", ".md", ".pdf", ".url", ".htm", ".html", ".rtf", ".doc", ".docx",
+           ".nfo")
+# Dolphin loads custom textures by the name it gives them: tex1_64x64_<hash>_5.png
+# (a picture named anything else, like a mod's preview, is not a texture pack).
+DOLPHIN_TEXTURE = re.compile(r"tex1_\d+x\d+_")
+RIIVO_COPY = ".cachy-console-"          # our copy of a Riivolution file, beside it
 
 
 def mod_roots(folder, emu):
@@ -10181,15 +10287,21 @@ def mod_roots(folder, emu):
             if hit:
                 roots.append((os.path.basename(dirpath) if dirpath != folder else "", dirpath))
                 dirs[:] = []
-        elif kind == "pack":
-            if "rules.txt" in files:
-                roots.append((os.path.relpath(dirpath, folder).replace(os.sep, " - ")
-                              if dirpath != folder else "", dirpath))
-                dirs[:] = []
+        elif kind == "pack" and ("rules.txt" in files or any(
+                d.lower() in ("content", "aoc") for d in dirs)):
+            # A graphic pack, or game files to replace (content/, aoc/), which
+            # become one when played (their rules.txt is written then).
+            roots.append((os.path.relpath(dirpath, folder).replace(os.sep, " - ")
+                          if dirpath != folder else "", dirpath))
+            dirs[:] = []
         elif kind == "patch":
             roots += [(os.path.splitext(f)[0], os.path.join(dirpath, f)) for f in sorted(files)
                       if f.lower().endswith(PATCH_EXT)]
-        elif any(f.lower().endswith(TEXTURE_EXT) for f in files):
+        elif kind == "pack" or any(f.lower().endswith(TEXTURE_EXT) and (
+                emu not in ("dolphin", "primehack") or DOLPHIN_TEXTURE.match(f.lower()))
+                for f in files):
+            if kind == "pack":
+                continue
             # The pack's own top folder (often named after the disc id).
             rel = os.path.relpath(dirpath, folder).split(os.sep)
             top = folder if rel == ["."] else os.path.join(folder, rel[0])
@@ -10197,6 +10309,478 @@ def mod_roots(folder, emu):
                 roots.append((os.path.basename(top) if top != folder else "", top))
             dirs[:] = []
     return roots
+
+
+def riivolution_xmls(folder):
+    """A mod's Riivolution patch files (<wiidisc> XML), not our own copies."""
+    out = []
+    for dirpath, dirs, files in os.walk(folder):
+        dirs.sort()
+        for f in sorted(files):
+            if not f.lower().endswith(".xml") or f.startswith(RIIVO_COPY):
+                continue
+            try:
+                with open(os.path.join(dirpath, f), "rb") as fh:
+                    head = fh.read(8192)
+            except OSError:
+                continue
+            if b"<wiidisc" in head:
+                out.append(os.path.join(dirpath, f))
+    return out
+
+
+def takes_riivolution(game, emu):
+    return emu in ("dolphin", "primehack") and game.get("system") == "wii"
+
+
+def mod_loadable(folder, game, emu, cfg=None):
+    """Whether anything in a mod is in a form the emulator loads."""
+    if mod_roots(folder, emu) or (takes_riivolution(game, emu) and riivolution_xmls(folder)):
+        return True
+    if takes_extracted(game, emu):
+        return bool(map_disc_files(mod_rels(folder), disc_files(game, cfg)))
+    return False
+
+
+def riivolution_patch(xml, top, disc):
+    """Dolphin's entry for one Riivolution file: (entry, None) or (None, why).
+    Every option starts on its default (else its first choice). A save
+    redirect is left out of our copy, so the game with mods keeps its save
+    where Cachy Console follows it (its own, apart from the normal one)."""
+    import xml.etree.ElementTree as ET
+    try:
+        tree = ET.parse(xml)
+    except (ET.ParseError, OSError) as exc:
+        return None, f"its Riivolution file can't be read ({exc})"
+    root = tree.getroot()
+    ident = root.find("id")
+    want = (ident.get("game") or "") if ident is not None else ""
+    if want and disc and not disc.upper().startswith(want.upper()):
+        return None, f"it is for another game or region ({want}, this disc is {disc})"
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag == "savegame":
+                parent.remove(child)
+    here = os.path.dirname(xml)
+    externals = [e.get("external") for e in root.iter() if e.tag in ("folder", "file")
+                 and (e.get("external") or "").startswith("/")]
+    cands = []
+    for c in (os.path.dirname(here), here, top):
+        if c not in cands and (c == top or c.startswith(top + os.sep)):
+            cands.append(c)
+
+    def fits(c):
+        return sum(os.path.exists(os.path.join(c, x.lstrip("/"))) for x in externals)
+    sd = max(cands, key=fits)
+    options = []
+    for sec in root.iter("section"):
+        for opt in sec.iter("option"):
+            n = len(opt.findall("choice"))
+            if not n:
+                continue
+            try:
+                choice = int(opt.get("default")) if opt.get("default") is not None else 1
+            except ValueError:
+                choice = 1
+            entry = {"section-name": sec.get("name") or "", "choice": choice
+                     if 0 <= choice <= n else 1}
+            if opt.get("id"):
+                entry["option-id"] = opt.get("id")
+            else:
+                entry["option-name"] = opt.get("name") or ""
+            options.append(entry)
+    copy = os.path.join(here, RIIVO_COPY + os.path.basename(xml))
+    tree.write(copy, encoding="utf-8", xml_declaration=True)
+    return {"xml": copy, "root": sd, "options": options}, None
+
+
+def mod_launch(game, emu, cfg=None):
+    """What the emulator is started with for a game with mods: Dolphin's mod
+    descriptor when Riivolution patches are on, else None (the game itself)."""
+    target = emu_mod_dir(game, emu, cfg)
+    if not target:
+        return None
+    placed = read_json(placed_manifest(game, emu, target), {}) or {}
+    for key in ("descriptor", "play_copy"):
+        path = placed.get(key)
+        if path and os.path.isfile(path):
+            return path
+    return None
+
+
+def cemu_title_ids(game, cfg=None):
+    """The game's Wii U title ids: from Cemu's own list of the games it has
+    seen (by the file's name), then from the community graphic packs made for
+    it (every region), both read from this PC only."""
+    import xml.etree.ElementTree as ET
+    ids = []
+    names = {os.path.basename(game.get("launch") or "")}
+    # A game kept as a folder (code/, content/, meta/): Cemu lists the folder.
+    for part in re.split(r"[\\/]", os.path.join(game.get("rel") or "", game.get("launch") or "")):
+        if part and part.lower() not in ("code", "content", "meta", "aoc"):
+            names.add(part)
+    if is_installed(plain_game(game), cfg=cfg):
+        names.add(os.path.basename(local_launch(plain_game(game), cfg)))
+    for base in (ctl.data_dir("cemu"), ctl.conf_dir("cemu")):
+        try:
+            tree = ET.parse(os.path.join(base, "title_list_cache.xml"))
+        except (ET.ParseError, OSError):
+            continue
+        for t in tree.getroot().iter("title"):
+            if os.path.basename(t.findtext("path") or "") in names and t.get("titleId"):
+                ids.append(t.get("titleId").upper())
+    index = read_json(os.path.join(STATE_DIR, "graphicpacks", "index.json"), {}) or {}
+    for p in index.get("packs") or []:
+        if title_score(game["title"], p.get("game", "")) < 0.99:
+            continue
+        info = parse_rules(os.path.join(index.get("dir", ""), p["rel"], "rules.txt")) or {}
+        for t in re.split(r"[,\s]+", info.get("titleids", "")):
+            if re.fullmatch(r"[0-9A-Fa-f]{16}", t) and t.upper() not in ids:
+                ids.append(t.upper())
+    return ids
+
+
+def cemu_rules(game, name, ids):
+    path = re.sub(r'["/]', " ", game["title"]).strip()
+    return ("[Definition]\n"
+            f"titleIds = {','.join(ids)}\n"
+            f"name = {name}\n"
+            f'path = "{path}/Mods/{re.sub(chr(34), chr(39), name)}"\n'
+            "description = Added by Cachy Console; on only for the game with mods.\n"
+            "version = 6\n")
+
+
+def patch_source_crc(path):
+    """The CRC32 of the ROM a .bps or .ups patch was made for, or None."""
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(4)
+            fh.seek(-12, os.SEEK_END)
+            tail = fh.read(12)
+    except OSError:
+        return None
+    if head not in (b"BPS1", b"UPS1") or len(tail) != 12:
+        return None
+    return f"{int.from_bytes(tail[:4], 'little'):08x}"
+
+
+def rom_crcs(path):
+    """The ROM's CRC32, and without a copier's 512-byte header if it has one."""
+    import zlib
+    try:
+        with open(path, "rb") as fh:
+            data = fh.read(ROM_ID_MAX + 1)
+    except OSError:
+        return set()
+    if len(data) > ROM_ID_MAX:
+        return set()
+    out = {f"{zlib.crc32(data) & 0xFFFFFFFF:08x}"}
+    if len(data) % 1024 == 512:
+        out.add(f"{zlib.crc32(data[512:]) & 0xFFFFFFFF:08x}")
+    return out
+
+
+def patch_fits(game, patch, cfg=None):
+    """None when the patch can be used on this game's ROM, else why not. A
+    .bps/.ups says which ROM it was made for; an .ips can't be told."""
+    want = patch_source_crc(patch)
+    if not want:
+        return None
+    rom = game_path(plain_game(game), cfg)
+    if rom.lower().endswith((".zip", ".7z")):
+        return None
+    have = rom_crcs(rom)
+    if have and want not in have:
+        return ("it was made for a different version of the game (another region, "
+                "revision or dump) than the one on your NAS")
+    return None
+
+
+def gb_file_paths(file_id):
+    """What's in a GameBanana download, listed by GameBanana, without fetching it."""
+    import urllib.request
+    req = urllib.request.Request(f"{GAMEBANANA}/apiv11/File/{file_id}/RawFileList",
+                                 headers={"User-Agent": NAME})
+    with urllib.request.urlopen(req, timeout=30) as resp:
+        text = resp.read(4 << 20).decode("utf-8", "replace")
+    return [x.strip() for x in text.splitlines() if x.strip()]
+
+
+def listing_loadable(paths, game, emu):
+    """Whether a download whose files are named so holds something the
+    emulator loads (an archive inside it isn't looked into, as when added)."""
+    kind = EMU_MOD_KIND.get(emu)
+    if takes_riivolution(game, emu) and any(p.lower().endswith(".xml") for p in paths):
+        return True             # read when it's added: the patch file says which game
+    if takes_extracted(game, emu) and not any(
+            DOLPHIN_TEXTURE.match(os.path.basename(p).lower()) for p in paths):
+        try:
+            disc = disc_files(game)
+        except OSError:
+            return True             # looked at once it's downloaded instead
+        return bool(map_disc_files([p for p in paths if not p.endswith("/")], disc))
+    if kind == "patch":
+        return any(p.lower().endswith(PATCH_EXT) for p in paths)
+    if len(paths) > 20000:
+        return True
+    work = tempfile.mkdtemp(prefix="listing-")
+    try:
+        for p in paths:
+            p = p.replace("\\", "/")
+            rel = os.path.normpath(p).lstrip("/")
+            if not rel or rel == "." or rel.startswith(".."):
+                continue
+            if p.endswith("/"):                 # a folder entry, as zips list them
+                os.makedirs(os.path.join(work, rel), exist_ok=True)
+                continue
+            full = os.path.join(work, rel)
+            try:
+                os.makedirs(os.path.dirname(full), exist_ok=True)
+                open(full, "a").close()
+            except OSError:
+                pass
+        return bool(mod_roots(work, emu))
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+GB_UNUSABLE = os.path.join(STATE_DIR, "gamebanana", "unusable.json")
+
+
+def why_unusable(game, emu):
+    name = EMU_NAMES.get(emu, emu)
+    if takes_extracted(game, emu):
+        return ("none of its files are ones the game has, or go beside them, so where they "
+                "go isn't known")
+    if emu in ("dolphin", "primehack"):
+        what = ("texture packs (tex1_… pictures) and Riivolution patches"
+                if game.get("system") == "wii" else "texture packs (tex1_… pictures)")
+        return (f"it replaces the game's own files, which {name} can't do without changing "
+                f"the game; {name} loads {what}")
+    if emu == "cemu":
+        return ("it isn't a graphic pack or a content/ folder, so where its files go isn't "
+                "known")
+    if emu == "retroarch":
+        return "it has no .ips, .bps or .ups patch"
+    return f"nothing in it is in the form {name} loads"
+
+
+def note_unusable(gb_mod, why, updated=0):
+    data = read_json(GB_UNUSABLE, {}) or {}
+    data[str(gb_mod)] = {"why": why, "updated": int(updated or 0)}
+    write_json(GB_UNUSABLE, data)
+
+
+def unusable_why(gb_mod, updated=0):
+    """Why a GameBanana mod can't be used, while it is the same as when looked at."""
+    entry = (read_json(GB_UNUSABLE, {}) or {}).get(str(gb_mod))
+    if isinstance(entry, dict) and int(updated or 0) <= entry.get("updated", 0):
+        return entry.get("why")
+    return None
+
+
+# -- GameCube mods that replace the game's own files: played from a copy of
+# the disc's files (Dolphin boots an extracted disc from its sys/main.dol).
+# The copy is made once and never changed; each game with mods is a fresh
+# folder of links to it with the mods' files linked over, gone afterwards.
+
+DOLPHIN_FLATPAK = "org.DolphinEmu.dolphin-emu"
+
+
+def takes_extracted(game, emu):
+    return emu in ("dolphin",) and game.get("system") == "gc"
+
+
+def dolphin_tool():
+    """How dolphin-tool is run here, or None."""
+    env = os.environ.get("CACHY_DOLPHIN_TOOL")
+    if env is not None:
+        return shlex.split(env) or None
+    if shutil.which("dolphin-tool"):
+        return ["dolphin-tool"]
+    if shutil.which("flatpak") and os.path.isdir(os.path.join(
+            HOME, ".local", "share", "flatpak", "app", DOLPHIN_FLATPAK)) or \
+            os.path.isdir(os.path.join("/var/lib/flatpak/app", DOLPHIN_FLATPAK)):
+        return ["flatpak", "run", "--command=dolphin-tool", DOLPHIN_FLATPAK]
+    return None
+
+
+def disc_source(game, cfg=None):
+    """The disc image a GameCube game's files are read from (one disc only)."""
+    plain = plain_game(game)
+    if len(plain.get("files") or []) > 1 or plain.get("launch", "").lower().endswith(".m3u"):
+        raise OSError("mods that replace the game's files work for one-disc games only")
+    return game_path(plain, cfg)
+
+
+def disc_files(game, cfg=None):
+    """Every file on the disc, as the extracted copy has it ("files/…" and
+    "sys/…"), listed by dolphin-tool without extracting (kept per file)."""
+    src = disc_source(game, cfg)
+    path = os.path.join(STATE_DIR, "disc-files", safe_name(base_id(game["id"])) + ".json")
+    try:
+        key = f"{os.path.basename(src)}:{os.path.getsize(src)}"
+    except OSError as exc:
+        raise OSError(f"the game's disc can't be read ({exc})") from exc
+    data = read_json(path, {}) or {}
+    if data.get("key") == key and data.get("files"):
+        return data["files"]
+    tool = dolphin_tool()
+    if not tool:
+        raise OSError("Dolphin's dolphin-tool isn't here, so the game's files can't be read")
+    try:
+        out = subprocess.run(tool + ["extract", "-i", src, "-l"], capture_output=True,
+                             text=True, timeout=300)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OSError(f"dolphin-tool couldn't read the disc ({exc})") from exc
+    names = [x.strip() for x in out.stdout.splitlines() if x.strip() and
+             not x.strip().endswith("/")]
+    if out.returncode != 0 or not names:
+        raise OSError("dolphin-tool couldn't read the disc's files")
+    files = sorted({"files/" + n.lstrip("/") for n in names} |
+                   {"sys/" + n for n in ("main.dol", "boot.bin", "bi2.bin", "apploader.img",
+                                         "fst.bin")})
+    write_json(path, {"key": key, "files": files})
+    return files
+
+
+def map_disc_files(rels, disc):
+    """{mod file: disc path} for a mod's files (paths relative to the mod):
+    the folder in the mod whose files line up with the disc's the most is
+    its root; a file the disc doesn't have goes in only beside ones it has,
+    and a lone file goes where the only disc file of its name is."""
+    lower = {d.lower(): d for d in disc}
+    dirs = {os.path.dirname(d).lower() for d in disc}
+    rels = [r.replace("\\", "/") for r in rels if not os.path.basename(r).startswith(".")]
+    roots = {""}
+    for r in rels:
+        parts = r.split("/")[:-1]
+        for i in range(1, len(parts) + 1):
+            roots.add("/".join(parts[:i]))
+
+    def under(root):
+        out = {}
+        for r in rels:
+            if root and not r.startswith(root + "/"):
+                continue
+            rel = r[len(root) + 1:] if root else r
+            for cand in ("files/" + rel, rel):
+                if cand.lower() in lower:
+                    out[r] = lower[cand.lower()]
+                    break
+        return out
+    best, root = {}, ""
+    for rt in sorted(roots, key=lambda x: (x.count("/"), x)):
+        got = {r: d for r, d in under(rt).items() if not d.lower().endswith(BANNER)}
+        if len(got) > len(best):
+            best, root = got, rt
+    if best:
+        for r in rels:
+            if r in best or (root and not r.startswith(root + "/")):
+                continue
+            rel = r[len(root) + 1:] if root else r
+            if rel.lower().endswith(DOC_EXT + TEXTURE_EXT):
+                continue
+            for cand in ("files/" + rel, rel):
+                if os.path.dirname(cand).lower() in dirs and cand.startswith(("files/",
+                                                                              "sys/")):
+                    best[r] = cand
+                    break
+        return best
+    names = collections.Counter(os.path.basename(d).lower() for d in disc)
+    for r in rels:
+        b = os.path.basename(r).lower()
+        if names.get(b) == 1 and not b.endswith(DOC_EXT + (BANNER,)):
+            best[r] = next(d for d in disc if os.path.basename(d).lower() == b)
+    return best
+
+
+BANNER = "opening.bnr"       # the game's picture in menus: a mod's, not what it changes
+
+
+def mod_rels(folder):
+    return [os.path.relpath(os.path.join(d, f), folder).replace(os.sep, "/")
+            for d, _dirs, fs in os.walk(folder) for f in fs
+            if not f.startswith(".cachy-console")]
+
+
+def extracted_home(game, cfg=None):
+    return os.path.join(cache_root(cfg), ".modded", safe_name(base_id(game["id"])))
+
+
+def extracted_copy(game, cfg=None, log=say):
+    """The disc's files, extracted once (the clean copy, never changed)."""
+    home = extracted_home(game, cfg)
+    clean = os.path.join(home, "clean")
+    src = disc_source(game, cfg)
+    stamp = f"{os.path.basename(src)}:{os.path.getsize(src)}"
+    try:
+        with open(os.path.join(home, "clean.stamp")) as fh:
+            if fh.read().strip() == stamp and os.path.isfile(
+                    os.path.join(clean, "sys", "main.dol")):
+                return clean
+    except OSError:
+        pass
+    tool = dolphin_tool()
+    if not tool:
+        raise OSError("Dolphin's dolphin-tool isn't here, so the game's files can't be copied")
+    os.makedirs(home, exist_ok=True)
+    need = os.path.getsize(src) * 2 if src.lower().endswith((".rvz", ".ciso", ".gcz")) \
+        else os.path.getsize(src)
+    if shutil.disk_usage(home).free < need + (1 << 30):
+        raise OSError(f"there isn't room for a copy of the game's files ({human(need)} "
+                      "needed)")
+    log("Copying the game's files for mods (only this once)…")
+    part = clean + ".part"
+    shutil.rmtree(part, ignore_errors=True)
+    shutil.rmtree(clean, ignore_errors=True)
+    try:
+        out = subprocess.run(tool + ["extract", "-i", src, "-o", part, "-q"],
+                             capture_output=True, text=True, timeout=1800)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        shutil.rmtree(part, ignore_errors=True)
+        raise OSError(f"dolphin-tool couldn't copy the game's files ({exc})") from exc
+    if out.returncode != 0 or not os.path.isfile(os.path.join(part, "sys", "main.dol")):
+        shutil.rmtree(part, ignore_errors=True)
+        raise OSError("dolphin-tool couldn't copy the game's files" +
+                      (f" ({out.stderr.strip()[-200:]})" if out.stderr.strip() else ""))
+    os.replace(part, clean)
+    with open(os.path.join(home, "clean.stamp"), "w") as fh:
+        fh.write(stamp + "\n")
+    return clean
+
+
+def build_play_copy(game, files, cfg=None, log=say):
+    """A fresh folder of links to the clean copy with the mods' files over
+    theirs: {disc path: mod file} -> its sys/main.dol."""
+    clean = extracted_copy(game, cfg, log)
+    play = os.path.join(extracted_home(game, cfg), "play")
+    shutil.rmtree(play, ignore_errors=True)
+    for dirpath, _dirs, names in os.walk(clean):
+        rel = os.path.relpath(dirpath, clean)
+        os.makedirs(os.path.join(play, rel), exist_ok=True)
+        for n in names:
+            a, b = os.path.join(dirpath, n), os.path.join(play, rel, n)
+            try:
+                os.link(a, b)
+            except OSError:
+                shutil.copy2(a, b)
+    for disc, src in files.items():
+        dest = os.path.join(play, disc)
+        if not os.path.realpath(dest).startswith(os.path.realpath(play) + os.sep):
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        if os.path.lexists(dest):
+            os.unlink(dest)             # the link only: the clean copy stays as it was
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copy2(src, dest)
+    return os.path.join(play, "sys", "main.dol")
+
+
+def remove_extracted(game, cfg=None):
+    shutil.rmtree(extracted_home(game, cfg), ignore_errors=True)
 
 
 def read_disc_file(path, name):
@@ -10489,9 +11073,12 @@ def add_game_mod(game, gb_mod, file_id=None, cfg=None, log=say, switch_on=True):
                             else None)
     try:
         _unpack_mod(part, work)
-        if not mod_roots(work, emu):
-            raise OSError(f"it isn't a mod {EMU_NAMES.get(emu, emu)} can load (nothing in it "
-                          "is in the form the emulator reads)")
+        if not mod_loadable(work, game, emu, cfg):
+            raise OSError(f"it can't be used: {why_unusable(game, emu)}")
+        if EMU_MOD_KIND.get(emu) == "patch":
+            bad = [patch_fits(game, r[1], cfg) for r in mod_roots(work, emu)]
+            if bad and all(bad):
+                raise OSError(bad[0])
     except OSError:
         shutil.rmtree(work, ignore_errors=True)
         _unlink_quiet(part)
@@ -10541,17 +11128,53 @@ def _unlink_quiet(path):
 
 
 def game_mod_files(game, gb_mod):
-    """The files a mod offers (some have one per game version or option)."""
+    """The files a mod offers (some have one per game version or option) that
+    the game's emulator can load, looked at before any is downloaded."""
     meta, files = gb_files(gb_mod)
+    emu = MOD_SYSTEMS[game["system"]][0]
+    usable = []
+    for f in files:
+        try:
+            ok = listing_loadable(gb_file_paths(f["_idRow"]), game, emu)
+        except (OSError, ValueError):
+            ok = True               # looked at once it's downloaded instead
+        if ok:
+            usable.append(f)
+    if files and not usable:
+        why = why_unusable(game, emu)
+        note_unusable(gb_mod, why, meta.get("_tsDateUpdated") or meta.get("_tsDateAdded"))
+        raise OSError(f"It can't be used: {why}. Nothing was downloaded.")
     return [{"id": f["_idRow"], "file": f.get("_sFile", ""),
              "size": int(f.get("_nFilesize") or 0),
              "description": f.get("_sDescription") or "",
-             "added": int(f.get("_tsDateAdded") or 0)} for f in files]
+             "added": int(f.get("_tsDateAdded") or 0)} for f in usable]
+
+
+def merge_by_hand(here, nas):
+    """The "added by hand" files on this PC and the NAS made the same by adding
+    what each lacks: they are someone's own, so nothing is replaced or deleted."""
+    for a, b in ((nas, here), (here, nas)):
+        if not a or not b or not os.path.isdir(a):
+            continue
+        try:
+            for dirpath, _dirs, files in os.walk(a):
+                for f in files:
+                    rel = os.path.relpath(os.path.join(dirpath, f), a)
+                    if f.startswith(".cachy-console") or os.path.exists(os.path.join(b, rel)):
+                        continue
+                    os.makedirs(os.path.dirname(os.path.join(b, rel)), exist_ok=True)
+                    shutil.copy2(os.path.join(a, rel), os.path.join(b, rel))
+        except OSError:
+            pass                            # the NAS away: tried again next time
+    return here if os.path.isdir(here) else None
 
 
 def local_game_mod(game, mod, cfg=None):
     """This PC's unpacked copy of a mod, from the NAS's file when it changed."""
     dest = os.path.join(game_mods_local(game), mod["id"])
+    if mod["id"] == "added-by-hand":
+        nas = game_mods_nas(game, cfg)
+        return merge_by_hand(dest, nas and os.path.join(nas, "added-by-hand"))
     try:
         with open(os.path.join(dest, ".cachy-console-version")) as fh:
             if fh.read().strip() == str(mod.get("file_id") or mod.get("stamp", "")):
@@ -10625,9 +11248,10 @@ def set_game_mod(game, mid, on=None, remove=False, cfg=None):
         nas = game_mods_nas(game, cfg)
         if nas and mod.get("source") != "own":
             shutil.rmtree(os.path.join(nas, mid), ignore_errors=True)
-        shutil.rmtree(os.path.join(game_mods_local(game), mid), ignore_errors=True)
-        if mod.get("source") == "own":          # the person's own file stays
+        if mod.get("source") == "own":          # the person's own: kept, only off
             data[mid] = {**mod, "on": False}
+        else:
+            shutil.rmtree(os.path.join(game_mods_local(game), mid), ignore_errors=True)
     else:
         data[mid]["on"] = bool(on)
         if on:
@@ -10888,6 +11512,13 @@ def clear_game_mods(game, emu, cfg=None):
             _write_text(path, text)
     if kind == "pack":
         cemu_switch_off()
+    if placed.get("descriptor"):
+        _unlink_quiet(placed["descriptor"])
+    if placed.get("play_copy"):
+        play = os.path.dirname(os.path.dirname(placed["play_copy"]))
+        if os.path.basename(play) == "play" and \
+                os.path.realpath(play).startswith(os.path.realpath(cache_root(cfg)) + os.sep):
+            shutil.rmtree(play, ignore_errors=True)
     _unlink_quiet(manifest)
     if kind == "patch":
         loose = [n for n in patch_names(game, cfg) if os.path.isfile(os.path.join(target, n))]
@@ -10907,17 +11538,20 @@ def clear_game_mods(game, emu, cfg=None):
         dest = os.path.join(game_mods_local(game), "added-by-hand")
         for rel in loose:
             os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
-            shutil.move(os.path.join(target, rel), os.path.join(dest, rel))
+            to = rel
+            nas_hand = game_mods_nas(game, cfg)
+            if os.path.exists(os.path.join(dest, rel)) or (nas_hand and os.path.exists(
+                    os.path.join(nas_hand, "added-by-hand", rel))):     # both kept
+                stem, ext = os.path.splitext(rel)
+                to = f"{stem}-{time.strftime('%Y%m%d-%H%M%S')}{ext}"
+            shutil.move(os.path.join(target, rel), os.path.join(dest, to))
         rec = {"id": "added-by-hand", "name": "Added by hand", "owner": "", "version": "",
                "source": "own", "deps": [], "on": False, "stamp": "here",
                "added": int(time.time())}
         nas = game_mods_nas(game, cfg)
         if nas:
-            try:
-                shutil.copytree(dest, os.path.join(nas, "added-by-hand"), dirs_exist_ok=True)
-                rec["nas"] = "added-by-hand"
-            except OSError:
-                pass
+            merge_by_hand(dest, os.path.join(nas, "added-by-hand"))
+            rec["nas"] = "added-by-hand"
         data = game_mod_list(game, cfg)
         data.setdefault("added-by-hand", rec)
         write_game_mod_list(game, data, cfg)
@@ -10928,7 +11562,7 @@ def clear_game_mods(game, emu, cfg=None):
                         os.rmdir(dirpath)
                     except OSError:
                         pass
-    if kind == "textures" and emu in ("duckstation", "pcsx2"):
+    if kind == "textures":
         try:        # an empty replacements folder would hide an older pack's layout
             os.rmdir(target)
         except OSError:
@@ -10940,12 +11574,16 @@ def place_game_mods(game, emu, cfg=None, log=say):
     cfg = cfg or config()
     target = emu_mod_dir(game, emu, cfg)
     if not target:
+        if emu == "eden":
+            raise OSError("the game's title id isn't in its file name or readable from it; "
+                          "play it once without mods and Eden tells us")
         raise OSError("the game's id couldn't be read, so its mod folder isn't known")
     kind = EMU_MOD_KIND.get(emu)
     clear_game_mods(game, emu, cfg)
     data = own_game_mods(game, cfg)
     on = [m for m in sorted(data.values(), key=lambda m: m.get("added", 0)) if m.get("on")]
-    plan, names, packs = [], [], []
+    plan, names, packs, riivo, rules, gcfiles = [], [], [], [], [], {}
+    disc = disc_id(plain_game(game), cfg) if takes_riivolution(game, emu) else ""
     for mod in on:
         src = local_game_mod(game, mod, cfg)
         if not src:
@@ -10953,12 +11591,47 @@ def place_game_mods(game, emu, cfg=None, log=say):
             continue
         roots = mod_roots(src, emu) if mod["id"] != "added-by-hand" or \
             kind in ("patch", "pack") else [("", src)]
+        had = len(riivo)
+        if takes_riivolution(game, emu):
+            for xml in riivolution_xmls(src):
+                entry, why = riivolution_patch(xml, src, disc)
+                if entry:
+                    riivo.append(entry)
+                else:
+                    log(f"{mod['name']}: {why}; left out")
+            if not roots and len(riivo) == had:
+                continue
+        others = [r for r in mod_rels(src) if not r.lower().endswith(DOC_EXT) and not
+                  DOLPHIN_TEXTURE.match(os.path.basename(r).lower())] \
+            if takes_extracted(game, emu) and mod["id"] != "added-by-hand" else []
+        if others:
+            try:
+                mapped = map_disc_files(mod_rels(src), disc_files(game, cfg))
+            except OSError as exc:
+                if not roots:
+                    raise OSError(f"{mod['name']}: {exc}") from exc
+                log(f"{mod['name']}: only its textures this time ({exc})")
+                mapped = {}
+            for rel, disc in mapped.items():
+                if disc in gcfiles:
+                    log(f"two mods have {disc}; the first one's is used")
+                else:
+                    gcfiles[disc] = os.path.join(src, rel)
+            if mapped:
+                # its pictures that aren't Dolphin textures were game files
+                roots = [r for r in roots if any(
+                    DOLPHIN_TEXTURE.match(f.lower()) for _d, _s, fs in os.walk(r[1])
+                    for f in fs)]
+                if not roots:
+                    names.append(mod["name"])
+                    continue
         if kind == "patch":
             if plan or not roots:
                 log(f"{mod['name']}: a game takes one patch; left out")
                 continue
             stem = os.path.splitext(os.path.basename(plain_game(game)["launch"]))[0]
-            path = roots[0][1]
+            path = next((r for _n, r in roots if patch_fits(game, r, cfg) is None),
+                        roots[0][1])
             plan.append((path, stem + os.path.splitext(path)[1].lower()))
             names.append(mod["name"])
             continue
@@ -10968,6 +11641,8 @@ def place_game_mods(game, emu, cfg=None, log=say):
             if kind == "pack":
                 packs.append((f"{CEMU_OURS}{mod_target_id(game, cfg)}/{sub}/rules.txt",
                               mod.get("preset")))
+                if not os.path.isfile(os.path.join(root, "rules.txt")):
+                    rules.append((sub, mod["name"]))
             for dirpath, _dirs, files in os.walk(root):
                 for f in files:
                     if f == ".cachy-console-version":
@@ -10976,7 +11651,25 @@ def place_game_mods(game, emu, cfg=None, log=say):
                     rel = os.path.relpath(full, root)
                     plan.append((full, os.path.join(sub, rel) if sub else rel))
         names.append(mod["name"])
-    manifest = {"placed": [d for _s, d in plan], "settings": []}
+    kept, taken = [], set()
+    for src, rel in plan:
+        if rel in taken or os.path.lexists(os.path.join(target, rel)):
+            log(f"two mods have {rel}; the first one's is used")
+            continue
+        taken.add(rel)
+        kept.append((src, rel))
+    plan = kept
+    ids = cemu_title_ids(game, cfg) if rules else []
+    if rules and not ids:
+        raise OSError("Cemu hasn't seen this game yet, so its title id isn't known: play it "
+                      "once without mods, then with")
+    manifest = {"placed": [d for _s, d in plan] + [os.path.join(sub, "rules.txt")
+                                                     for sub, _n in rules], "settings": []}
+    if riivo:
+        manifest["descriptor"] = os.path.join(STATE_DIR, "riivolution",
+                                              safe_name(base_id(game["id"])) + ".json")
+    if gcfiles:
+        manifest["play_copy"] = build_play_copy(game, gcfiles, cfg, log)
     if kind == "textures" and plan:
         for path, section, key in texture_switches(game, emu):
             text = _read_text(path)
@@ -10988,14 +11681,20 @@ def place_game_mods(game, emu, cfg=None, log=say):
     write_json(mpath, manifest)
     for src, rel in plan:
         dest = os.path.join(target, rel)
-        if os.path.lexists(dest):
-            log(f"two mods have {rel}; the first one's is used")
-            continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         try:
             os.link(src, dest)
         except OSError:
             shutil.copy2(src, dest)
+    for sub, name in rules:
+        _write_text(os.path.join(target, sub, "rules.txt"), cemu_rules(game, name, ids))
+    if riivo:
+        os.makedirs(os.path.dirname(manifest["descriptor"]), exist_ok=True)
+        write_json(manifest["descriptor"], {
+            "type": "dolphin-game-mod-descriptor", "version": 1,
+            "base-file": os.path.abspath(local_launch(plain_game(game), cfg)),
+            "display-name": game["title"] + " (with mods)",
+            "riivolution": {"patches": riivo}})
     for path, section, key, _old, _existed in manifest["settings"]:
         _write_text(path, ini_put(_read_text(path) or "", section, key,
                                   "True" if emu in ("dolphin", "primehack") else "true"))
@@ -11006,24 +11705,39 @@ def place_game_mods(game, emu, cfg=None, log=say):
 
 def leave_other(game, emu, roots, cfg=None, log=say):
     """Before one of a game's two saves (with mods, without) goes in the
-    emulator's folders: the other is on the NAS, and its files here are
-    stashed. Raises OSError when it can't reach the NAS, so neither is lost."""
+    emulator's folders: the other one's files here -- every file it has ever
+    had, on this PC or on the NAS -- go to the NAS first (a game a crash ended
+    included; an unchanged save isn't written), then into a stash. Raises
+    OSError when the NAS can't be reached, so the game isn't started and
+    neither save is lost or mixed with the other."""
     other = plain_game(game) if game.get("modded") else modded_game(game)
     state = load_state()
     rec = state["games"].get(other["id"]) or {}
-    if not rec.get("owner") or not rec.get("files"):
-        return
-    if rec.get("pending"):
-        push_saves(other, rec["owner"], rec.get("emulator", emu), roots,
-                   rec.get("files", []), cfg, log)
+    if not rec.get("owner") and (state["games"].get(game["id"]) or {}).get("owner"):
+        return                  # this one's save is what is here (both use the same files)
     keys = set(rec.get("files", [])) | set(rec.get("known", []))
-    where = stash(keys, roots, f"{other['stem']}-{rec['owner']}")
+    if reachable(saves_root(cfg)):
+        keys |= all_known_files(other, emu, state, cfg)
+    here = sorted(k for k in keys if key_path(k, roots) and os.path.isfile(key_path(k, roots)))
+    if not here:
+        if rec.get("owner"):
+            state = load_state()
+            state["games"].setdefault(other["id"], {}).update(owner=None, files=[])
+            save_state(state)
+        return
+    if not reachable(saves_root(cfg)):
+        raise OSError("the NAS can't be reached")
+    owner = rec.get("owner")
+    if owner:
+        push_saves(other, owner, rec.get("emulator", emu), roots, here, cfg, log)
+    where = stash(here, roots, f"{other['stem']}-{owner or 'unknown'}")
     if where:
         log(f"{'The game without mods' if game.get('modded') else 'The modded game'}'s save "
-            f"is on the NAS (and kept in {where}).")
+            + ("is on the NAS (and kept in " if owner else "is kept in ") + f"{where}).")
     state = load_state()
     r = state["games"].setdefault(other["id"], {})
-    r.update(owner=None, files=[])
+    r.update(owner=None, files=[], pending=False)
+    r["known"] = sorted(set(r.get("known", [])) | set(here))
     save_state(state)
 
 
@@ -11200,7 +11914,9 @@ class GameModSource:
             have = game_mod_list(self.game)
         except (OSError, ValueError):
             have = {}
-        return [{**m, "added": m["id"] in have} for m in found]
+        return [{**m, "added": m["id"] in have,
+                 "unusable": unusable_why(m["gb"], m.get("updated")) if m.get("gb") else None}
+                for m in found]
 
     def files(self, m):
         if m.get("pack"):
@@ -14043,6 +14759,13 @@ def ui_classes():
                     human(m["size"]) if m.get("size") else "",
                     f"needs {len(m['deps'])} more" if m.get("deps") else "",
                     re.sub(r"\s+", " ", m.get("description") or "")[:60]) if x)
+                if m.get("unusable") and not m.get("added"):
+                    self.card_tile(m["name"], facts, "Can't use", "own",
+                                   lambda m=m: self.message(
+                                       f"{m['name']} can't be used",
+                                       f"It can't be used: {m['unusable']}.", 1, again),
+                                   "ports", dim=True)
+                    continue
                 self.card_tile(m["name"], facts, "Added" if m.get("added") else "Add",
                                "own" if m.get("added") else "go",
                                (lambda: None) if m.get("added") else
