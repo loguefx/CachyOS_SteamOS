@@ -4098,6 +4098,17 @@ def test_mods_each_console():
         check("and the Switch game named like the Wii one is never given the Wii page",
               (g.gb_best_match("Xenoblade Chronicles", "switch") or {}).get("_idRow") != 11610,
               True)
+        pages["Super Mario Galaxy"] = [{"_idRow": 5950, "_sName": "Super Mario Galaxy"},
+                                       {"_idRow": 24083,
+                                        "_sName": "Super Mario Galaxy 1+2 Switch"}]
+        check("the Switch release: the page named for the Switch, even as 1+2",
+              g.gb_best_match("Super Mario Galaxy", "switch")["_idRow"], 24083)
+        check("the Wii game keeps its own page",
+              g.gb_best_match("Super Mario Galaxy", "wii")["_idRow"], 5950)
+        pages["Mario Kart 8"] = [{"_idRow": 1, "_sName": "Mario Kart 8 Wii U"},
+                                 {"_idRow": 2, "_sName": "Mario Kart 8"}]
+        check("a Wii game is never given a page named for the Wii U",
+              (g.gb_best_match("Mario Kart 8", "wii") or {}).get("_idRow") != 1, True)
         check("every match asked for, not GameBanana's first five",
               all("_nPerpage=20" in a for a in asked), True)
     finally:

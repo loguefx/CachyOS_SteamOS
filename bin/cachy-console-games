@@ -10159,6 +10159,17 @@ def gb_console_fit(name, system):
     return 1 if said & set(GB_CONSOLE.get(system, ())) else 0
 
 
+def gb_names_console(name, title, system):
+    """A name that says it is this console's release and has every word of the
+    title ("Super Mario Galaxy 1+2 Switch" for the Switch's Super Mario Galaxy)."""
+    words = title_words(name)
+    text = " " + " ".join(words) + " "
+    ours = [t for t in GB_CONSOLE.get(system or "", ()) if f" {t} " in text]
+    if not ours or (system == "wii" and " wii u " in text):
+        return False
+    return set(title_words(title)) <= set(words)
+
+
 def gb_best_match(title, system=None):
     """GameBanana's game for a title. Its search only matches unbroken runs of
     words, so runs of the title are asked for and the names found scored; a
@@ -10184,9 +10195,11 @@ def gb_best_match(title, system=None):
         if any(title_score(title, r.get("_sName", "")) >= 0.99 and
                gb_console_fit(r.get("_sName", ""), system) == 1 for r in cands.values()):
             break
-    scored = sorted(((title_score(title, r.get("_sName", "")),
-                      gb_console_fit(r.get("_sName", ""), system), r) for r in cands.values()
-                     if gb_console_fit(r.get("_sName", ""), system)),
+    scored = sorted(((1.0 if gb_names_console(r.get("_sName", ""), title, system)
+                      else title_score(title, r.get("_sName", "")),
+                      2 if gb_names_console(r.get("_sName", ""), title, system)
+                      else gb_console_fit(r.get("_sName", ""), system), r)
+                     for r in cands.values() if gb_console_fit(r.get("_sName", ""), system)),
                     key=lambda x: (-x[0], -x[1]))
     return scored[0][2] if scored and scored[0][0] >= 0.7 else None
 
