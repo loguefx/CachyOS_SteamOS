@@ -26,6 +26,7 @@ EXP = os.path.join(REPO, "bin", "cachy-console-expansions")
 DECOMPS = os.path.join(REPO, "expansions", "decomps", "cachy-console-decomps")
 ROOT = tempfile.mkdtemp(prefix="cachy-expansions-test-")
 FAILURES = []
+os.environ["CACHY_DOLPHIN_TOOL"] = ""      # never the real Dolphin
 
 
 def check(label, got, want):
@@ -384,8 +385,8 @@ def test_port_wrong_version():
 
     with open(os.path.join(work, "x.rvz"), "wb") as fh:
         fh.write(b"RVZ\x01" + b"\0" * 64)
-    check("a compressed disc: said so", d.header_version(os.path.join(work, "x.rvz")),
-          "a compressed disc image (RVZ, WIA or GCZ), not the whole disc")
+    check("a packed disc with no Dolphin to read it: nothing guessed",
+          d.header_version(os.path.join(work, "x.rvz")), "")
     gba = bytearray(0xC0)
     gba[0xAC:0xB0], gba[0xB2], gba[0xBC] = b"AXVP", 0x96, 2
     with open(os.path.join(work, "x.gba"), "wb") as fh:
@@ -427,6 +428,156 @@ def test_port_wrong_version():
     r = check_with("Kart (Europe).v64", bytes(swapped_eu))
     check("another version as .v64: not taken, and named", (r["ok"], r["why"].split(";")[0]),
           (False, "the Europe 1.1 version"))
+
+
+FAKE_DOLPHIN_TOOL = """#!/usr/bin/env python3
+import hashlib, os, sys
+a = sys.argv[1:]
+opt = lambda f: a[a.index(f) + 1]
+data = open(opt("-i"), "rb").read()
+whole = data[4:] * 3                       # the disc, unpacked
+with open(os.environ["FAKE_DT_LOG"], "a") as fh:
+    fh.write(a[0] + "\\n")
+if a[0] == "convert":
+    if os.environ.get("FAKE_DT_FULL"):
+        print("Failed to write the output file. Check that you have enough space "
+              "available on the target drive.")
+        sys.exit(1)
+    with open(opt("-o"), "wb") as fh:
+        fh.write(whole + (b"x" if os.environ.get("FAKE_DT_BAD") else b""))
+elif a[0] == "verify":
+    print("SHA1: " + hashlib.sha1(whole).hexdigest())
+elif a[0] == "header":
+    print("Game ID: " + data[4:10].decode())
+"""
+
+
+def test_packed_discs():
+    print("Packed GameCube/Wii discs (RVZ...): the port gets the whole disc, checked first")
+    d = load_decomps()
+    work = os.path.join(ROOT, "packed")
+    nas = os.path.join(work, "nas")
+    os.makedirs(nas)
+    d.CATALOG = os.path.join(work, "catalog.json")
+    d.HASHES = os.path.join(work, "hashes.json")
+    d.CACHE = os.path.join(work, "cache")
+    tool, log = os.path.join(work, "dolphin-tool"), os.path.join(work, "tool.log")
+    with open(tool, "w") as fh:
+        fh.write(FAKE_DOLPHIN_TOOL)
+    os.chmod(tool, 0o755)
+    os.environ.update(CACHY_DOLPHIN_TOOL=tool, FAKE_DT_LOG=log)
+    sha1 = lambda b: hashlib.sha1(b).hexdigest()  # noqa: E731
+    sha256 = lambda b: hashlib.sha256(b).hexdigest()  # noqa: E731
+    usa = b"RVZ\x01GPXE01" + bytes(range(256)) * 8
+    whole = usa[4:] * 3
+    eu = b"RVZ\x01GPXP01" + bytes(range(255, -1, -1)) * 8
+
+    def entry(slug, exts, accepted, dest=None, flag=None):
+        slot = {"id": "disc", "label": "Disc image", "extensions": exts,
+                "accepted": [{"algo": a, "value": v, "label": lab} for a, v, lab in accepted]}
+        if dest:
+            slot["destination"] = dest
+        if flag:
+            slot["flag"] = flag
+        return {"slug": slug, "projectName": slug.title(), "launcher": {"setupFiles": [slot]}}
+
+    def nas_file(name, data):
+        with open(os.path.join(nas, name), "wb") as fh:
+            fh.write(data)
+        return [{"root": nas, "rel": name, "folder": False}]
+
+    def tool_calls():
+        try:
+            with open(log) as fh:
+                return fh.read().split()
+        finally:
+            open(log, "w").close()
+
+    def read(path):
+        with open(path, "rb") as fh:
+            return fh.read()
+    try:
+        colo = entry("colo", ["iso", "rvz", "wbfs", "gcm"], [("sha256", sha256(whole), "USA")],
+                     flag="-Iso")
+        d.write_json(d.CATALOG, {"at": 0, "items": [colo]})
+        games = nas_file("Colosseum (USA).rvz", usa)
+        r = d.check_setup(colo, games)[0]
+        check("the right disc, packed, the port's list naming the whole disc: taken",
+              (r["ok"], r["label"], r.get("whole"), r.get("want")),
+              (True, "USA", True, {"sha256": sha256(whole)}))
+        check("the disc written out to check it is gone again",
+              [f for f in os.listdir(d.CACHE) if f.endswith((".iso", ".part"))], [])
+        tool_calls()
+        check("checked again: remembered, nothing read again",
+              (d.check_setup(colo, games)[0]["ok"], tool_calls()), (True, []))
+
+        folder = os.path.join(work, "port")
+        os.makedirs(folder)
+        args, _env, extra = d.place_setup_files(colo, None, folder, [r])
+        iso = os.path.join(folder, "_game", "Colosseum (USA).iso")
+        check("the port gets the whole disc as .iso, handed to it",
+              (read(iso) == whole, args, extra), (True, ["-Iso", iso], ["_game/Colosseum (USA).iso"]))
+        check("the file on the NAS untouched, nothing half-written left",
+              (read(os.path.join(nas, "Colosseum (USA).rvz")) == usa,
+               os.path.exists(iso + ".part")), (True, False))
+        tool_calls()
+        d.place_setup_files(colo, None, folder, [r])
+        check("set up again: the right disc already there is kept", "convert" in tool_calls(),
+              False)
+        with open(iso, "ab") as fh:
+            fh.write(b"damaged")
+        d.place_setup_files(colo, None, folder, [r])
+        check("a copy there that isn't right: made again", read(iso) == whole, True)
+
+        os.unlink(iso)
+        for knob, words in (("FAKE_DT_BAD", "didn't check out"),
+                            ("FAKE_DT_FULL", "not enough free space")):
+            os.environ[knob] = "1"
+            try:
+                d.place_setup_files(colo, None, folder, [r])
+                err = ""
+            except OSError as exc:
+                err = str(exc)
+            finally:
+                del os.environ[knob]
+            check(f"{knob[8:].lower()} unpacking: refused ({words}), nothing put in place",
+                  (words in err, os.path.exists(iso), os.path.exists(iso + ".part")),
+                  (True, False, False))
+
+        rec = entry("rec", ["iso", "gcm"], [("sha1", sha1(whole), "USA")], dest="game.iso")
+        games2 = nas_file("Colosseum (USA) (copy).rvz", usa)
+        tool_calls()
+        r = d.check_setup(rec, games2)[0]
+        check("a port listing SHA-1: Dolphin's own check, nothing written out",
+              (r["ok"], r.get("whole"), tool_calls()), (True, True, ["verify"]))
+        d.place_setup_files(rec, None, folder, [r])
+        check("its destination gets the whole disc", read(os.path.join(folder, "game.iso")),
+              whole)
+
+        plain = entry("plain", ["iso"], [], dest="dump/GAME.iso")
+        r = d.check_setup(plain, games)[0]
+        check("a port wanting an .iso with no list: the whole disc too", (r["ok"], r["whole"]),
+              (True, True))
+        d.place_setup_files(plain, None, folder, [r])
+        check("checked against Dolphin's own check of the disc",
+              read(os.path.join(folder, "dump", "GAME.iso")), whole)
+        reads = entry("reads", ["iso", "rvz"], [])
+        r = d.check_setup(reads, games)[0]
+        check("a port that reads RVZ itself: given the file as it is", (r["ok"], r["whole"]),
+              (True, False))
+        d.place_setup_files(reads, None, folder, [r])
+        check("copied unchanged", read(os.path.join(folder, "_game", "Colosseum (USA).rvz")),
+              usa)
+        n64 = entry("n64", ["z64"], [])
+        check("a cartridge port: a packed disc is no game of its",
+              d.check_setup(n64, games)[0]["ok"], False)
+
+        r = d.check_setup(colo, nas_file("Colosseum (Europe).rvz", eu))[0]
+        check("another version, packed: named from the disc's header",
+              (r["ok"], r["why"]), (False, "the Europe version; it needs USA"))
+    finally:
+        os.environ["CACHY_DOLPHIN_TOOL"] = ""
+        os.environ.pop("FAKE_DT_LOG", None)
 
 
 def test_builds_and_unpacking():
@@ -1026,7 +1177,8 @@ def games_hooks(what, between=None):
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
              test_builds_and_unpacking, test_port_saves, test_port_mods,
-             test_port_gamebanana, test_port_mods_safety, test_port_wrong_version):
+             test_port_gamebanana, test_port_mods_safety, test_port_wrong_version,
+             test_packed_discs):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

@@ -58,6 +58,7 @@ import importlib.util
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -86,6 +87,7 @@ INSTALLED = os.path.join(STATE, "installed.json")
 PORTS_FOLDER = "PC Ports"            # the same name cachy-console-games leaves out
 CATALOG_AGE = 86400
 KEEP_VERSIONS = 2                    # on the NAS, per port
+DOLPHIN_FLATPAK = "org.DolphinEmu.dolphin-emu"
 
 # Game Library system -> the catalog's console id.
 CONSOLES = {
@@ -459,8 +461,8 @@ def header_version(path):
         if region:
             return f"the {region} version" + (f" (revision {rev})" if rev else "")
         return ""
-    if head[:4] in (b"RVZ\x01", b"WIA\x01") or head[:4] == b"\x01\xc0\x0b\xb1":
-        return "a compressed disc image (RVZ, WIA or GCZ), not the whole disc"
+    if head[:4] in PACKED_DISCS and path.lower().endswith(DISC_EXTS):
+        return packed_disc_version(path)
     if path.lower().endswith(".gba"):
         try:
             with open(path, "rb") as fh:
@@ -501,6 +503,139 @@ def ncsd_encrypted(path):
     except OSError:
         return False
     return bool(flags) and not flags[0] & 0x4             # NoCrypto not set
+
+
+# GameCube and Wii discs packed by Dolphin (RVZ, WIA, GCZ) or WBFS/CISO. The
+# ports' lists name the whole disc (.iso). A packed disc keeps every byte of
+# it, so the port gets a whole-disc copy made on this PC, checked before it is
+# used; the file on the NAS stays as it is.
+PACKED_DISCS = {b"RVZ\x01": "RVZ", b"WIA\x01": "WIA", b"\x01\xc0\x0b\xb1": "GCZ",
+                b"WBFS": "WBFS", b"CISO": "CISO"}
+DISC_EXTS = (".iso", ".gcm", ".rvz", ".wia", ".gcz", ".wbfs", ".ciso")
+
+
+def packed_disc(path):
+    """"RVZ" and the like for a packed GameCube/Wii disc, else None."""
+    if not path.lower().endswith(DISC_EXTS):
+        return None
+    try:
+        with open(path, "rb") as fh:
+            return PACKED_DISCS.get(fh.read(4))
+    except OSError:
+        return None
+
+
+def dolphin_tool():
+    """How Dolphin's dolphin-tool is run here, or None."""
+    env = os.environ.get("CACHY_DOLPHIN_TOOL")
+    if env is not None:
+        return shlex.split(env) or None
+    if shutil.which("dolphin-tool"):
+        return ["dolphin-tool"]
+    if shutil.which("flatpak") and any(os.path.isdir(os.path.join(base, DOLPHIN_FLATPAK))
+                                       for base in (os.path.join(XDG_DATA, "flatpak", "app"),
+                                                    "/var/lib/flatpak/app")):
+        return ["flatpak", "run", "--command=dolphin-tool", DOLPHIN_FLATPAK]
+    return None
+
+
+def _tool(args, timeout):
+    tool = dolphin_tool()
+    if not tool:
+        raise OSError("Dolphin isn't installed, so the packed disc can't be read")
+    try:
+        return subprocess.run(tool + args, capture_output=True, text=True, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OSError(f"dolphin-tool couldn't read the disc ({exc})") from exc
+
+
+def _hash_file(path):
+    sha1, sha256 = hashlib.sha1(), hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            sha1.update(chunk)
+            sha256.update(chunk)
+    return {"sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
+
+
+def _unpack_disc(src, part):
+    """The whole disc in src written to part, or OSError (part removed)."""
+    _unlink(part)
+    out = _tool(["convert", "-i", src, "-o", part, "-f", "iso"], timeout=3600)
+    if out.returncode != 0 or not os.path.isfile(part):
+        _unlink(part)
+        room = "enough space" in (out.stdout + out.stderr)
+        raise OSError(f"the whole disc couldn't be made from {os.path.basename(src)}" +
+                      (": not enough free space on this PC" if room else ""))
+
+
+def disc_hashes(path, algos=("sha1",)):
+    """The whole disc's {"sha1", "sha256"} for a packed disc, remembered by
+    path, size and time. SHA-1 comes from Dolphin's own check; a SHA-256 needs
+    the disc written out once (to this PC's cache, removed straight after)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return {}
+    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}\0disc"
+    got = dict((read_json(HASHES, {}) or {}).get(key) or {})
+    if all(a in got for a in algos):
+        return got
+    if "sha256" in algos:
+        os.makedirs(CACHE, exist_ok=True)
+        part = os.path.join(CACHE, f"disc-check.{os.getpid()}.iso")
+        try:
+            _unpack_disc(path, part)
+            got.update(_hash_file(part))
+        finally:
+            _unlink(part)
+    else:
+        out = _tool(["verify", "-i", path, "-a", "sha1"], timeout=1800)
+        m = re.search(r"\b([0-9a-f]{40})\b", out.stdout.lower())
+        if out.returncode != 0 or not m:
+            raise OSError("dolphin-tool couldn't check the disc")
+        got["sha1"] = m.group(1)
+    memo = read_json(HASHES, {}) or {}
+    memo[key] = got
+    write_json(HASHES, memo)
+    return got
+
+
+def disc_ok(path, src, want=None):
+    """Is the whole-disc copy at path right: what the port's list names (want,
+    {algo: value}) and what Dolphin's check of src says?"""
+    try:
+        have = _hash_file(path)
+    except OSError:
+        return False
+    if want and not any(have.get(a) == v for a, v in want.items()):
+        return False
+    return have["sha1"] == disc_hashes(src).get("sha1")
+
+
+def write_whole_disc(src, dest, want=None):
+    """The whole disc in a packed disc image, at dest only once it checks out."""
+    if os.path.exists(dest) and disc_ok(dest, src, want):
+        return
+    part = dest + ".part"
+    _unpack_disc(src, part)
+    try:
+        if not disc_ok(part, src, want):
+            raise OSError(f"the disc made from {os.path.basename(src)} didn't check out")
+        os.replace(part, dest)
+    finally:
+        _unlink(part)
+
+
+def packed_disc_version(path):
+    """"the Europe version" and the like, from a packed disc's header."""
+    try:
+        out = _tool(["header", "-i", path], timeout=60)
+    except OSError:
+        return ""
+    m = re.search(r"^Game ID:\s*([A-Z0-9]{6})", out.stdout, re.M)
+    region = DISC_REGIONS.get(m.group(1)[3]) if m else None
+    return f"the {region} version" if region else ""
 
 
 def wrong_version(path, slug, hashes, labels):
@@ -547,16 +682,29 @@ def check_setup(entry, games=None, release=None):
                     break
             out.append(result)
             continue
+        disc_slot = any(x in DISC_EXTS for x in exts)
         for g in games:
             for path in game_files(g):
-                if exts and not path.lower().endswith(exts):
+                packed = packed_disc(path) if disc_slot or not exts else None
+                if exts and not path.lower().endswith(exts) and not packed:
                     continue
                 if not accepted:
-                    result.update(file=path, ok=True, why="")
+                    # a packed disc the port doesn't read itself: it gets the whole disc
+                    whole = bool(packed and exts and not path.lower().endswith(exts))
+                    result.update(file=path, ok=True, why="", whole=whole)
                     break
                 h = file_hashes(path)
                 order = n64_order(path)
                 fixed = file_hashes(path, order) if order not in (None, "z64") else {}
+                disc = {}
+                if packed and not any(h.get(a) == v for a, v in accepted):
+                    try:
+                        disc = disc_hashes(path, tuple({a for a, _v in accepted
+                                                        if a in ("sha1", "sha256")}) or
+                                           ("sha1",))
+                    except OSError as exc:
+                        result.update(file=path, why=str(exc))
+                        continue
                 for (algo, value), label in accepted.items():
                     if h.get(algo) == value:
                         result.update(file=path, ok=True, why="", label=label)
@@ -565,10 +713,15 @@ def check_setup(entry, games=None, release=None):
                         # the right game in another byte order: the port's copy is put in order
                         result.update(file=path, ok=True, why="", label=label, order=order)
                         break
+                    if disc.get(algo) == value:
+                        # the right disc, packed: the port gets the whole disc made from it
+                        result.update(file=path, ok=True, why="", label=label, whole=True,
+                                      want={algo: value})
+                        break
                 else:
                     labels = ", ".join(sorted({v for v in accepted.values() if v})) or "another dump"
                     result.update(file=path, why=wrong_version(path, entry.get("slug"),
-                                                               fixed or h, labels))
+                                                               disc or fixed or h, labels))
                 if result["ok"]:
                     break
             if result["ok"]:
@@ -669,7 +822,8 @@ def info(entry):
                needs=[{"label": c["slot"].get("label") or "Game file", "ok": c["ok"],
                        "optional": c["slot"].get("required") is False,
                        "file": os.path.basename(c["file"]) if c["file"] else "",
-                       "dump": c["label"], "why": c["why"]} for c in checks],
+                       "dump": c["label"], "why": c["why"],
+                       "whole": bool(c.get("whole"))} for c in checks],
                nas=[v.get("version") for v, _p, _m in stored],
                installed=installs().get(entry["slug"]))
     return out
@@ -931,6 +1085,10 @@ def place_setup_files(entry, release, folder, checks):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(src):
             shutil.copytree(src, dest, dirs_exist_ok=True)
+        elif c.get("whole"):
+            if not slot.get("destination"):
+                dest = os.path.splitext(dest)[0] + ".iso"
+            write_whole_disc(src, dest, c.get("want"))
         elif c.get("order"):
             if not slot.get("destination"):
                 dest = os.path.splitext(dest)[0] + ".z64"

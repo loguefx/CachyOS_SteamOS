@@ -14487,7 +14487,9 @@ def ui_classes():
                     if n["ok"]:
                         lines.append((True, f"{n['label']}: {n['file']}" +
                                       (f"  ·  the {n['dump']} version it needs"
-                                       if n.get("dump") else "")))
+                                       if n.get("dump") else "") +
+                                      ("  ·  the whole disc is made from it on this PC"
+                                       if n.get("whole") else "")))
                     elif n.get("optional"):
                         lines.append((None, f"{n['label']}: optional, not found"))
                     else:
