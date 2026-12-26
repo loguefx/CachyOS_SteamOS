@@ -279,7 +279,14 @@ later in **Cachy Console → Expansions**:
 - **Mods for emulator games**: the same for Switch games in Eden, 3DS games
   in Azahar, and GameCube/Wii texture packs in Dolphin. **Mods** on a game's
   page (or **Find mods for a game** in the Mods tab) browses GameBanana for
-  it, most downloaded first; a mod with several files asks which. Each file
+  it, grouped so the mods that change how the game plays come first
+  (randomizers, co-op and online, new levels and quests, challenges), then
+  looks and performance, characters and skins, and last other controllers'
+  button icons and menu swaps; most downloaded first in each group. Save-file
+  "mods" are listed but can't be added: modded play keeps its own saves. A
+  mod with several files asks which. For a game that isn't on this PC every
+  mod is still shown, and adding one asks to download the game first; the
+  mod is added once the game is here. Each file
   is checked against GameBanana's checksum and must have passed its virus
   check, and a mod the emulator can't load is refused. Mods are kept in
   `Mods/<console>/<game>/` on the NAS and put where the emulator loads them
@@ -334,9 +341,15 @@ later in **Cachy Console → Expansions**:
   hand**, switched off, and copied to the NAS.
 
 The Game Library's sidebar is split into **Games**, **Online** and
-**Achievements**. Online lists the open public lobbies for games you have,
-grouped by emulator (Dolphin NetPlay, Eden rooms, PC ports with online play)
-and then by game: join one with Ⓐ, or host your own. Hosting a Dolphin game
+**Achievements**. Ⓛ Ⓡ move between them, or ◀ from the page's left edge
+puts the cursor on the sidebar (↑ ↓ to pick, ▶ or Ⓐ back into the page).
+Holding a direction scrolls. Online lists every open public lobby, grouped by
+emulator (Dolphin NetPlay, Eden rooms, PC ports with online play) and then by
+game, yours first: join one with Ⓐ, or host your own. Lobbies for games you
+don't have are there to look through but can't be joined; joining a game that
+is only on your NAS asks to download it first. Dolphin never lets anyone join
+while the host's game is running: a lobby opens again when the host goes back
+to Dolphin's NetPlay window. Hosting a Dolphin game
 asks who can join: friends with your code (not listed anywhere) or anyone
 (listed in Dolphin's public games under the game's name). The code is shown
 on the TV; a friend with Cachy Console types it in **Join a friend** with the

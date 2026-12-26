@@ -804,14 +804,22 @@ def test_gamepad():
 
     def ev(t_, c, v):
         return struct.pack("llHHi", 0, 0, t_, c, v)
-    os.write(writer, ev(1, 0x130, 1) + ev(1, 0x130, 1) + ev(3, 0x11, 1) + ev(1, 0x131, 1)
-             + ev(1, 0x130, 0) + ev(1, 0x133, 1))
-    time.sleep(0.4)
+    os.write(writer, ev(1, 0x130, 1) + ev(1, 0x130, 1) + ev(3, 0x11, 1) + ev(3, 0x11, 0)
+             + ev(1, 0x131, 1) + ev(1, 0x130, 0) + ev(1, 0x133, 1))
+    time.sleep(0.6)
+    check("A, down, B, Y; the doubled A counted once; releases ignored",
+          list(got), ["a", "down", "b", "y"])
+    del got[:]
+    os.write(writer, ev(3, 0x11, -1))          # D-pad up, held
+    time.sleep(0.75)
+    os.write(writer, ev(3, 0x11, 0))
+    held = len(got)
+    time.sleep(0.5)
     stop.set()
     t.join(2)
     os.close(writer)
-    check("A, down, B, Y; the doubled A counted once; releases ignored",
-          got, ["a", "down", "b", "y"])
+    check("held: repeats after a moment, and stops when let go",
+          (held >= 3, set(got), len(got) == held), (True, {"up"}, True))
 
 
 def test_players():
@@ -3456,8 +3464,12 @@ def test_online_lobbies():
     check("by emulator: Dolphin, Eden, then PC ports",
           [e["emu"] for e in out], ["dolphin", "eden", "ports"])
     dol = out[0]["groups"]
-    check("Dolphin: a game with lobbies first, then one you can host; not a game you lack",
-          [x["title"] for x in dol], ["Mario Kart Wii", "Wind Waker"])
+    check("Dolphin: a game with lobbies first, one you can host, then games you lack",
+          [x["title"] for x in dol], ["Mario Kart Wii", "Wind Waker", "Melee"])
+    check("a game you lack: shown to look through, never joinable",
+          [(r["ok"], r["why"]) for r in dol[2]["rows"]], [(False, g.NOT_YOURS)])
+    check("which of yours are on this PC", (dol[0]["installed"], dol[1]["installed"]),
+          (False, True))
     mk = {r["lobby"]["name"]: r for r in dol[0]["rows"]}
     check("in a game, the fullest lobby first", [r["lobby"]["name"] for r in dol[0]["rows"]
                                                  if r["kind"] == "lobby"], ["Lin", "Kai", "Old"])
@@ -3467,13 +3479,20 @@ def test_online_lobbies():
         {**dolphin[0], "id": "GZLE01", "players": 1}], [], codes, "2609b")
     check("games by everyone in their lobbies: 3 in one beats 1 + 1 in two",
           [x["title"] for x in busy[0]["groups"]], ["Paper Mario", "Wind Waker"])
+    crowd = g.online_listing(games, set(), (), [
+        {**dolphin[0], "id": "GALE01", "game": "Melee", "players": 9},
+        {**dolphin[0], "id": "GZLE01", "players": 1}], [], codes, "2609b")
+    check("your game first, even when a game you lack has more players",
+          [x["title"] for x in crowd[0]["groups"]], ["Wind Waker", "Melee"])
     check("open lobby joinable; a password or another Dolphin version said",
           (mk["Kai"]["ok"], mk["Lin"]["why"], mk["Old"]["why"]),
           (True, "needs a password from the host", "needs Dolphin 2603 (you have 2609b)"))
     check("Wind Waker on this PC: host it", [r["kind"] for r in dol[1]["rows"]], ["host"])
     check("Eden: rooms matched to your Switch games by name",
           [(x["title"], [r["kind"] for r in x["rows"]]) for x in out[1]["groups"]],
-          [("Super Smash Bros. Ultimate", ["room", "eden"])])
+          [("Super Smash Bros. Ultimate", ["room", "eden"]), ("Monster Hunter Rise", ["room"])])
+    check("a room for a game you lack comes after yours, not joinable",
+          [(r["ok"], r["why"]) for r in out[1]["groups"][1]["rows"]], [(False, g.NOT_YOURS)])
     check("ports: only those with online play", [x["title"] for x in out[2]["groups"]],
           ["Super Mario 64 (sm64coopdx)"])
     check("nothing to play online: nothing listed", g.online_listing(games, set()), [])
@@ -4154,6 +4173,22 @@ def test_game_mods_screens():
 
 def test_mods_need_the_game():
     print("mods for a game not on this PC: every mod shown, the game downloaded first")
+    sample = [("Xbox UI v2 (+ PE, western, 60fpsfix)", "UI"), ("Peter Griffin", "Skins"),
+              ("Super Mario Sunshine Co-op", "Other/Misc"), ("Wind Waker Randomizer", "Skins"),
+              ("100% Save File", "Other/Misc"), ("The Second Quest", "Gameplay"),
+              ("Widescreen 60FPS", "Effects"), ("Linkle Mod: Wind Waker HD", "Skins"),
+              ("Playstation Controller Buttons", "Game files"), ("Cutscene Removal", "")]
+    mods = [{"name": n, "kind": k} for n, k in sample]
+    check("each store mod in its group, by its name before its category",
+          [g.mod_group(m) for m in mods],
+          ["menus", "characters", "play", "play", "saves", "play", "looks", "characters",
+           "menus", "other"])
+    check("gameplay first, button icons and save files last, popular order kept inside",
+          [(k, [m["name"][:12] for m in ms]) for k, _t, _s, ms in g.grouped_mods(mods)],
+          [("play", ["Super Mario ", "Wind Waker R", "The Second Q"]),
+           ("looks", ["Widescreen 6"]), ("characters", ["Peter Griffi", "Linkle Mod: "]),
+           ("other", ["Cutscene Rem"]), ("menus", ["Xbox UI v2 (", "Playstation "]),
+           ("saves", ["100% Save Fi"])])
     held = g.HeldDirection()
     held.press("down", 10.0)
     got = [held.due(t) for t in (10.2, 10.41, 10.45, 10.53, 11.6, 11.66)]
@@ -4183,7 +4218,8 @@ def test_mods_need_the_game():
         def add(self, m, file_id=None):
             added.append((m["id"], file_id))
             return True, "It loads when you play with mods."
-    found = [{"id": f"gb-{n}", "gb": n, "name": f"Mod {n}", "owner": "Ann"} for n in range(250)]
+    found = [{"id": f"gb-{n}", "gb": n, "name": f"Mod {n}", "owner": "Ann",
+              "group": "play" if n < 3 else "menus" if n > 246 else "other"} for n in range(250)]
     st = Store()
     st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
     st.install = lambda game: installs.append(game["id"])
@@ -4201,28 +4237,6 @@ def test_mods_need_the_game():
     back = lambda: seen.setdefault("back", 0)  # noqa: E731
     a, down = (lambda: st.on_action("a")), (lambda: st.on_action("down"))
 
-    def jumps():
-        st.clear(wide=True)
-        st.card_list()
-        st.card_header("H", [], "eden")
-        for sec in ("One", "Two"):
-            st.card_section(sec, "2 games", "eden")
-            for n in (1, 2):
-                st.card_tile(f"{sec} {n}", "", "Get mods", "own", lambda: None, "eden")
-        st.card_end("eden")
-        st.win.show_all()
-        first = next(r for r in st.list.get_children() if r.get_selectable())
-        st.list.select_row(first)
-        sel = lambda: (texts(st.list.get_selected_row()) or [""])[0]  # noqa: E731
-        st.list_jump(1)
-        seen["j1"] = sel()
-        st.list_jump(1)
-        seen["j2"] = sel()
-        st.list_move(1)
-        st.list_jump(-1)
-        seen["j3"] = sel()
-        st.list_jump(-1)
-        seen["j4"] = sel()
     shows = lambda text: until(lambda: text in rows())  # noqa: E731
     steps = [lambda: st.mods_find(Src(), back, found), shows("Mod 0"),
              lambda: seen.update(find=rows(), ftext=" ".join(texts(st.win))),
@@ -4236,11 +4250,17 @@ def test_mods_need_the_game():
                                  added_before=list(added)),
              lambda: seen.update(notes=st.add_pending_mods(hb), added=list(added),
                                  left=dict(st.pending_mods)),
-             lambda: st.download_done(hb, ["Mod 0 is on"]), jumps]
+             lambda: st.download_done(hb, ["Mod 0 is on"])]
     run_steps(GLib, st, steps, seen)
     st.win.destroy()
     check("the game isn't on this PC", g.is_installed(hb), False)
-    check("every mod is listed (not just the first 200)", len(seen.get("find", [])), 250 + 2)
+    find = seen.get("find", [])
+    check("every mod is listed (not just the first 200), under its group's heading",
+          (len(find), [r for r in find if not r.startswith("Mod ")][:4]),
+          (250 + 2 + 3, ["GameBanana", "Play it differently  ·  randomizers, co-op and "
+                         "online, new levels and quests, challenges", "Everything else",
+                         "Button icons and menus  ·  other controllers' buttons, HUD and "
+                         "menu swaps"]))
     check("and the page says adding one downloads the game first",
           "adding one downloads the game first" in seen.get("ftext", ""), True)
     check("adding asks first", seen.get("ask", [])[:2],
@@ -4248,16 +4268,106 @@ def test_mods_need_the_game():
     check("naming the game and the mod", ("Mod Wanted" in seen.get("atext", ""),
                                           "Mod 0" in seen.get("atext", "")), (True, True))
     check("Not now: back to the mods, nothing waiting", seen.get("not_now"),
-          (["GameBanana", "Mod 0"], {}))
+          (["GameBanana", "Play it differently  ·  randomizers, co-op and online, new levels "
+            "and quests, challenges"], {}))
     check("yes: the game's download starts, the mod waits for it",
           (seen.get("installs"), seen.get("pending"), seen.get("added_before")),
           ([hb["id"]], [hb["id"]], []))
     check("once the game is here the mod is added, and said",
           (seen.get("added"), seen.get("notes"), seen.get("left")),
           ([("gb-0", 31)], ["Mod 0 is on"], {}))
-    check("◀ ▶ jump a section at a time", (seen.get("j1"), seen.get("j2"), seen.get("j3"),
-                                           seen.get("j4")),
-          ("Two 1", "Two 1", "Two 1", "One 1"))
+    check("nothing went wrong on the screens", seen.get("errors"), None)
+
+
+def test_online_screen():
+    print("Online on the TV: every lobby to scroll through, yours first")
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    import types
+    kart = {"id": "kart-club", "title": "Kart Club", "system": "gc", "rel": "gc/k.iso",
+            "size": 1 << 30, "stem": "Kart Club (USA)"}
+    real_session, real_launcher = g.Session, g.launcher_path
+    g.Session = lambda game, log=None, **k: types.SimpleNamespace(parser={"exe": "d.sh"})
+    g.launcher_path = lambda exe: exe
+    lob = {"name": "Kai", "region": "NA", "game": "Kart Club", "id": "GKCE01", "revision": 0,
+           "players": 2, "in_game": False, "password": False, "version": "2609b",
+           "code": "1a2b3c4d"}
+    others = [{**lob, "name": f"Host {n}", "game": f"Other Game {n}", "id": f"GOT{n}01"}
+              for n in range(30)]
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    asked = []
+    st.ask_player = lambda game, then, back: asked.append(game["id"])
+    st.online = {"at": time.time() + 3600, "errors": [], "version": "2609b",
+                 "listing": g.online_listing([kart], set(), (), [lob] + others, [],
+                                             {kart["id"]: "GKCE01"}, "2609b")}
+    st.online_loading = True
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def rows():
+        return [" | ".join(texts(x)) for x in st.list.get_children()] if st.list else []
+
+    def open_tab():
+        names = [t for t, _ in st.tabs()]
+        st.tab = names.index("Online")
+        st.show_grid(keep=False)
+    a = lambda: st.on_action("a")  # noqa: E731
+    right = lambda: st.on_action("right")  # noqa: E731
+    left = lambda: st.on_action("left")  # noqa: E731
+    shows = lambda text: until(lambda: any(text in r for r in rows()))  # noqa: E731
+    steps = [open_tab, shows("Other Game 29"), lambda: seen.update(tab=rows()),
+             lambda: seen.update(count=len(st.online_count())),
+             a, shows("Download it, then join"), lambda: seen.update(ask=rows()),
+             a, until(lambda: asked), open_tab, shows("Other Game 0"),
+             lambda: [st.on_action("down") for _ in range(3)],
+             lambda: seen.update(sel=" | ".join(texts(st.list.get_selected_row()))),
+             a, until(lambda: "isn't in your Game Library" in " ".join(texts(st.win))),
+             lambda: seen.update(msg=" ".join(texts(st.win))),
+             open_tab, shows("Other Game 0"), left,
+             lambda: seen.update(side=(st.in_side, st.list.get_selected_row(),
+                                       st.side_line.get_style_context().has_class(
+                                           "nav-focus"))),
+             lambda: st.on_action("down"),
+             lambda: seen.update(after_down=(st.in_side, st.tabs()[st.tab][0])),
+             lambda: st.on_action("up"), shows("Other Game 0"), right,
+             lambda: seen.update(back=(st.in_side, bool(st.list.get_selected_row()),
+                                       st.tabs()[st.tab][0]))]
+    try:
+        run_steps(GLib, st, steps, seen)
+    finally:
+        g.Session, g.launcher_path = real_session, real_launcher
+    st.win.destroy()
+    tab = seen.get("tab", [])
+    first_other = next((i for i, r in enumerate(tab) if "Other Game" in r), -1)
+    kart_row = next((i for i, r in enumerate(tab) if r.startswith("Kai")), 99)
+    check("your game's lobby comes before the 30 you lack, all listed",
+          (kart_row < first_other, sum(r.startswith("Host ") for r in tab)), (True, 30))
+    check("yours says it downloads first; the others say No game",
+          ("downloads the game first" in tab[kart_row] if kart_row < 99 else False,
+           all(r.endswith("No game") for r in tab if r.startswith("Host "))), (True, True))
+    check("the sidebar counts only lobbies you can join", seen.get("count"), 1)
+    check("joining a game that's only on the NAS asks first", seen.get("ask", [])[:2],
+          ["Download it, then join", "Not now"])
+    check("then the usual who's playing", asked, [kart["id"]])
+    check("down from your lobby reaches the others", seen.get("sel", "")[:5], "Host ")
+    check("◀ puts the cursor on the sidebar, ringed, nothing selected in the page",
+          seen.get("side"), (True, None, True))
+    check("↓ on the sidebar opens the next list and stays on the sidebar",
+          (seen.get("after_down") or (None, ""))[0], True)
+    check("▶ back into the page, on its first item",
+          seen.get("back"), (False, True, "Online"))
+    check("a lobby for a game you lack says why", "isn't in your Game Library" in
+          seen.get("msg", ""), True)
     check("nothing went wrong on the screens", seen.get("errors"), None)
 
 
@@ -5372,7 +5482,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_online_screen, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:

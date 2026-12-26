@@ -9596,6 +9596,7 @@ row:selected .ach-locked, row:focus .ach-locked { color: #ffffff; }
 .nav, .nav-on { padding: 7px 14px; border-radius: 12px; }
 .nav-on { background-image: linear-gradient(90deg, #2f81f7 0%, #1f6feb 100%);
           box-shadow: 0 4px 16px rgba(31, 111, 235, 0.35); }
+.nav-on.nav-focus { box-shadow: inset 0 0 0 3px #ffffff, 0 4px 16px rgba(31, 111, 235, 0.35); }
 .nav-icon { font-size: 18px; min-width: 26px; }
 .nav-text { font-size: 18px; color: #c9d1d9; }
 .nav-on .nav-text { color: #ffffff; font-weight: bold; }
@@ -9840,8 +9841,13 @@ def by_players(groups, kind):
         grp["rows"].sort(key=lambda r: (r["kind"] != kind, -lobby_players(r)))
         out.append(grp)
     return sorted(out, key=lambda x: (
+        x["game"] is None,                     # your games first, then the rest
         -sum(lobby_players(r) for r in x["rows"] if r["kind"] == kind),
-        -sum(r["kind"] == kind for r in x["rows"]), x["game"]["title"]))
+        -sum(r["kind"] == kind for r in x["rows"]),
+        (x["game"] or {}).get("title") or x.get("title") or ""))
+
+
+NOT_YOURS = "not in your Game Library"
 
 
 def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=None,
@@ -9860,6 +9866,11 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
     for lob in dolphin or []:
         g = by_code.get(lob["id"])
         if not g:
+            # Someone else's game: listed to look through, not joinable.
+            key = f"lobby:{lob['id'] or fold(lob['game'])}"
+            groups.setdefault(key, {"game": None, "title": lob["game"] or lob["id"] or
+                                    "A NetPlay game", "rows": []})["rows"].append(
+                {"kind": "lobby", "lobby": lob, "ok": False, "why": NOT_YOURS})
             continue
         why = ("needs a password from the host" if lob["password"] else
                "already playing" if lob["in_game"] else
@@ -9884,6 +9895,11 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
             groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
                 {"kind": "room", "room": room, "ok": not room["password"],
                  "why": "needs a password" if room["password"] else ""})
+        else:
+            key = f"room:{want or room['name']}"
+            groups.setdefault(key, {"game": None, "title": room["game"] or "A Switch game",
+                                    "rows": []})["rows"].append(
+                {"kind": "room", "room": room, "ok": False, "why": NOT_YOURS})
     for g in switch:
         if g["id"] in installed:
             groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
@@ -9901,6 +9917,7 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
         for grp in emu["groups"]:
             if grp["game"] is not None:
                 grp["title"] = grp["game"]["title"]
+                grp["installed"] = grp["game"]["id"] in installed
     return out
 
 
@@ -10363,6 +10380,66 @@ def gb_listing(game, refresh=False):
         raise OSError(f"GameBanana didn't answer ({exc})") from exc
     write_json(path, {"at": time.time(), "items": items})
     return items
+
+
+# Find mods: the mods that change how a game plays first, button-icon and menu
+# swaps last. Groups, in the order they're shown.
+MOD_GROUPS = (
+    ("play", "Play it differently", "randomizers, co-op and online, new levels and quests, "
+     "challenges"),
+    ("looks", "Looks and performance", "60 FPS, widescreen, resolution, HD textures"),
+    ("characters", "Characters and skins", ""),
+    ("other", "Everything else", ""),
+    ("menus", "Button icons and menus", "other controllers' buttons, HUD and menu swaps"),
+    ("saves", "Save files", "not mods: your saves stay your own"),
+)
+MOD_WORDS = {
+    "saves": r"\bsave ?(file|data|dump)s?\b|\b100 ?%|\beverything unlocked\b|\bsave\b.*\bunlock",
+    "menus": r"\b(xbox|playstation|ps[345]|dualsense|dualshock|switch pro|steam ?deck|"
+             r"controller (buttons?|layout|icons?)|button (prompts?|icons?|layout)|"
+             r"buttons?|prompts?|control layout|hud|ui)\b",
+    "play": r"randomi[sz]|\brando\b|archipelago|multiworld|co-?op|\bmultiplayer\b|"
+            r"\bonline\b|netplay|\bquest\b|challenge|hard ?mode|hardcore|difficulty|"
+            r"rebalanc|\bboss|\benem(y|ies)\b|unbreakable|durability|infinite|\bmode\b|"
+            r"expansion|new game|levels?\b|courses?\b|tracks?\b|story|campaign|"
+            r"\bmoveset|\bmechanic",
+    "looks": r"\b\d+ ?fps\b|frame ?rate|widescreen|ultrawide|aspect ratio|resolution|\b4k\b|"
+             r"\bhd (textures?|pack)|upscal|defog|bloom|reshade|graphics|visual fix|texture pack",
+}
+MOD_KINDS = {
+    "play": {"gameplay", "levels", "courses", "modpacks", "mechanics", "ai & events", "map",
+             "custom map", "code patches", "maps", "quests", "missions"},
+    "looks": {"visual overhaul", "effects", "textures", "graphics", "shaders", "lighting"},
+    "characters": {"skins", "models", "playable characters", "partner", "item", "items",
+                   "characters"},
+    "menus": {"ui", "user interface", "hud", "gui"},
+    "saves": {"preset saves", "saves"},
+}
+
+
+def mod_group(m):
+    """Which Find-mods group a store's mod goes in: its name first (a co-op
+    mod filed under Skins is still co-op), then the store's category."""
+    name = (m.get("name") or "").lower()
+    for group in ("saves", "menus", "play", "looks"):
+        if re.search(MOD_WORDS[group], name):
+            return group
+    kind = (m.get("kind") or "").lower()
+    for group, kinds in MOD_KINDS.items():
+        if kind in kinds:
+            return group
+    if m.get("pack"):
+        return "looks"                    # Cemu's graphic packs
+    return "other"
+
+
+def grouped_mods(mods):
+    """[(group key, title, what's in it, [mods])], gameplay first; inside a
+    group the order the store gave (most popular first)."""
+    by = {}
+    for m in mods:
+        by.setdefault(m.get("group") or mod_group(m), []).append(m)
+    return [(k, t, sub, by[k]) for k, t, sub in MOD_GROUPS if by.get(k)]
 
 
 def gb_files(gb_mod):
@@ -12071,9 +12148,14 @@ class GameModSource:
             have = game_mod_list(self.game)
         except (OSError, ValueError):
             have = {}
-        return [{**m, "added": m["id"] in have,
-                 "unusable": unusable_why(m["gb"], m.get("updated")) if m.get("gb") else None}
-                for m in found]
+        out = []
+        for m in found:
+            group = mod_group(m)
+            why = unusable_why(m["gb"], m.get("updated")) if m.get("gb") else None
+            if group == "saves" and not why:
+                why = "it's a save file, not a mod (modded play keeps its own saves)"
+            out.append({**m, "added": m["id"] in have, "group": group, "unusable": why})
+        return out
 
     def files(self, m):
         if m.get("pack"):
@@ -12263,6 +12345,7 @@ def ui_classes():
             self.list = self.entry = self.flow = None
             self.handlers = {}
             self.mode_label = None
+            self.on_tab_page = self.in_side = False      # show_grid sets them again
             self.box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=18)
             if wide:
                 self.box.set_margin_start(60)
@@ -12491,16 +12574,24 @@ def ui_classes():
         # -- input
         def on_action(self, action):
             self.touched = True
+            if getattr(self, "on_tab_page", False):
+                if self.in_side:
+                    if action in ("up", "down"):
+                        self.switch(-1 if action == "up" else 1)    # stays on the sidebar
+                    elif action in ("right", "a", "b", "start"):
+                        self.side_leave()
+                    elif action in ("lb", "rb"):
+                        self.switch(-1 if action == "lb" else 1)
+                    return False
+                if action == "left" and self.flow is None and self.entry is None:
+                    self.side_enter()               # a list page: ◀ is the sidebar
+                    return False
             if action == "a" and self.entry is not None:
                 self.entry.activate()
                 return False
             if action in ("up", "down") and self.list and not self.flow:
-                row = self.list.get_selected_row()
-                i = row.get_index() if row else 0
-                nxt = self.list.get_row_at_index(i + (-1 if action == "up" else 1))
-                if nxt:
-                    self.list.select_row(nxt)
-                    nxt.grab_focus()
+                # Headings and section names can't be selected: stepped over.
+                self.list_move(-1 if action == "up" else 1)
                 return False
             if action == "start" and "start" not in self.handlers:
                 action = "a"            # Start confirms wherever it has no job of its own
@@ -13997,6 +14088,7 @@ def ui_classes():
 
         # -- the grid
         def show_grid(self, keep=None):
+            in_side = getattr(self, "in_side", False) and getattr(self, "on_tab_page", False)
             tabs = self.tabs()
             self.tab = min(self.tab, len(tabs) - 1)
             if self.tab == 0 and not tabs[0][1] and keep is None:
@@ -14006,6 +14098,7 @@ def ui_classes():
                 self.art_queue.clear()
                 self.art_gen += 1
             self.clear(wide=True)
+            self.on_tab_page, self.in_side = True, in_side
             here = len(tabs[0][1])
             self.in_panel, self.panel_list = False, None
             # Left: where you are (a list that never runs off the screen).
@@ -14369,6 +14462,8 @@ def ui_classes():
             i = kids.index(sel[0]) if sel and sel[0] in kids else 0
             width = kids[0].get_allocated_width() or 1
             cols = max(1, min(len(kids), self.flow.get_allocated_width() // width))
+            if dx < 0 and i % cols == 0 and getattr(self, "on_tab_page", False):
+                return self.side_enter()        # ◀ from the first column: the sidebar
             j = i + dx + dy * cols
             if dx > 0 and (j >= len(kids) or j // cols != i // cols) and self.panel_rows():
                 return self.panel_enter()       # past the last card of a row: the panel
@@ -14498,27 +14593,6 @@ def ui_classes():
                     self.list.select_row(nxt)
                     nxt.grab_focus()
                     return
-
-        def list_jump(self, step):
-            """To the first row of the next (or this/previous) section: a long
-            card list crossed a heading at a time."""
-            if not self.list:
-                return
-            rows = self.list.get_children()
-            row = self.list.get_selected_row()
-            i = row.get_index() if row else 0
-            starts = [n for n, r in enumerate(rows) if r.get_selectable() and
-                      (n == 0 or not rows[n - 1].get_selectable())]
-            if not starts:
-                return
-            if step > 0:
-                target = next((n for n in starts if n > i), None)
-            else:
-                before = [n for n in starts if n < i]
-                target = before[-1] if before else None
-            if target is not None:
-                self.list.select_row(rows[target])
-                rows[target].grab_focus()
 
         def port_page(self, r, info=None, back_to=None):
             """A port: your game's cover, what the port is, the build it gets,
@@ -14939,7 +15013,11 @@ def ui_classes():
             self.label(getattr(src, "order", "Most popular first.") + " A mod goes to your "
                        "NAS, so every PC has it; your game itself never changes.", "subtitle")
             self.card_list()
-            self.card_header(src.store, [f"{len(found)} mods"], "ports")
+            groups = grouped_mods(found) if any(m.get("group") for m in found) else \
+                [("all", None, "", found)]
+            play = sum(len(x[3]) for x in groups if x[0] == "play")
+            self.card_header(src.store, [f"{len(found)} mods"] + (
+                [f"{play} change how it plays"] if play else []), "ports")
 
             def added(m, ok, text):
                 self.message(f"{m['name']} is on" if ok else "Not added",
@@ -14990,7 +15068,23 @@ def ui_classes():
             if game is not None and not is_installed(game):
                 self.label(f"{game['title']} isn't on this PC yet: every mod is shown, and "
                            "adding one downloads the game first.", "facts")
-            for m in found:
+            for gi, (_key, gtitle, gsub, gmods) in enumerate(groups):
+                if gtitle:
+                    self.card_section(gtitle + (f"  ·  {gsub}" if gsub else ""),
+                                      f"{len(gmods)}", "ports", first=gi == 0)
+                self.mod_tiles(gmods, pick_file, again)
+            self.card_end("ports")
+            self.label("Ⓐ add    Ⓑ back", "hint")
+            self.handlers.update(b=back, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            first = next((x for x in self.list.get_children() if x.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
+
+        def mod_tiles(self, mods, pick_file, again):
+            for m in mods:
                 facts = "  ·  ".join(x for x in (
                     f"by {m['owner']}" if m.get("owner") else "", m.get("kind") or "",
                     f"{count_words(m['downloads'])} downloads" if m.get("downloads") else "",
@@ -15009,15 +15103,6 @@ def ui_classes():
                                "own" if m.get("added") else "go",
                                (lambda: None) if m.get("added") else
                                (lambda m=m: pick_file(m)), "ports", dim=bool(m.get("added")))
-            self.card_end("ports")
-            self.label("Ⓐ add    Ⓑ back", "hint")
-            self.handlers.update(b=back, up=lambda: self.list_move(-1),
-                                 down=lambda: self.list_move(1))
-            self.win.show_all()
-            first = next((x for x in self.list.get_children() if x.get_selectable()), None)
-            if first:
-                self.list.select_row(first)
-                first.grab_focus()
 
         # -- Online: every lobby, by emulator, then by game
         def online_count(self):
@@ -15025,7 +15110,7 @@ def ui_classes():
             if not data:
                 return []
             return [r for emu in data["listing"] for grp in emu["groups"] for r in grp["rows"]
-                    if r["kind"] in ("lobby", "room")]
+                    if r["kind"] in ("lobby", "room") and r.get("why") != NOT_YOURS]
 
         def load_online(self):
             data = {"at": time.time(), "errors": []}
@@ -15082,7 +15167,8 @@ def ui_classes():
                     for r in grp["rows"]:
                         self.online_row(emu, grp, r)
                 self.online_card_end(emu)
-            self.label("Ⓐ choose    Ⓨ look again    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.label("Ⓐ choose    ◀ the list    Ⓨ look again    Ⓛ Ⓡ switch list    "
+                       "Ⓑ close", "hint")
             self.win.show_all()
             first = next((r for r in self.list.get_children() if r.get_selectable()), None)
             if first:
@@ -15180,8 +15266,12 @@ def ui_classes():
         def online_game_header(self, emu, grp, first=False):
             n = sum(r["kind"] in ("lobby", "room") for r in grp["rows"])
             noun = ("room", "rooms") if emu["emu"] == "eden" else ("lobby", "lobbies")
-            self.card_section(grp["title"], f"{n} {noun[n != 1]}" if n else "On this PC",
-                              emu["emu"], first)
+            count = f"{n} {noun[n != 1]}" if n else "On this PC"
+            if grp.get("game") is None and emu["emu"] != "ports":
+                count += "  ·  not in your library"
+            elif n and not grp.get("installed", True):
+                count += "  ·  on your NAS"
+            self.card_section(grp["title"], count, emu["emu"], first)
 
         def online_card_end(self, emu):
             self.card_end(emu["emu"])
@@ -15194,9 +15284,13 @@ def ui_classes():
                 title = f"{'🔒 ' if lob['password'] else ''}{lob['name'] or 'A NetPlay game'}"
                 facts = [f"{lob['players']} playing", lob["region"],
                          f"Dolphin {lob['version']}"]
-                if r["why"]:
+                if r["why"] and r["why"] != NOT_YOURS:
                     facts.append(r["why"])
+                if r["ok"] and not grp.get("installed", True):
+                    facts.append("downloads the game first")
                 callback = (lambda: self.join_lobby(g, lob)) if r["ok"] else \
+                    (lambda: self.not_yours(grp["title"], "Dolphin NetPlay")) \
+                    if r["why"] == NOT_YOURS else \
                     (lambda: self.message("Can't join this one", f"It {r['why']}.", 0,
                                           self.show_grid))
             elif kind == "host":
@@ -15208,9 +15302,11 @@ def ui_classes():
                 facts = [f"{room['players']} of {room['max']} in the room"]
                 if room["description"]:
                     facts.append(room["description"])
-                if r["why"]:
+                if r["why"] and r["why"] != NOT_YOURS:
                     facts.append(r["why"])
-                callback = lambda: self.eden_online(g)
+                callback = (lambda: self.not_yours(grp["title"], "Eden")) \
+                    if r["why"] == NOT_YOURS else (lambda: self.need_game(
+                        g, lambda: self.eden_online(g), self.show_grid))
             elif kind == "eden":
                 title, facts = "Open Eden's rooms", ["Join a room or make your own"]
                 callback = lambda: self.eden_online(g)
@@ -15221,13 +15317,33 @@ def ui_classes():
                          "Linux" if p.get("os") != "windows" else "Windows (Proton)"]
                 callback = lambda: self.port_play(port_row(p), self.show_grid)
             closed = kind in ("lobby", "room") and not r.get("ok", True)
-            tag = ("Locked" if closed and "password" in r.get("why", "") else
+            tag = ("No game" if r.get("why") == NOT_YOURS else
+                   "Locked" if closed and "password" in r.get("why", "") else
                    "Can't join" if closed else
                    "Join" if kind in ("lobby", "room") else
                    "Host" if kind == "host" else "Play" if kind == "port" else "Open")
             self.card_tile(title.replace("🔒 ", ""), "  ·  ".join(x for x in facts if x), tag,
                            "off" if closed else "go" if tag == "Join" else "own", callback,
                            emu["emu"], dim=closed)
+
+        def not_yours(self, title, how):
+            self.message(f"{title} isn't in your Game Library",
+                         f"To join a {how} game you need it too. Put your copy in your NAS "
+                         "library and it shows up here, ready to join.", 0, self.show_grid)
+
+        def need_game(self, game, then, back):
+            """then() when the game is on this PC; otherwise asked first, since
+            it downloads from the NAS before anything starts."""
+            if is_installed(game):
+                return then()
+            size = f" ({human(game['size'])})" if game.get("size") else ""
+            self.page(f"Download {game['title']} first?",
+                      f"It isn't on this PC yet. It downloads from your NAS{size} first, "
+                      "then you're in. An open lobby can fill up or start meanwhile.",
+                      "Ⓐ choose    Ⓑ back")
+            self.choices([("Download it, then join", None, then), ("Not now", None, back)])
+            self.handlers["b"] = back
+            self.finish_page()
 
         def refresh_online(self):
             self.online = None
@@ -15247,7 +15363,8 @@ def ui_classes():
                 self.copy(game, session, lambda: self.run_netplay(
                     game, launcher, player, None, version, code=lob["code"]),
                     self.show_grid)
-            self.ask_player(game, chose, self.show_grid)
+            self.need_game(game, lambda: self.ask_player(game, chose, self.show_grid),
+                           self.show_grid)
 
         # -- Mods: every game of yours that takes mods, like a store
         def mod_store_rows(self):
@@ -15288,9 +15405,7 @@ def ui_classes():
             tool = decomps_tool()
             self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
                                  b=self.quit, up=lambda: self.list_move(-1),
-                                 down=lambda: self.list_move(1),
-                                 left=lambda: self.list_jump(-1),
-                                 right=lambda: self.list_jump(1))
+                                 down=lambda: self.list_move(1))
             data = getattr(self, "mod_store", None)
             if data is None:
                 self.label("Looking at your games' mods…", "facts")
@@ -15408,7 +15523,7 @@ def ui_classes():
                                    lambda r=r: self.port_page(r, back_to=self.mods_back),
                                    "dolphin")
                 self.card_end("dolphin")
-            self.label("Ⓐ open    ◀ ▶ jump a section    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.label("Ⓐ open    ◀ the list    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
             self.win.show_all()
             first = next((x for x in self.list.get_children() if x.get_selectable()), None)
             if first:
@@ -15566,6 +15681,8 @@ def ui_classes():
                     self.label(group.upper(), "nav-group", items, wrap=False)
                 line = Gtk.Box(spacing=12)
                 line.get_style_context().add_class("nav-on" if i == self.tab else "nav")
+                if i == self.tab and self.in_side:
+                    line.get_style_context().add_class("nav-focus")
                 icon = Gtk.Label(label=NAV_ICONS.get(tname, "🎮"))
                 icon.get_style_context().add_class("nav-icon")
                 line.pack_start(icon, False, False, 0)
@@ -15584,6 +15701,7 @@ def ui_classes():
                 items.pack_start(click, False, False, 0)
                 if i == self.tab:
                     active = line
+            self.side_line = active
             scroll = Gtk.ScrolledWindow()
             scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
             scroll.add(items)
@@ -15594,8 +15712,39 @@ def ui_classes():
                     scroll.get_vadjustment().clamp_page(a.y - 60, a.y + a.height + 60)
             items.connect("size-allocate", reveal)
             side.pack_start(scroll, True, True, 0)
-            self.label("Ⓛ Ⓡ  move between these", "nav-hint", side, wrap=False)
+            self.side_hint = self.label("↑ ↓ move    ▶ Ⓐ open" if self.in_side else
+                                        "Ⓛ Ⓡ or ◀  move between these", "nav-hint", side,
+                                        wrap=False)
             return side
+
+        def side_enter(self):
+            """◀ from the page's left edge: the cursor on the sidebar."""
+            self.in_side = True
+            if getattr(self, "side_line", None) is not None:
+                self.side_line.get_style_context().add_class("nav-focus")
+            if getattr(self, "side_hint", None) is not None:
+                self.side_hint.set_text("↑ ↓ move    ▶ Ⓐ open")
+            if self.list is not None:
+                self.list.unselect_all()
+            if self.flow is not None:
+                self.flow.unselect_all()
+
+        def side_leave(self):
+            """▶ (or Ⓐ, Ⓑ) on the sidebar: back to the page, on its first item."""
+            self.in_side = False
+            if getattr(self, "side_line", None) is not None:
+                self.side_line.get_style_context().remove_class("nav-focus")
+            if getattr(self, "side_hint", None) is not None:
+                self.side_hint.set_text("Ⓛ Ⓡ or ◀  move between these")
+            if self.flow is not None:
+                kids = self.flow.get_children()
+                if kids:
+                    self.select_card(self.flow, kids[0])
+            elif self.list is not None:
+                first = next((r for r in self.list.get_children() if r.get_selectable()), None)
+                if first:
+                    self.list.select_row(first)
+                    first.grab_focus()
 
         def go_tab(self, i):
             """A sidebar line clicked with the mouse."""
