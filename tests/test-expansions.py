@@ -383,6 +383,11 @@ def test_torch_port_rom():
             if len(pressed) == 2:            # the port makes its data after the second Yes
                 with open(os.path.join(port, "kart.o2r"), "w") as fh:
                     fh.write("made")
+    looks = []
+
+    def asking(display, title):
+        looks.append(title)
+        return len(looks) % 3 == 0           # the question is up only some of the time
 
     class Proc:
         @staticmethod
@@ -392,12 +397,14 @@ def test_torch_port_rom():
     d.time.sleep = lambda s: real(0.01)
     try:
         t = d.answer_first_start(port, Proc, types.SimpleNamespace(gamemenu=Menu),
-                                 log=lambda m: None)
+                                 log=lambda m: None, asking=asking)
         t.join(5)
     finally:
         d.time.sleep = real
     check("its question answered Yes until the data is there, then left alone",
           pressed, [(":9", "Return"), (":9", "Return")])
+    check("Enter only while the question is on the screen",
+          (len(looks), set(looks)), (6, {"No O2R Files"}))
     check("not when the data is already there",
           d.answer_first_start(port, Proc, types.SimpleNamespace(gamemenu=Menu)), None)
 

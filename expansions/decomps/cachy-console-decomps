@@ -714,9 +714,32 @@ def place_torch_rom(folder, games, log=say):
     return ""
 
 
-def answer_first_start(folder, proc, gm, log=say):
+ROM_QUESTION = "No O2R Files"     # the title of the port's first-start question
+
+
+def window_titled(display_name, title):
+    """Whether a window with this title is on the display."""
+    from Xlib import display as xdisplay
+    d = xdisplay.Display(display_name)
+    try:
+        todo = [d.screen().root]
+        while todo:
+            win = todo.pop()
+            try:
+                if win.get_wm_name() == title:
+                    return True
+                todo += win.query_tree().children
+            except Exception:  # noqa: BLE001 -- a window that went away meanwhile
+                continue
+        return False
+    finally:
+        d.close()
+
+
+def answer_first_start(folder, proc, gm, log=say, asking=window_titled):
     """The port's one question on its first start ("Generate one now?")
-    answered Yes with Enter until its game data is there."""
+    answered Yes with Enter -- only while that question is on the screen,
+    so no key ever reaches the game itself."""
     menu_mod = getattr(gm, "gamemenu", None)
     if menu_mod is None or torch_data_made(folder):
         return None
@@ -729,10 +752,12 @@ def answer_first_start(folder, proc, gm, log=say):
         time.sleep(4)
         while proc.poll() is None and time.time() < until and not torch_data_made(folder):
             try:
-                menu_mod.press_key(display, "Return")
+                if asking(display, ROM_QUESTION):
+                    menu_mod.press_key(display, "Return")
+                    time.sleep(3)           # the answer taken in before looking again
             except Exception:  # noqa: BLE001 -- the player can still answer it
                 return
-            time.sleep(2.5)
+            time.sleep(0.5)
         if torch_data_made(folder):
             log("The game's data was made from your ROM; it starts like this from now on.")
     t = threading.Thread(target=run, daemon=True)
