@@ -493,6 +493,7 @@ SKIP_WORDS = ("bios", "saves", "save", "keys", "firmware", "prodkeys")
 # Where the Decomps & PC ports expansion keeps its downloads on the NAS: not
 # console games, so the scan leaves it to the expansion.
 PORTS_FOLDER = "PC Ports"
+MODS_FOLDER = "Mods"                 # the Decomps expansion's mods, never games
 # What to launch when a game folder holds several files: a playlist or cue
 # sheet names the rest, so it goes first.
 LAUNCH_ORDER = (".m3u", ".cue", ".gdi", ".ccd", ".toc", ".chd", ".rvz", ".iso", ".cso",
@@ -939,7 +940,7 @@ def scan_library(root, parsers, aliases, depth=4, rules=None, report=None):
             rel = os.path.relpath(path, root)
             if rel.lower() in ignore or name.lower() in ignore:
                 continue
-            if level == 0 and name == PORTS_FOLDER:
+            if level == 0 and name in (PORTS_FOLDER, MODS_FOLDER):
                 continue
             key = norm(name)
             system = by_path.get(rel.lower()) or aliases.get(key)
@@ -1788,7 +1789,8 @@ PANEL_WIDTH = 440
 PANEL_GAMES = 8          # games in Home's achievements panel
 # What each place is called down the left, and its picture.
 PAGE_TITLES = {"On this PC": "Home"}
-NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Online": "🌐",
+NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Mods": "🧩",
+             "Online": "🌐",
              "Achievements": "🏆", "Saves": "💾",
              "Not recognised": "❔", "Check": "🩺"}
 NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
@@ -9713,6 +9715,29 @@ def port_game(folder, system, title):
             "rel": "", "port": True}
 
 
+def port_mods(tool, slug):
+    """A port's mods, as `cachy-console-decomps mods SLUG --json` gives them."""
+    try:
+        out = subprocess.run([tool, "mods", slug, "--json"], capture_output=True, text=True,
+                             timeout=60)
+        return json.loads(out.stdout or "null") or {}
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return {}
+
+
+def port_modded_save(tool, slug, player):
+    try:
+        out = subprocess.run([tool, "mods-save", slug, "--player", player, "--json"],
+                             capture_output=True, text=True, timeout=60)
+        return bool((json.loads(out.stdout or "null") or {}).get("exists"))
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return False
+
+
+def count_words(n):
+    return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
+
+
 def decomps_tool():
     """The Decomps & PC ports expansion's program, when it is added."""
     if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
@@ -10830,6 +10855,7 @@ def ui_classes():
             out = [("On this PC", here), ("All games", shown)]
             if decomps_tool():
                 out.append(("PC Ports", self.port_rows()))
+                out.append(("Mods", self.mod_store_rows()))
             out.append(("Online", self.online_count()))
             if achievements_on():
                 out.append(("Achievements", getattr(self, "ach_games", None) or []))
@@ -11574,6 +11600,7 @@ def ui_classes():
             sub = (f"{len(items)} game{'s' if len(items) != 1 else ''} ready to play"
                    if name == "On this PC" else
                    "PC versions you can make from the games on your NAS" if name == "PC Ports"
+                   else "Pick a game, add mods, play with them or without" if name == "Mods"
                    else "Open lobbies for your games, by emulator, busiest first" if name == "Online"
                    else "How far you are in each game" if name == "Achievements"
                    else
@@ -11626,6 +11653,11 @@ def ui_classes():
                 self.flow = None
                 scroll.destroy()
                 self.online_page()
+                return False
+            if name == "Mods":
+                self.flow = None
+                scroll.destroy()
+                self.mod_store_page()
                 return False
             if name == "Achievements":
                 self.flow = None
@@ -12055,10 +12087,13 @@ def ui_classes():
                     try:
                         out = subprocess.run([tool, "info", r["slug"], "--json"],
                                              capture_output=True, text=True, timeout=600)
-                        return json.loads(out.stdout or "null") or {"error": (
+                        got = json.loads(out.stdout or "null") or {"error": (
                             out.stderr.strip().splitlines() or ["no answer"])[-1]}
                     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                         return {"error": str(exc)}
+                    if got.get("installed") or r.get("installed"):
+                        got["mods_info"] = port_mods(tool, r["slug"])
+                    return got
                 self.busy(r.get("project") or r.get("name"), "Checking the build and your "
                           "game file…", work, lambda got: self.port_page(r, got, back_to))
                 return
@@ -12080,9 +12115,12 @@ def ui_classes():
                                  back)
                 self.busy(title, sub, work, done)
 
-            def play():
+            def play(mods):
                 self.port_play({**r, "installed": inst}, back,
-                               lambda: self.port_page(r, info, back_to))
+                               lambda: self.port_page(r, None, back_to), mods=mods)
+
+            mods = info.get("mods_info") or {}
+            mods_on = mods.get("on", 0)
 
             self.clear(wide=True)
             row = Gtk.Box(spacing=40)
@@ -12150,6 +12188,11 @@ def ui_classes():
                           "On your NAS: not yet; downloaded when you install it"))
             if inst:
                 lines.append((True, f"On this PC: version {inst.get('version')}"))
+            if inst and mods.get("folder"):
+                lines.append((True if mods_on else None, (
+                    f"Mods: {mods_on} on, used only when you play with mods" if mods_on else
+                    f"Mods: {len(mods.get('mods') or [])} added, none on" if mods.get("mods")
+                    else "Mods: none yet") + "; a game with mods has its own save"))
             facts = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
             facts.get_style_context().add_class("port-facts")
             for ok, text in lines:
@@ -12172,7 +12215,23 @@ def ui_classes():
                 info.get("ready", True)
             items = []
             if inst:
-                items.append(("Play", "Your save comes from the NAS and goes back after", play))
+                plain = ("Play without mods" if mods_on else "Play",
+                         ("The game as it came, with your normal save" if mods_on else
+                          "Your save comes from the NAS and goes back after"),
+                         lambda: play(False))
+                if mods_on:
+                    modded = (f"Play with mods ({mods_on})",
+                              "Its own save, kept apart from your normal one",
+                              lambda: play(True))
+                    items += [modded, plain] if mods.get("play_with") else [plain, modded]
+                else:
+                    items.append(plain)
+                if mods.get("folder"):
+                    items.append(("Mods", (f"{mods_on} on  ·  switch them on or off, find more"
+                                           if mods.get("mods") else
+                                           "Find mods for it; your game itself never changes"),
+                                  lambda: self.mods_page(r, lambda: self.port_page(
+                                      r, None, back_to))))
                 if build.get("version") and build["version"] != inst.get("version"):
                     items.append(("Update", f"To {build['version']}, saves and settings kept",
                                   lambda: run_tool("install", "Updating…",
@@ -12266,31 +12325,224 @@ def ui_classes():
                 self.list.select_row(first)
                 first.grab_focus()
 
-        def port_play(self, r, done, back=None):
+        def port_play(self, r, done, back=None, mods=None):
             """Who's playing, which save if it changed in two places, then the
-            port: the player's save from the NAS before, back there after."""
+            port: the player's save from the NAS before, back there after.
+            mods: True with its mods (and their own save), False as it came,
+            None the way it was played last."""
             tool = decomps_tool()
             inst = r.get("installed") or {}
             back = back or done
-            pgame = port_game(os.path.basename(inst.get("folder", "")),
+            if mods is None:
+                mods = bool(inst.get("play_mods")) and port_mods(tool, r["slug"]).get("on", 0) > 0
+            folder = os.path.basename(inst.get("folder", ""))
+            pgame = port_game(f"{folder} (mods)" if mods else folder,
                               next((g["system"] for gid in r.get("owned") or []
                                     for g in [find_game(gid, self.games)] if g),
                                    r.get("console", "")),
-                              f"{r['name']} ({r['project']})")
+                              f"{r['name']} ({r['project']})" + (" with mods" if mods else ""))
 
             def chose(player):
+                if mods and not port_modded_save(tool, r["slug"], player):
+                    return self.ask_mods_start(r, player, lambda how: go(player, how),
+                                               lambda: self.ask_player(pgame, chose, back))
+                go(player, "fresh")
+
+            def go(player, how):
                 if save_conflicts(player, pgame):
-                    return self.ask_conflict(pgame, player, lambda: start(player), back)
-                start(player)
+                    return self.ask_conflict(pgame, player, lambda: start(player, how), back)
+                start(player, how)
 
-            def start(player):
+            def start(player, how):
                 def work():
-                    return subprocess.run([tool, "play", r["slug"], "--player",
-                                           player]).returncode
+                    return subprocess.run([tool, "play", r["slug"], "--player", player,
+                                           "--mods" if mods else "--no-mods",
+                                           "--mods-start", how]).returncode
 
-                self.busy(f"Playing {r['name']}", f"{player}'s save comes from the NAS and "
-                          "goes back there when you close the game.", work, lambda code: done())
+                self.busy(f"Playing {r['name']}" + (" with mods" if mods else ""),
+                          f"{player}'s " + ("modded save" if mods else "save") +
+                          " comes from the NAS and goes back there when you close the game.",
+                          work, lambda code: done())
             self.ask_player(pgame, chose, back)
+
+        def ask_mods_start(self, r, player, then, back):
+            """A player's first game with mods: from their save, or a new one."""
+            self.page(f"{player}'s first game with mods",
+                      "A game with mods keeps its own save, so your normal save is never "
+                      "changed by it. Where should this one start?", "Ⓐ choose    Ⓑ back")
+            self.choices([("Start from my save", "A copy of your normal save; the normal "
+                           "one stays as it is", lambda: then("copy")),
+                          ("Start fresh", "A new game, with the mods from the beginning",
+                           lambda: then("fresh")),
+                          ("Back", None, back)])
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def mods_page(self, r, back, info=None, selected=0):
+            """The port's mods: each on or off, removed, or more found."""
+            tool = decomps_tool()
+            if info is None:
+                self.busy(r.get("project") or r.get("name"), "Looking at its mods…",
+                          lambda: port_mods(tool, r["slug"]),
+                          lambda got: self.mods_page(r, back, got, selected))
+                return
+            title = r.get("project") or r.get("name")
+            again = lambda sel=0: self.mods_page(r, back, None, sel)  # noqa: E731
+
+            def run(args, sel, done_title=None):
+                def work():
+                    out = subprocess.run([tool, *args], capture_output=True, text=True)
+                    lines = (out.stdout + out.stderr).strip().splitlines()
+                    return out.returncode == 0, lines[-1] if lines else ""
+
+                def done(res):
+                    ok, text = res
+                    if ok and not done_title:
+                        return again(sel)
+                    self.message(done_title if ok else "Not done",
+                                 text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
+                                 lambda: again(sel))
+                return work, done
+
+            self.page(f"{title}  ·  Mods",
+                      "Mods load only when you play with mods, and that game keeps its own "
+                      "save. Playing without mods is always the game as it came.",
+                      "Ⓐ on / off    Ⓧ remove    Ⓑ back")
+            if info.get("error"):
+                self.label(info["error"], "facts")
+            rows = info.get("mods") or []
+            items = []
+            for i, m in enumerate(rows):
+                state = "On" if m.get("on") else ("Used by " + ", ".join(m["needed_by"])
+                                                  if m.get("needed") else "Off")
+                desc = (m.get("description") or "").strip()
+                detail = "  ·  ".join(x for x in (
+                    state, f"by {m['owner']}" if m.get("owner") else "",
+                    (f"{m.get('version')} → {m['newer']}" if m.get("newer")
+                     else m.get("version") or ""),
+                    desc[:70] + ("…" if len(desc) > 70 else ""))
+                    if x)
+
+                def toggle(m=m, i=i):
+                    work, done = run(["mods-off" if m.get("on") else "mods-on", r["slug"],
+                                      m["id"]], i)
+                    self.busy(m["name"], "Switching it " + ("off" if m.get("on") else "on")
+                              + "…", work, done)
+                mark = "●  " if m.get("on") else "◐  " if m.get("needed") else "○  "
+                items.append((mark + m["name"], detail, toggle))
+            news = len(info.get("updates") or {})
+            if news:
+                def update():
+                    work, done = run(["mods-update", r["slug"]], 0, "Mods updated")
+                    self.busy("Updating mods", "The newest versions go to your NAS.", work,
+                              done)
+                items.insert(0, (f"Update {news} mod{'s' if news != 1 else ''}",
+                                 "Their newest versions, on the NAS for every PC", update))
+                rows = [None, *rows]
+            if info.get("store"):
+                items.append(("Find mods", "On Thunderstore, most popular first",
+                              lambda: self.mods_find(r, lambda: again(len(rows)))))
+            items.append(("Your own mods", f"Put them in {info.get('nas') or 'Mods on your NAS'}"
+                          " and they show up here", lambda: self.message(
+                              "Your own mods", "Put a mod's folder or file in\n"
+                              f"{info.get('nas') or 'the Mods folder of your NAS library'}\n"
+                              "and it shows up here, off until you switch it on.", 0,
+                              lambda: again(len(rows)))))
+            items.append(("Back", None, back))
+            self.choices(items, selected=min(selected, len(items) - 1))
+
+            def remove():
+                row = self.list.get_selected_row()
+                i = row.get_index() if row else -1
+                if not 0 <= i < len(rows) or rows[i] is None:
+                    return
+                m = rows[i]
+
+                def yes():
+                    work, done = run(["mods-remove", r["slug"], m["id"]], 0, "Removed")
+                    self.busy(m["name"], "Removing it from the NAS…", work, done)
+                self.page(f"Remove {m['name']}?",
+                          "It is taken off the NAS and every PC. Your saves are kept."
+                          if m.get("source") != "own" else
+                          "It is switched off; its file on the NAS is yours and stays.",
+                          "Ⓐ choose    Ⓑ back")
+                self.choices([("Remove it", None, yes), ("Keep it", None, lambda: again(i))])
+                self.handlers["b"] = lambda: again(i)
+                self.finish_page()
+            self.handlers.update(b=back, x=remove)
+            self.finish_page()
+
+        def mods_find(self, r, back, found=None):
+            """Thunderstore's mods for the port, most popular first: Ⓐ adds one."""
+            tool = decomps_tool()
+            if found is None:
+                def work():
+                    try:
+                        out = subprocess.run([tool, "mods-find", r["slug"], "--json"],
+                                             capture_output=True, text=True, timeout=120)
+                        return json.loads(out.stdout or "null") or {"error": (
+                            out.stderr.strip().splitlines() or ["no answer"])[-1]}
+                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                        return {"error": str(exc)}
+                self.busy("Find mods", "Asking Thunderstore…", work,
+                          lambda got: self.mods_find(r, back, got))
+                return
+            if isinstance(found, dict):
+                return self.message("Thunderstore didn't answer",
+                                    found["error"].replace("cachy-console-decomps: ", ""), 1,
+                                    back)
+            self.clear(wide=True)
+            self.label(f"{r.get('project') or r.get('name')}  ·  Find mods", "title")
+            self.label("Most popular first. A mod and what it needs go to your NAS, so every "
+                       "PC has them; your game itself never changes.", "subtitle")
+            self.card_list()
+            self.card_header("Thunderstore", [f"{len(found)} mods"], "ports")
+            for m in found[:150]:
+                facts = "  ·  ".join(x for x in (
+                    f"by {m['owner']}" if m.get("owner") else "",
+                    f"{count_words(m.get('downloads', 0))} downloads",
+                    human(m["size"]) if m.get("size") else "",
+                    f"needs {len(m['deps'])} more" if m.get("deps") else "",
+                    (m.get("description") or "")[:60]) if x)
+
+                def add(m=m):
+                    def work():
+                        out = subprocess.run([tool, "mods-add", r["slug"], m["id"]],
+                                             capture_output=True, text=True)
+                        lines = (out.stdout + out.stderr).strip().splitlines()
+                        return out.returncode == 0, lines[-1] if lines else ""
+
+                    def done(res):
+                        ok, text = res
+                        self.message(f"{m['name']} is on" if ok else "Not added",
+                                     "It loads when you play with mods." if ok else
+                                     text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
+                                     back)
+                    self.busy(m["name"], "Downloading it to your NAS…", work, done)
+
+                def ask_big(m=m, add=add):
+                    if m.get("size", 0) < 500 << 20:
+                        return add()
+                    again = lambda: self.mods_find(r, back, found)  # noqa: E731
+                    self.page(f"Add {m['name']}?", f"It is {human(m['size'])}: it downloads "
+                              "to your NAS once, and every PC copies it from there.",
+                              "Ⓐ choose    Ⓑ back")
+                    self.choices([("Download it", None, add), ("Not now", None, again)])
+                    self.handlers["b"] = again
+                    self.finish_page()
+                self.card_tile(m["name"], facts, "Added" if m.get("added") else "Add",
+                               "own" if m.get("added") else "go",
+                               (lambda: None) if m.get("added") else ask_big, "ports",
+                               dim=bool(m.get("added")))
+            self.card_end("ports")
+            self.label("Ⓐ add    Ⓑ back", "hint")
+            self.handlers.update(b=back, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            first = next((x for x in self.list.get_children() if x.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
 
         # -- Online: every lobby, by emulator, then by game
         def online_count(self):
@@ -12522,6 +12774,122 @@ def ui_classes():
                     self.show_grid)
             self.ask_player(game, chose, self.show_grid)
 
+        # -- Mods: every game of yours that takes mods, like a store
+        def mod_store_rows(self):
+            data = getattr(self, "mod_store", None)
+            if data is None and not getattr(self, "mod_store_loading", False):
+                self.mod_store_loading = True
+                threading.Thread(target=self.load_mod_store, daemon=True).start()
+            return (data or {}).get("rows") or []
+
+        def load_mod_store(self):
+            tool = decomps_tool()
+            data = {"rows": [], "error": ""}
+            try:
+                out = subprocess.run([tool, "mods-store", "--json"], capture_output=True,
+                                     text=True, timeout=180)
+                data["rows"] = json.loads(out.stdout or "[]")
+            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                data["error"] = str(exc)
+
+            def done():
+                self.mod_store_loading = False
+                self.mod_store = data
+                if self.tab_is("Mods") and self.flow is None:
+                    self.show_grid(keep=False)
+                return False
+            GLib.idle_add(done)
+
+        def mods_back(self):
+            self.mod_store = None           # what changed is read again
+            self.show_grid(keep=False)
+
+        def mod_store_page(self):
+            tool = decomps_tool()
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            data = getattr(self, "mod_store", None)
+            if data is None:
+                self.label("Looking at your games' mods…", "facts")
+                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+                self.win.show_all()
+                return
+            rows = data["rows"]
+            ports = {r["slug"]: r for r in self.port_rows()}
+            more = [r for r in ports.values() if r.get("takes_mods") and not r.get("installed")
+                    and not (r.get("build") or {}).get("none")]
+            if not rows and not more:
+                self.label(data.get("error") or "None of your games has a PC port that takes "
+                           "mods yet.", "facts")
+                self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+                self.win.show_all()
+                return
+
+            def game_of(r):
+                return next((find_game(i, self.games) for i in r.get("games") or
+                             r.get("owned") or [] if find_game(i, self.games)), None)
+
+            self.card_list()
+            updates = sum(r["updates"] for r in rows)
+            if rows:
+                self.card_header("Your games", [
+                    f"{len(rows)} game{'s' if len(rows) != 1 else ''}",
+                    f"{sum(r['on'] for r in rows)} mods on",
+                    f"{updates} update{'s' if updates != 1 else ''}" if updates
+                    else "every mod up to date"], "ports")
+                if updates:
+                    def update_all():
+                        def work():
+                            out = subprocess.run([tool, "mods-update"], capture_output=True,
+                                                 text=True)
+                            lines = (out.stdout + out.stderr).strip().splitlines()
+                            return out.returncode == 0, lines[-1] if lines else ""
+                        self.busy("Updating mods", "The newest versions go to your NAS, so "
+                                  "every PC has them.", work, lambda res: self.message(
+                                      "Mods updated" if res[0] else "Not every mod updated",
+                                      res[1].replace("cachy-console-decomps: ", ""),
+                                      0 if res[0] else 1, self.mods_back))
+                    self.card_tile("Update all mods", f"{updates} newer version"
+                                   f"{'s' if updates != 1 else ''} on Thunderstore", "Update",
+                                   "go", update_all, "ports")
+                for r in rows:
+                    g = game_of(r)
+                    facts = "  ·  ".join(x for x in (
+                        r.get("project") or "",
+                        f"{r['added']} added" if r["added"] else "no mods yet",
+                        f"{r['on']} on" if r["on"] else "",
+                        f"{r['updates']} update{'s' if r['updates'] != 1 else ''}"
+                        if r["updates"] else "",
+                        "plays with mods" if r.get("play_with") and r["on"] else "") if x)
+                    port = ports.get(r["slug"]) or {
+                        "slug": r["slug"], "name": r.get("name"), "project": r.get("project"),
+                        "owned": r.get("games") or [], "installed": {}}
+                    self.card_tile(g["title"] if g else r.get("name"), facts,
+                                   "Update" if r["updates"] else "Mods" if r["added"]
+                                   else "Get mods", "go",
+                                   lambda port=port: self.mods_page(port, self.mods_back),
+                                   "ports")
+                self.card_end("ports")
+            if more:
+                self.card_header("Set up a port to mod it", [
+                    f"{len(more)} more of your games take mods once their PC port is set "
+                    "up"], "dolphin")
+                for r in best_ports(more):
+                    g = game_of(r)
+                    self.card_tile(g["title"] if g else r.get("name"),
+                                   "  ·  ".join(x for x in (r.get("project"), port_tile_facts(r))
+                                                if x), "Set up", "own",
+                                   lambda r=r: self.port_page(r, back_to=self.mods_back),
+                                   "dolphin")
+                self.card_end("dolphin")
+            self.label("Ⓐ open    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.win.show_all()
+            first = next((x for x in self.list.get_children() if x.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
+
         def ports_back(self):
             self.port_open = None
             self.show_grid(keep=False)
@@ -12664,7 +13032,7 @@ def ui_classes():
             active = None
             group = None
             for i, (tname, titems) in enumerate(tabs):
-                g_name = ("Games" if tname in ("On this PC", "All games", "PC Ports") else
+                g_name = ("Games" if tname in ("On this PC", "All games", "PC Ports", "Mods") else
                           "Online" if tname == "Online" else
                           "Achievements" if tname == "Achievements" else
                           "More" if tname in NOT_GAME_TABS else "Consoles")

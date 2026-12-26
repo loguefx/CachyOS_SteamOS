@@ -18,6 +18,7 @@ import sys
 import tarfile
 import tempfile
 import threading
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -401,7 +402,7 @@ SAVE_PROGRAM = (b"#!/bin/sh\nmkdir -p \"$XDG_DATA_HOME/SaveKart\" saves\n"
 
 def real(*args):
     """The expansion with the real Game Library, in the throwaway home."""
-    return run([DECOMPS, *args], CACHY_DECOMPS_API=URL,
+    return run([DECOMPS, *args], CACHY_DECOMPS_API=URL, CACHY_THUNDERSTORE=URL,
                CACHY_GAMES_TOOL=os.path.join(REPO, "bin", "cachy-console-games"),
                CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="", CACHY_DECOMPS_TOOL="")
 
@@ -516,6 +517,183 @@ def test_port_saves():
           (0, "FROM THE OTHER PC"))
 
 
+MOD_PROGRAM = (b"#!/bin/sh\nmkdir -p saves\nprintf y >> saves/a.sav\n"
+               b"ls mods 2>/dev/null | tr '\\n' ' ' > \"$XDG_DATA_HOME/modkart-seen.txt\"\n"
+               b"exit 0\n")
+
+
+def mod_zip(files):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        for name, data in files.items():
+            z.writestr(name, data)
+    return buf.getvalue()
+
+
+def test_port_mods():
+    print("mods: only for a game with mods, which has saves of its own")
+    speed = mod_zip({"manifest.json": "{}", "icon.png": "png", "speed.nrm": "SPEED"})
+    lib = mod_zip({"manifest.json": "{}", "lib.nrm": "LIB"})
+    ROUTES["/package/download/Ann/Speed/1.0.0/"] = speed
+    ROUTES["/package/download/Ann/Lib/1.0.0/"] = lib
+    ROUTES["/c/mod-kart/api/v1/package/"] = [
+        {"full_name": "Ann-Speed", "name": "Speed", "owner": "Ann", "rating_score": 3,
+         "is_deprecated": False, "has_nsfw_content": False, "categories": [],
+         "versions": [{"version_number": "1.0.0", "description": "Faster karts.",
+                       "download_url": f"{URL}/package/download/Ann/Speed/1.0.0/",
+                       "file_size": len(speed), "downloads": 50, "icon": "",
+                       "dependencies": ["Ann-Lib-1.0.0"]}]},
+        {"full_name": "Ann-Lib", "name": "Lib", "owner": "Ann", "rating_score": 1,
+         "is_deprecated": False, "has_nsfw_content": False, "categories": [],
+         "versions": [{"version_number": "1.0.0", "description": "Needed by others.",
+                       "download_url": f"{URL}/package/download/Ann/Lib/1.0.0/",
+                       "file_size": len(lib), "downloads": 70, "icon": "",
+                       "dependencies": []}]},
+        {"full_name": "Bad-Old", "name": "Old", "owner": "Bad", "is_deprecated": True,
+         "has_nsfw_content": False, "versions": [{"version_number": "1", "dependencies": [],
+                                                  "download_url": "", "file_size": 1}]}]
+    kart = port("mod-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "ModKart")
+    kart["launcher"]["mods"] = {"path": "mods", "sources": [
+        {"provider": "thunderstore", "sourceUrl": "https://thunderstore.io/c/mod-kart/"}]}
+    items = ROUTES["/apps"]["items"]
+    ROUTES["/apps"] = {"items": [*items, kart], "isDone": True, "nextCursor": None}
+    release("mod-kart", "v1", MOD_PROGRAM)
+    real("catalog", "--refresh")
+    r = real("install", "mod-kart")
+    check("installed", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+        return
+    folder = os.path.join(ROOT, "data", "cachy-console", "ports", "ModKart")
+    program = open(os.path.join(folder, "game"), "rb").read()
+    seen = os.path.join(ROOT, "data", "modkart-seen.txt")
+    nas_plain = os.path.join(SAVES, "n64", "ModKart", "Alex", "port", "app", "saves", "a.sav")
+    nas_mods = os.path.join(SAVES, "n64", "ModKart (mods)", "Alex", "port", "app", "saves",
+                            "a.sav")
+    local = os.path.join(folder, "saves", "a.sav")
+
+    def text(path):
+        return open(path).read() if os.path.isfile(path) else None
+
+    r = real("mods-find", "mod-kart", "--json")
+    found = json.loads(r.stdout or "[]")
+    check("Thunderstore's mods for the port, busiest first, none deprecated",
+          [m["id"] for m in found], ["Ann-Lib", "Ann-Speed"])
+    r = real("mods-add", "mod-kart", "Ann-Speed")
+    check("a mod is added", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+    nas_mod_dir = os.path.join(GAMES, "Mods", "n64", "ModKart")
+    check("kept on the NAS, with what it needs",
+          sorted(os.listdir(nas_mod_dir)) if os.path.isdir(nas_mod_dir) else None,
+          ["Ann-Lib", "Ann-Speed", "mods.json"])
+    info = json.loads(real("mods", "mod-kart", "--json").stdout or "{}")
+    by = {m["id"]: m for m in info.get("mods", [])}
+    check("the one picked is on; the one it needs is used for it",
+          (by["Ann-Speed"]["on"], by["Ann-Lib"]["on"], by["Ann-Lib"]["needed_by"], info["on"]),
+          (True, False, ["Speed"], 2))
+    check("nothing is in the port's mods folder yet",
+          os.listdir(os.path.join(folder, "mods")) if os.path.isdir(
+              os.path.join(folder, "mods")) else [], [])
+
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    check("without mods: the port as it came", text(seen), "")
+    check("its save is the normal one", text(nas_plain), "y")
+
+    r = real("play", "mod-kart", "--player", "Alex", "--mods", "--mods-start", "fresh")
+    check("played with mods", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+    check("with mods: the ones on, and what they need, are in place", text(seen),
+          "lib.nrm speed.nrm ")
+    check("a game with mods has a save of its own on the NAS", text(nas_mods), "y")
+    check("the normal save on the NAS is untouched", text(nas_plain), "y")
+    check("and the normal save is back on this PC after", text(local), "y")
+    check("the mods folder is empty again", sorted(os.listdir(os.path.join(folder, "mods")))
+          if os.path.isdir(os.path.join(folder, "mods")) else [], [])
+    check("the port's own files never change", open(os.path.join(folder, "game"), "rb").read(),
+          program)
+
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    check("back without mods: the normal save goes on", (text(nas_plain), text(seen)),
+          ("yy", ""))
+    check("and the modded save is untouched", text(nas_mods), "y")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    check("with mods again: the modded save goes on", (text(nas_mods), text(nas_plain)),
+          ("yy", "yy"))
+    r = real("play", "mod-kart", "--player", "Alex")
+    check("played the way it was last played (with mods)", text(nas_mods), "yyy")
+
+    real("play", "mod-kart", "--player", "Bea", "--no-mods")
+    r = real("play", "mod-kart", "--player", "Bea", "--mods", "--mods-start", "copy")
+    bea_mods = os.path.join(SAVES, "n64", "ModKart (mods)", "Bea", "port", "app", "saves",
+                            "a.sav")
+    bea_plain = os.path.join(SAVES, "n64", "ModKart", "Bea", "port", "app", "saves", "a.sav")
+    check("a first game with mods can start from a copy of the normal save",
+          (text(bea_mods), text(bea_plain)), ("yy", "y"))
+    r = real("mods-save", "mod-kart", "--player", "Cat", "--json")
+    check("someone who never played with mods has no modded save",
+          json.loads(r.stdout or "{}").get("exists"), False)
+
+    # A crash mid-swap: the marker says what was half done; it is finished.
+    slot = os.path.join(ROOT, "state", "cachy-console", "decomps", "slots", "mod-kart")
+    os.makedirs(os.path.join(slot, "plain", "app", "saves"), exist_ok=True)
+    with open(os.path.join(slot, "plain", "app", "saves", "a.sav"), "w") as fh:
+        fh.write("PLAIN")
+    os.unlink(local)
+    with open(os.path.join(slot, "in-place"), "w") as fh:
+        fh.write("plain:in\n")
+    real("push-pending")
+    check("a swap a crash left half done is finished", (text(local), text(
+        os.path.join(slot, "in-place")).strip()), ("PLAIN", "plain"))
+    with open(local, "w") as fh:
+        fh.write("y")                    # as it was
+
+    with open(os.path.join(folder, "mods", "hand.nrm") if os.path.isdir(
+            os.path.join(folder, "mods")) else os.path.join(ROOT, "nope"), "w") as fh:
+        fh.write("HAND")
+    real("play", "mod-kart", "--player", "Alex", "--no-mods")
+    info = json.loads(real("mods", "mod-kart", "--json").stdout or "{}")
+    by = {m["id"]: m for m in info.get("mods", [])}
+    check("a mod put in the port's folder by hand doesn't load without mods", text(seen), "")
+    check("it is kept, on the NAS, as a mod to switch on",
+          ("added-by-hand" in by, os.path.isfile(os.path.join(nas_mod_dir, "added-by-hand",
+                                                              "hand.nrm"))), (True, True))
+    real("mods-off", "mod-kart", "Ann-Speed")
+    r = real("play", "mod-kart", "--player", "Alex", "--mods")
+    check("with every mod off, it plays as it came", ("No mods" in r.stdout, text(seen)),
+          (True, ""))
+
+    # A newer version on Thunderstore: found, updated on the NAS, still off.
+    speed2 = mod_zip({"manifest.json": "{}", "speed.nrm": "SPEED2"})
+    ROUTES["/package/download/Ann/Speed/1.1.0/"] = speed2
+    listing = ROUTES["/c/mod-kart/api/v1/package/"]
+    listing[0]["versions"].insert(0, {**listing[0]["versions"][0], "version_number": "1.1.0",
+                                      "file_size": len(speed2), "download_url":
+                                      f"{URL}/package/download/Ann/Speed/1.1.0/"})
+    real("mods-find", "mod-kart", "--refresh")
+    store = json.loads(real("mods-store", "--json").stdout or "[]")
+    row = next((x for x in store if x["slug"] == "mod-kart"), {})
+    check("the Mods tab: the game, its mods, and that one is newer",
+          (row.get("added"), row.get("updates")), (3, 1))
+    r = real("mods-update")
+    info = json.loads(real("mods", "mod-kart", "--json").stdout or "{}")
+    by = {m["id"]: m for m in info.get("mods", [])}
+    check("updated to the newest version, on the NAS",
+          (r.returncode, by["Ann-Speed"]["version"],
+           os.path.isfile(os.path.join(nas_mod_dir, "Ann-Speed", "Ann-Speed-1.1.0.zip")),
+           os.path.isfile(os.path.join(nas_mod_dir, "Ann-Speed", "Ann-Speed-1.0.0.zip"))),
+          (0, "1.1.0", True, False))
+    check("and switched on or off as it was", by["Ann-Speed"]["on"], False)
+    real("mods-on", "mod-kart", "Ann-Speed")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    placed = os.path.join(ROOT, "data", "cachy-console", "mods", "mod-kart", "Ann-Speed",
+                          "speed.nrm")
+    check("the new version is the one played", text(placed), "SPEED2")
+    check("nothing newer is left", real("mods-update").stdout.strip(),
+          "Every mod is up to date.")
+
+
 def run_port(folder):
     subprocess.run(["sh", os.path.join(folder, "game")], cwd=folder, check=True,
                    env={**os.environ, "HOME": ROOT, "XDG_DATA_HOME": os.path.join(ROOT, "data")},
@@ -567,7 +745,7 @@ def games_hooks(what, between=None):
 
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
-             test_builds_and_unpacking, test_port_saves):
+             test_builds_and_unpacking, test_port_saves, test_port_mods):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

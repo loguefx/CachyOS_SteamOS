@@ -3399,6 +3399,82 @@ def test_port_choices():
            "Recompilation  ·  Linux  ·  Online play"))
 
 
+def test_port_mods_screens():
+    print("PC ports: playing with or without mods, and the Mods screen")
+    check("download counts read at a glance",
+          [g.count_words(n) for n in (7, 4200, 58887)], ["7", "4k", "59k"])
+    fake = os.path.join(HOME, "fake-decomps")
+    calls = os.path.join(HOME, "fake-decomps.calls")
+    write(fake, "#!/bin/sh\necho \"$@\" >> " + calls + "\ncase \"$1\" in\n"
+          "info) echo '{\"installed\": {\"version\": \"1\"}, \"build\": {\"os\": \"linux\"}}';;\n"
+          "mods) echo '{\"mods\": [{\"id\": \"A-Hud\", \"name\": \"Hud\", \"on\": true, "
+          "\"needed\": true, \"needed_by\": []}, {\"id\": \"A-Lib\", \"name\": \"Lib\", "
+          "\"on\": false, \"needed\": true, \"needed_by\": [\"Hud\"]}], \"on\": 2, "
+          "\"folder\": \"mods\", \"store\": true, \"play_with\": false, \"nas\": \"/n\"}';;\n"
+          "mods-save) echo '{\"exists\": false}';;\nesac\n")
+    os.chmod(fake, 0o755)
+    check("a port's mods, as the expansion gives them", g.port_mods(fake, "p")["on"], 2)
+    check("whether a player has played it with mods", g.port_modded_save(fake, "p", "Alex"),
+          False)
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    old_tool = os.environ.get("CACHY_DECOMPS_TOOL")
+    os.environ["CACHY_DECOMPS_TOOL"] = fake
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    r = {"slug": "p", "name": "Kart", "project": "Kart PC", "owned": [], "kinds": ["recomp"],
+         "installed": {"version": "1", "folder": "/x/KartPC"}}
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def rows():
+        return [texts(x)[0] for x in st.list.get_children()]
+
+    steps = [lambda: st.port_page(r), lambda: seen.update(port=rows()),
+             lambda: st.mods_page(r, lambda: None), lambda: seen.update(mods=rows()),
+             lambda: st.handlers["a"](), lambda: None, lambda: None, lambda: None,
+             lambda: None,
+             lambda: st.ask_mods_start(r, "Alex", lambda how: seen.update(how=how),
+                                       lambda: None),
+             lambda: seen.update(start=rows()), lambda: st.handlers["a"](), Gtk.main_quit]
+
+    def step():
+        try:
+            steps.pop(0)()
+        except Exception as exc:  # noqa: BLE001
+            seen.setdefault("errors", []).append(repr(exc))
+        return bool(steps)
+    GLib.idle_add(lambda: (st.win.show_all(), GLib.timeout_add(250, step)) and False)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
+    Gtk.main()
+    if not steps:
+        GLib.source_remove(guard)
+    st.win.destroy()
+    if old_tool is None:
+        os.environ.pop("CACHY_DECOMPS_TOOL", None)
+    else:
+        os.environ["CACHY_DECOMPS_TOOL"] = old_tool
+    check("with mods on: two Play choices, as it came first unless played with mods last",
+          seen.get("port", [])[:3], ["Play without mods", "Play with mods (2)", "Mods"])
+    check("each mod shows whether it's on, or used by another",
+          seen.get("mods", [])[:3], ["●  Hud", "◐  Lib", "Find mods"])
+    check("Ⓐ switches the selected mod off",
+          "mods-off p A-Hud" in (open(calls).read() if os.path.exists(calls) else ""), True)
+    check("nothing went wrong on the screens", seen.get("errors"), None)
+    check("a first game with mods asks where to start, from a copy first",
+          (seen.get("start", [])[:2], seen.get("how")),
+          (["Start from my save", "Start fresh"], "copy"))
+
+
 def test_device_player_and_fetch_ahead():
     print("a device's own player, and each game kept on its newest save")
     game = snes()
@@ -3652,7 +3728,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_save_screens, test_health, test_second_device, test_tidy_library,
              test_full_nas_never_harms_a_save, test_carry_on_and_coop,
              test_switch_updates_dlc, test_saves_on_several_drives,
-             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_port_choices, test_cover_sources, test_cut_off_files,
+             test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_port_choices, test_port_mods_screens, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search):

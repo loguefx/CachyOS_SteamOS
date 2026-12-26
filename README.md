@@ -222,6 +222,18 @@ later in **Cachy Console → Expansions**:
   checksum, and no game files are ever downloaded. Each port you set up gets
   its own tile in Steam, and its saves sync to the NAS per player like every
   other game's. **PC Ports** in the sidebar lists them all, by game.
+- **Mods for PC ports**: **Mods** in the sidebar works like a store. Pick a
+  game, browse its port's mods on Thunderstore (most popular first) and add
+  one with Ⓐ: it and every mod it needs go to `Mods/<console>/<port>/` on
+  the NAS, so every PC has them. A port's page then offers **Play with mods**
+  and **Play without mods**, and its Steam tile plays the way you last
+  chose. Mods are only put in the port for a game with mods and taken out
+  after, so without mods it is always the game as it came. A game with mods
+  has its own save on the NAS (`<port> (mods)`), started from a copy of your
+  normal save or fresh, so the normal save is never touched. Mods are
+  updated once a day (or with **Update all**), keeping which ones are on.
+  Your own mods dropped into that NAS folder show up too. Mods come from
+  their authors, not checked by Cachy Console.
 
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,

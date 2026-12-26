@@ -388,6 +388,10 @@ ALL_SETTINGS = (
                      "saves and settings the "
                      "port made itself are carried over, and the version before is kept "
                      "until the new one has started once."),
+        Setting("DECOMPS_MODS_UPDATE", "bool", "Keep their mods up to date", "on",
+                hint="Once a day, the mods you added get their newest versions (and any "
+                     "mod a new version needs), on the NAS for every PC. Which mods are on "
+                     "stays as you set it."),
     )),
 )
 
