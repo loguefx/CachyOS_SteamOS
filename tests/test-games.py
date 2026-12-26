@@ -3440,7 +3440,7 @@ def test_port_mods_screens():
         return [texts(x)[0] for x in st.list.get_children()]
 
     steps = [lambda: st.port_page(r), lambda: seen.update(port=rows()),
-             lambda: st.mods_page(r, lambda: None), lambda: seen.update(mods=rows()),
+             lambda: st.mods_page(g.PortModSource(fake, r), lambda: None), lambda: seen.update(mods=rows()),
              lambda: st.handlers["a"](), lambda: None, lambda: None, lambda: None,
              lambda: None,
              lambda: st.ask_mods_start(r, "Alex", lambda how: seen.update(how=how),
@@ -3473,6 +3473,215 @@ def test_port_mods_screens():
     check("a first game with mods asks where to start, from a copy first",
           (seen.get("start", [])[:2], seen.get("how")),
           (["Start from my save", "Start fresh"], "copy"))
+
+
+def test_emulator_mods():
+    print("mods for emulator games: Eden, only for a game with mods, which has its own save")
+    import http.server
+    import zipfile as zf
+    tid = "0100ABCD12340000"
+    write(os.path.join(NAS, "Nintendo", "Switch", f"Kart Deluxe [{tid}][v0].nsp"), "kart")
+    seen = os.path.join(HOME, "eden-seen.txt")
+    eden_data = os.path.join(HOME, ".local", "share", "eden")
+    save_dir = os.path.join(eden_data, "nand", "user", "save", "0000000000000000", "U1", tid)
+    write(os.path.join(LAUNCHERS, "eden.sh"), f"""#!/bin/sh
+echo "eden $*" >> "{LOG}"
+mkdir -p "{save_dir}"
+[ -n "$FAKE_PLAY" ] && echo "$FAKE_PLAY" >> "{save_dir}/save.bin"
+ls "{eden_data}/load/{tid}" 2>/dev/null | tr '\\n' ' ' > "{seen}"
+exit 0
+""", 0o755)
+
+    def mod_zip(files):
+        buf = io.BytesIO()
+        with zf.ZipFile(buf, "w") as z:
+            for n, d in files.items():
+                z.writestr(n, d)
+        return buf.getvalue()
+    good = mod_zip({"Speed Mod/romfs/data.bin": "SPEED", "Speed Mod/readme.txt": "hi"})
+    good2 = mod_zip({"Speed Mod/romfs/data.bin": "SPEED2"})
+    bad = mod_zip({"readme.txt": "not a mod"})
+    import hashlib
+    files = {"/dl/1": good, "/dl/2": bad, "/dl/3": good2}
+    state = {"updated": 100, "file": 1}
+
+    def mod(gb, name, fid, data):
+        return {"_sName": name, "_sVersion": "1", "_tsDateUpdated": state["updated"],
+                "_aSubmitter": {"_sName": "Ann"}, "_sDescription": "<b>Fast</b>",
+                "_aFiles": [{"_idRow": fid, "_sFile": f"mod{fid}.zip",
+                             "_nFilesize": len(data), "_sDownloadUrl": f"{URL[0]}/dl/{fid}",
+                             "_sMd5Checksum": hashlib.md5(data).hexdigest(),
+                             "_sAvResult": "clean", "_tsDateAdded": fid}]}
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            path = self.path.split("?")[0]
+            if path in files:
+                body = files[path]
+            elif path.endswith("/NameMatch"):
+                body = json.dumps({"_aRecords": [{"_idRow": 77, "_sName": "Kart Deluxe"}]})
+            elif path.endswith("/Mod/Index"):
+                body = json.dumps({"_aMetadata": {"_bIsComplete": True}, "_aRecords": [
+                    {"_idRow": 11, "_sName": "Speed Mod", "_bHasFiles": True,
+                     "_tsDateUpdated": state["updated"], "_aSubmitter": {"_sName": "Ann"},
+                     "_aRootCategory": {"_sName": "Gameplay"}, "_nLikeCount": 5},
+                    {"_idRow": 12, "_sName": "Readme Only", "_bHasFiles": True,
+                     "_tsDateUpdated": 1, "_aRootCategory": {"_sName": "Other"}},
+                    {"_idRow": 13, "_sName": "Rated", "_bHasFiles": True,
+                     "_bHasContentRatings": True}]})
+            elif path.endswith("/Mod/11"):
+                fid = state["file"]
+                body = json.dumps(mod(11, "Speed Mod", fid, files[f"/dl/{fid}"]))
+            elif path.endswith("/Mod/12"):
+                body = json.dumps(mod(12, "Readme Only", 2, bad))
+            else:
+                self.send_response(404)
+                self.end_headers()
+                return
+            body = body.encode() if isinstance(body, str) else body
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    URL = [f"http://127.0.0.1:{srv.server_address[1]}"]
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    old_gb = g.GAMEBANANA
+    g.GAMEBANANA = URL[0]
+    try:
+        quiet(g.cmd_scan, None)
+        game = next((x for x in g.read_library() if x["title"].startswith("Kart Deluxe")), None)
+        check("the Switch game is in the library", bool(game), True)
+        if not game:
+            return
+        check("its title id names Eden's mod folder", g.mod_target_id(game), tid)
+        found = g.gb_listing(game)
+        check("GameBanana's mods for it, none with content ratings",
+              [m["name"] for m in found], ["Speed Mod", "Readme Only"])
+        code, out = quiet(g.cmd_mods, argparse.Namespace(action="add", id=game["id"], mod="11",
+                                                         file=None, refresh=False, json=False))
+        check("a mod is added", code, 0)
+        nas_mods = os.path.join(NAS, "Mods", "switch", g.safe_name(game["stem"]))
+        check("kept on the NAS beside the games",
+              os.path.isfile(os.path.join(nas_mods, "gb-11", "mod1.zip")), True)
+        code, out = quiet(g.cmd_mods, argparse.Namespace(action="add", id=game["id"], mod="12",
+                                                         file=None, refresh=False, json=False))
+        check("one the emulator can't load is refused, nothing kept",
+              (code, os.path.exists(os.path.join(nas_mods, "gb-12", "mod2.zip"))), (1, False))
+
+        def go(player, fake, **kw):
+            os.environ["FAKE_PLAY"] = fake
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player=player,
+                                                        save=None, no_ui=True, **kw))
+
+        def nas_save(player, modded=False):
+            gm = g.modded_game(game) if modded else game
+            d = g.player_save_dir(player, gm)
+            for r, _dirs, fs in os.walk(d):
+                if "save.bin" in fs and "history" not in r:
+                    return read(os.path.join(r, "save.bin"))
+            return None
+
+        code, out = go("Alex", "p1", mods=False, mods_start="fresh")
+        check("without mods: Eden loads none", (code, read(seen)), (0, ""))
+        check("the normal save is on the NAS", nas_save("Alex"), "p1\n")
+        code, out = go("Alex", "m1", mods=True, mods_start="copy")
+        check("with mods: the ones on are where Eden loads them", (code, read(seen)),
+              (0, "Speed Mod "))
+        check("a game with mods has its own save, started from a copy of the normal one",
+              nas_save("Alex", modded=True), "p1\nm1\n")
+        check("the normal save is untouched", nas_save("Alex"), "p1\n")
+        check("Eden's mod folder is empty again",
+              os.listdir(os.path.join(eden_data, "load", tid)), [])
+        code, out = go("Alex", "p2", mods=False, mods_start="fresh")
+        check("back without mods: the normal save goes on", (nas_save("Alex"), read(seen)),
+              ("p1\np2\n", ""))
+        check("and the modded save stays as it was", nas_save("Alex", modded=True),
+              "p1\nm1\n")
+        code, out = go("Alex", "m2", mods=None, mods_start="fresh")
+        check("played as it was last played (without mods)", nas_save("Alex"), "p1\np2\nm2\n")
+        g.set_play_mods(game, True)
+        go("Alex", "m3", mods=None, mods_start="fresh")
+        check("its Steam tile plays the way it was last chosen (with mods)",
+              (nas_save("Alex", modded=True), read(seen)), ("p1\nm1\nm3\n", "Speed Mod "))
+
+        state["updated"], state["file"] = 200, 3
+        g.write_json(os.path.join(g.STATE_DIR, "gamebanana", "77.json"), {})
+        rows = g.game_mods_store(g.read_library())
+        row = next((r for r in rows if r["id"] == game["id"]), {})
+        check("the Mods tab: added, on, and an update", (row.get("added"), row.get("on"),
+                                                         row.get("updates")), (1, 1, 1))
+        check("updated to the newest file", g.update_game_mods(game, log=lambda m: None), 1)
+        local = os.path.join(g.game_mods_local(game), "gb-11", "Speed Mod", "romfs", "data.bin")
+        check("this PC has the new version, still on",
+              (read(local), g.game_mod_list(game)["gb-11"]["on"]), ("SPEED2", True))
+
+        write(os.path.join(eden_data, "load", tid, "MyOwn", "romfs", "x.bin"), "mine")
+        go("Alex", "p3", mods=False, mods_start="fresh")
+        mods = g.game_mod_list(game)
+        check("a mod someone put in Eden's folder doesn't load without mods, and is kept",
+              (read(seen), mods.get("added-by-hand", {}).get("on"),
+               os.path.isfile(os.path.join(nas_mods, "added-by-hand", "MyOwn", "romfs",
+                                           "x.bin"))), ("", False, True))
+    finally:
+        g.GAMEBANANA = old_gb
+        os.environ["FAKE_PLAY"] = ""
+        srv.shutdown()
+
+
+def test_mod_folders_dolphin_azahar():
+    print("mods for emulator games: Dolphin texture packs and Azahar's one mod folder")
+    ids = os.path.join(g.STATE_DIR, "mod-ids.json")
+    cache = g.read_json(ids, {})
+    gc = {"id": "gc-test", "system": "gc", "stem": "Wind (USA)", "title": "Wind", "rel": "x"}
+    n3 = {"id": "3ds-test", "system": "n3ds", "stem": "Pocket (USA)", "title": "Pocket",
+          "rel": "y"}
+    cache.update({"gc-test": "GZLE01", "3ds-test": "0004000000055D00"})
+    g.write_json(ids, cache)
+    for game, files in ((gc, {"GZLE01/tex1_1.png": "T1", "GZLE01/sub/tex2.dds": "T2"}),
+                        (n3, {"Pack/romfs/a.bin": "A", "Pack/code.ips": "IPS"})):
+        local = g.game_mods_local(game)
+        for rel, text in files.items():
+            write(os.path.join(local, "pack1", rel), text)
+        write(os.path.join(local, "pack1", ".cachy-console-version"), "own-stamp\n")
+        g.write_json(os.path.join(local, "mods.json"), {"pack1": {
+            "id": "pack1", "name": "HD Pack", "source": "own", "on": True, "deps": [],
+            "stamp": "own-stamp"}})
+    ini = g._dolphin_ini(gc, "dolphin")
+    write(ini, "[Core]\nCPUThread = False\n")
+    names = g.place_game_mods(gc, "dolphin", log=lambda m: None)
+    tex = g.emu_mod_dir(gc, "dolphin")
+    check("a texture pack in Dolphin's folder for the disc",
+          (names, sorted(os.path.relpath(os.path.join(r, f), tex) for r, _d, fs in os.walk(tex)
+                         for f in fs if not f.startswith("."))),
+          (["HD Pack"], ["HD Pack/sub/tex2.dds", "HD Pack/tex1_1.png"]))
+    check("with custom textures on for that game only", "HiresTextures = True" in read(ini),
+          True)
+    g.clear_game_mods(gc, "dolphin")
+    check("taken out after, and the game's settings exactly as they were",
+          (os.listdir(tex), read(ini)), ([], "[Core]\nCPUThread = False\n"))
+    g.place_game_mods(n3, "azahar", log=lambda m: None)
+    az = g.emu_mod_dir(n3, "azahar")
+    check("Azahar: the mod's contents straight in the game's one mod folder",
+          sorted(os.path.relpath(os.path.join(r, f), az) for r, _d, fs in os.walk(az)
+                 for f in fs if not f.startswith(".")), ["code.ips", "romfs/a.bin"])
+    g.clear_game_mods(n3, "azahar")
+    check("and emptied after", os.listdir(az), [])
+    check("a 3DS title id read from the cartridge header",
+          g.n3ds_tid(cart3ds(0x0004000000055D00)), "0004000000055D00")
+
+
+def cart3ds(tid):
+    path = os.path.join(HOME, "cart.3ds")
+    head = bytearray(0x200)
+    head[0x100:0x104] = b"NCSD"
+    head[0x108:0x110] = struct.pack("<Q", tid)
+    with open(path, "wb") as fh:
+        fh.write(bytes(head))
+    return path
 
 
 def test_device_player_and_fetch_ahead():
@@ -3731,7 +3940,8 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_nothing_to_send, test_controllers_matched, test_players_plugged, test_achievement_details, test_netplay, test_online_lobbies, test_port_choices, test_port_mods_screens, test_cover_sources, test_cut_off_files,
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
-             test_on_this_pc_sections_and_search):
+             test_on_this_pc_sections_and_search, test_emulator_mods,
+             test_mod_folders_dolphin_azahar):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

@@ -234,6 +234,19 @@ later in **Cachy Console → Expansions**:
   updated once a day (or with **Update all**), keeping which ones are on.
   Your own mods dropped into that NAS folder show up too. Mods come from
   their authors, not checked by Cachy Console.
+- **Mods for emulator games**: the same for Switch games in Eden, 3DS games
+  in Azahar, and GameCube/Wii texture packs in Dolphin. **Mods** on a game's
+  page (or **Find mods for a game** in the Mods tab) browses GameBanana for
+  it, most downloaded first; a mod with several files asks which. Each file
+  is checked against GameBanana's checksum and must have passed its virus
+  check, and a mod the emulator can't load is refused. Mods are kept in
+  `Mods/<console>/<game>/` on the NAS and put where the emulator loads them
+  (by the game's title or disc id) only for a game with mods, then taken
+  out; Dolphin's custom textures are switched on for that game only and its
+  settings put back exactly. A game with mods has its own save
+  (`<game> (mods)`), and the save not being played is always on the NAS
+  first: a game never starts while it can't be. Updated once a day
+  (`GAMES_MODS_UPDATE`), keeping which mods are on.
 
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,

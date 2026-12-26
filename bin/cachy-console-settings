@@ -332,6 +332,10 @@ ALL_SETTINGS = (
                      "its player's newest save, so taken offline it carries on from your "
                      "latest progress. A save changed here goes to the NAS first; nothing "
                      "is ever overwritten without being kept."),
+        Setting("GAMES_MODS_UPDATE", "bool", "Keep games' mods up to date", "on",
+                hint="Once a day, the mods you added to Switch, 3DS, GameCube and Wii games "
+                     "get their newest versions on the NAS. Which mods are on stays as you "
+                     "set it, and a game with mods keeps its own save."),
         Setting("GAMES_AFTER_PLAY", "choice", "When you finish playing", "keep",
                 (("keep", "Keep the game on this PC until I remove it"),
                  ("remove", "Delete it from this PC (it downloads again next time)")),

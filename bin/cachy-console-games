@@ -1288,6 +1288,9 @@ def read_library():
 
 
 def find_game(gid, games=None):
+    if gid.endswith("~mods"):           # a game played with mods: a game of its own in saves
+        g = find_game(gid[:-len("~mods")], games)
+        return modded_game(g) if g else None
     for g in games if games is not None else read_library():
         if g["id"] == gid:
             return g
@@ -1935,7 +1938,7 @@ def local_launch(game, cfg=None):
 
 def is_installed(game, state=None, cfg=None):
     state = state or load_state()
-    rec = state["games"].get(game["id"], {})
+    rec = state["games"].get(base_id(game["id"]), {})
     return bool(rec.get("installed")) and os.path.exists(local_launch(game, cfg))
 
 
@@ -4966,8 +4969,19 @@ class Session:
     """One press of Play: install if needed, the save, the emulator, the save
     back to the NAS, and the local copy removed if that is the mode."""
 
-    def __init__(self, game, cfg=None, log=say):
-        self.game, self.cfg, self.log = game, cfg or config(), log
+    def __init__(self, game, cfg=None, log=say, mods=None):
+        """mods: True with the game's mods (and their own save), False as it
+        came, None the way it was played last."""
+        game = plain_game(game) if game.get("modded") else game
+        self.cfg, self.log = cfg or config(), log
+        self.mods_start = "fresh"
+        if mods is None:
+            mods = plays_with_mods(game, self.cfg)
+        elif mods and not any(m.get("on") for m in game_mod_list(game, self.cfg).values()):
+            mods = False
+        self.modded = bool(mods) and mods_supported(game)
+        self.base = game
+        self.game = modded_game(game) if self.modded else game
         self.parsers = load_parsers()
         self.parser = pick_parser(game["system"], self.parsers)
         if not self.parser:
@@ -4975,6 +4989,10 @@ class Session:
                               " -- install one (EmuDeck has them all)")
         self.emu = emulator_key(launcher_path(self.parser["exe"]))
         self.roots = save_roots(self.emu)
+        if self.modded and self.emu not in MOD_SYSTEMS.get(game["system"], ()):
+            self.modded, self.game = False, game    # this emulator's mods aren't followed
+        if self.modded and EMULATORS.get(self.emu) and EMULATORS[self.emu].tree:
+            self.modded, self.game = False, game
 
     def has_nas_save(self, player):
         rec = read_save(player, self.game, self.cfg)
@@ -5024,9 +5042,40 @@ class Session:
             except OSError as exc:
                 self.log(f"Last time's save still can't reach the NAS ({exc}); it is kept "
                          "on this PC.")
+        if mods_supported(self.base) and self.emu in MOD_SYSTEMS[self.base["system"]]:
+            if self.modded != bool(load_state()["games"].get(self.base["id"], {})
+                                   .get("play_mods")):
+                set_play_mods(self.base, self.modded)
+            first = self.modded and not has_modded_save(self.base, player, self.cfg)
+            # The other of the game's two saves goes to the NAS first; never
+            # started while it can't, so neither is ever lost.
+            try:
+                leave_other(self.game, self.emu, self.roots, self.cfg, self.log)
+            except OSError as exc:
+                raise OSError(("Your save without mods" if self.modded else
+                               "Your modded save") + " hasn't reached the NAS yet, so the "
+                              "game waits rather than risk it. Try again once the NAS is "
+                              f"back ({exc}).") from exc
+            if self.modded:
+                names = place_game_mods(self.base, self.emu, self.cfg, self.log)
+                self.log(f"With mods: {', '.join(names) or 'none could be put in place'}")
+            else:
+                clear_game_mods(self.base, self.emu, self.cfg)
+        else:
+            first = False
         if self.roots or EMULATORS.get(self.emu):
             start = prepare_saves(self.game, player, choice, self.emu, self.roots,
                                   self.cfg, self.log)
+            if first and self.mods_start == "copy":
+                # Their first game with mods starts as a copy of their normal save.
+                plain = self.base
+                nas = read_save(player, plain, self.cfg)
+                if nas and nas.get("emulator") == self.emu:
+                    restore_files(save_files_dir(player, plain, self.emu, self.cfg),
+                                  self.roots, nas.get("files", []))
+                    start = set(start) | set(nas.get("files", []))
+                    self.log("Your modded game starts from a copy of your save; the normal "
+                             "one stays as it is.")
         else:
             start = set()
             self.log(f"{self.emu}: its saves are not followed, so they stay on this PC.")
@@ -5079,6 +5128,11 @@ class Session:
                     self.log(f"Cemu's other players could not be put back: {exc}")
             elif self.emu in ("dolphin", "primehack", "eden"):
                 unplug_players(log=self.log)
+            if self.modded:
+                try:
+                    clear_game_mods(self.base, self.emu, self.cfg)
+                except OSError as exc:
+                    self.log(f"The mods could not be taken out yet: {exc}")
             if buttons:
                 try:
                     if ctl.after_game(buttons):
@@ -5114,7 +5168,7 @@ class Session:
             sent = True
         state = load_state()
         state["last_player"] = player
-        state["games"].setdefault(self.game["id"], {})["played"] = time.time()
+        state["games"].setdefault(base_id(self.game["id"]), {})["played"] = time.time()
         save_state(state)
         if game_mode(self.game, cfg=self.cfg) == "remove":
             if sent:
@@ -5143,12 +5197,84 @@ def cmd_play(args):
     return play_cli(game, args)
 
 
+def cmd_mods(args):
+    """`mods ACTION [GAME] [MOD] [FILE]`: see the mods subcommand's help."""
+    games = read_library()
+    if args.action == "store":
+        rows = game_mods_store(games)
+        if args.json:
+            print(json.dumps(rows))
+        else:
+            for r in rows:
+                say(f"{r['title']}: {r['added']} added, {r['on']} on"
+                    + (f", {r['updates']} updated" if r["updates"] else ""))
+        return 0
+    if args.action == "update" and not args.id:
+        n = update_all_game_mods()
+        say(f"{n} mod{'s' if n != 1 else ''} updated." if n else "Every mod is up to date.")
+        return 0
+    game = find_game(args.id or "", games)
+    if not game:
+        warn(f"no game {args.id} in the library")
+        return 1
+    if not mods_supported(game):
+        warn(f"mods are followed for Switch (Eden), 3DS (Azahar) and GameCube/Wii (Dolphin) "
+             f"games; {game['title']} is {DISPLAY.get(game['system'], game['system'])}")
+        return 1
+    try:
+        if args.action == "list":
+            out = game_mods_summary(game)
+            if args.json:
+                print(json.dumps(out))
+            else:
+                for m in out["mods"]:
+                    say(f"[{'on ' if m.get('on') else 'off'}] {m['name']} {m.get('version', '')}"
+                        + ("  (updated)" if m.get("newer") else ""))
+            return 0
+        if args.action == "find":
+            have = game_mod_list(game)
+            rows = [{**m, "added": m["id"] in have}
+                    for m in gb_listing(game, refresh=args.refresh)]
+            if args.json:
+                print(json.dumps(rows))
+            else:
+                for m in rows[:60]:
+                    say(f"{m['gb']:>8}  {m['name'][:60]:60} {m['kind']}"
+                        + ("  added" if m["added"] else ""))
+            return 0
+        if args.action == "files" and args.mod:
+            rows = game_mod_files(game, str(args.mod).removeprefix("gb-"))
+            if args.json:
+                print(json.dumps(rows))
+            else:
+                for f in rows:
+                    say(f"{f['id']:>9}  {f['file']}  {human(f['size'])}")
+            return 0
+        if args.action == "add" and args.mod:
+            add_game_mod(game, str(args.mod).removeprefix("gb-"), args.file)
+            return 0
+        if args.action in ("on", "off", "remove") and args.mod:
+            set_game_mod(game, args.mod, on=args.action == "on",
+                         remove=args.action == "remove")
+            return 0
+        if args.action == "update":
+            n = update_game_mods(game)
+            say(f"{n} mod{'s' if n != 1 else ''} updated." if n else "Every mod is up to date.")
+            return 0
+    except (OSError, ValueError) as exc:
+        warn(str(exc))
+        return 1
+    warn("say which mod")
+    return 2
+
+
 def play_cli(game, args):
     try:
-        session = Session(game)
+        session = Session(game, mods=getattr(args, "mods", None))
     except LookupError as exc:
         warn(str(exc))
         return 1
+    session.mods_start = getattr(args, "mods_start", "fresh") or "fresh"
     players = load_players()
     player = args.player or load_state().get("last_player") or (players[0] if players else "Player 1")
     if player not in players:
@@ -8412,6 +8538,16 @@ def cmd_background(_args):
         keep_emulators_set_up()
     except Exception as exc:  # noqa: BLE001 -- tried again on the next tick
         warn(f"emulators not set up: {exc}")
+    state = load_state()
+    if is_on(config().get("GAMES_MODS_UPDATE"), default=True) and \
+            time.time() - state.get("mods_checked", 0) > 86400 and library_root():
+        # Once a day: the mods added to games get their newest versions.
+        state["mods_checked"] = time.time()
+        save_state(state)
+        try:
+            update_all_game_mods(log=lambda m: None)
+        except Exception as exc:  # noqa: BLE001 -- tried again tomorrow
+            warn(f"mods not updated: {exc}")
     if games_only() and library_root() and is_on(config().get("GAMES_IN_STEAM"), default=True):
         state = load_state()
         if not state.get("store_appid_checked") or time.time() - state.get(
@@ -9715,6 +9851,855 @@ def port_game(folder, system, title):
             "rel": "", "port": True}
 
 
+# ---- mods for emulator games ------------------------------------------------
+#
+# The same rules as the PC ports' mods. A game's mods are kept on the NAS in
+# Mods/<console>/<game>/ (beside the games, left out of the library), so
+# every PC has the same ones switched on, and unpacked on this PC. They go
+# where the emulator loads mods from only for a game played with mods, and
+# are taken out when it closes: playing without mods is the game as it came.
+#
+#   Eden      load/<title id>/<mod>/{romfs,exefs,cheats}
+#   Azahar    load/mods/<title id>/{romfs,exefs,code.ips…}   (one mod folder)
+#   Dolphin   Load/Textures/<disc id>/<mod>/   texture packs, with the game's
+#             "HiresTextures" setting on for that game only
+#
+# A game with mods is a game of its own in the saves, "<game> (mods)", with
+# the same versions, history and players. Only one of the two is in the
+# emulator's folders at a time: the other is on the NAS (sent first; a game
+# is never started while it can't be), and its files here are stashed.
+
+MOD_SUFFIX = "~mods"
+EMU_MODS_HOME = os.path.join(DATA_HOME, NAME, "mods", "games")
+EMU_PLACED = ".cachy-console-mods.json"
+GAMEBANANA = os.environ.get("CACHY_GAMEBANANA") or "https://gamebanana.com"
+GB_AGE = 6 * 3600
+MOD_SYSTEMS = {"switch": ("eden",), "n3ds": ("azahar",), "gc": ("dolphin", "primehack"),
+               "wii": ("dolphin", "primehack")}
+
+
+def modded_game(game):
+    """The game played with mods, as a game of its own in the saves."""
+    if game.get("modded"):
+        return game
+    return {**game, "id": game["id"] + MOD_SUFFIX, "stem": game["stem"] + " (mods)",
+            "title": game["title"] + " (with mods)", "modded": True, "base_id": game["id"]}
+
+
+def plain_game(game):
+    if not game.get("modded"):
+        return game
+    base = find_game(game["base_id"])
+    return base or {**game, "id": game["base_id"], "stem": game["stem"][:-len(" (mods)")],
+                    "title": game["title"][:-len(" (with mods)")], "modded": False}
+
+
+def base_id(gid):
+    return gid[:-len(MOD_SUFFIX)] if gid.endswith(MOD_SUFFIX) else gid
+
+
+def n3ds_tid(path):
+    """A 3DS file's title id (.3ds/.cci, .cxi/.app, .cia), or None."""
+    import struct
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x200)
+            if head[0x100:0x104] == b"NCSD":
+                return f"{struct.unpack('<Q', head[0x108:0x110])[0]:016X}"
+            if head[0x100:0x104] == b"NCCH":
+                return f"{struct.unpack('<Q', head[0x118:0x120])[0]:016X}"
+            if len(head) >= 0x20 and struct.unpack("<I", head[:4])[0] == 0x2020:
+                def up(n):
+                    return (n + 63) // 64 * 64
+                cert, tik, tmd = struct.unpack("<III", head[8:20])
+                fh.seek(up(0x2020) + up(cert) + up(tik))
+                sig = struct.unpack(">I", fh.read(4))[0]
+                skip = {0x10003: 0x23C, 0x10004: 0x13C, 0x10005: 0x7C}.get(sig)
+                if skip and tmd:
+                    fh.seek(skip, 1)
+                    return f"{struct.unpack('>Q', fh.read(0x54)[0x4C:0x54])[0]:016X}"
+    except (OSError, struct.error):
+        pass
+    m = TID_RE.search(os.path.basename(path))
+    return m.group(1).upper() if m else None
+
+
+def mod_target_id(game, cfg=None):
+    """What the emulator names the game's mod folder after."""
+    cache = read_json(os.path.join(STATE_DIR, "mod-ids.json"), {})
+    if game["id"] in cache:
+        return cache[game["id"]]
+    if game["system"] in ("gc", "wii"):
+        tid = disc_ids([game], cfg).get(game["id"])
+    else:
+        path = local_launch(game, cfg)
+        if not os.path.exists(path):
+            path = game_path(game, cfg)
+        if os.path.isdir(path):
+            files = sorted(os.listdir(path))
+            path = os.path.join(path, files[0]) if files else path
+        tid = switch_tid(path) if game["system"] == "switch" else n3ds_tid(path)
+        if tid and game["system"] == "switch":
+            kind, tid = tid_kind(tid)
+    if tid:
+        cache[game["id"]] = tid
+        write_json(os.path.join(STATE_DIR, "mod-ids.json"), cache)
+    return tid
+
+
+def mods_supported(game):
+    return game.get("system") in MOD_SYSTEMS and not game.get("port")
+
+
+def game_mods_nas(game, cfg=None):
+    root = game.get("root") or library_root(cfg)
+    if not root or not os.path.isdir(root):
+        return None
+    return os.path.join(root, MODS_FOLDER, safe_name(game["system"]), safe_name(game["stem"]))
+
+
+def game_mods_local(game):
+    return os.path.join(EMU_MODS_HOME, safe_name(base_id(game["id"])))
+
+
+def game_mod_list(game, cfg=None):
+    nas = game_mods_nas(game, cfg)
+    local = os.path.join(game_mods_local(game), "mods.json")
+    if nas and os.path.isfile(os.path.join(nas, "mods.json")):
+        data = read_json(os.path.join(nas, "mods.json"), {}) or {}
+        if data != read_json(local, None):
+            write_json(local, data)
+        return data
+    return read_json(local, {}) or {}
+
+
+def write_game_mod_list(game, data, cfg=None):
+    nas = game_mods_nas(game, cfg)
+    if nas:
+        os.makedirs(nas, exist_ok=True)
+        write_json(os.path.join(nas, "mods.json"), data)
+    write_json(os.path.join(game_mods_local(game), "mods.json"), data)
+
+
+def gb_get(path, timeout=30):
+    return fetch_json(f"{GAMEBANANA}/apiv11/{path}", timeout=timeout)
+
+
+def gb_game_id(game):
+    """The game's page on GameBanana, by its title (asked once, kept)."""
+    path = os.path.join(STATE_DIR, "gamebanana-games.json")
+    known = read_json(path, {})
+    if base_id(game["id"]) in known:
+        return known[base_id(game["id"])]
+    best = gb_best_match(game["title"])
+    gid = best["_idRow"] if best else 0
+    if gid:                     # none found is asked again next time
+        known[base_id(game["id"])] = gid
+        write_json(path, known)
+    return gid
+
+
+ROMAN = {"i": "1", "ii": "2", "iii": "3", "iv": "4", "v": "5", "vi": "6", "vii": "7",
+         "viii": "8", "ix": "9"}           # not "x": Naruto x Boruto
+
+
+def title_words(text):
+    import unicodedata
+    text = unicodedata.normalize("NFKD", text).encode("ascii", "ignore").decode().lower()
+    text = re.sub(r"\([^)]*\)|\[[^]]*\]", " ", text)
+    return [ROMAN.get(w, w) for w in re.findall(r"[a-z0-9]+", text) if w not in ("the", "a")]
+
+
+def title_score(mine, theirs):
+    """How well a GameBanana name fits a game's title: most of the title's words
+    in it, and the same numbers (Super Mario Bros. 3 is never Wonder)."""
+    a, b = set(title_words(mine)), set(title_words(theirs))
+    if not a or not b:
+        return 0
+    if {w for w in a if w.isdigit()} != {w for w in b if w.isdigit()}:
+        return 0
+    common = len(a & b)
+    return (2 * common / len(a) + common / len(b)) / 3
+
+
+def gb_best_match(title):
+    """GameBanana's game for a title. Its search only matches unbroken runs of
+    words, so runs of the title are asked for and the names found scored."""
+    import urllib.parse
+    words = [w for w in re.findall(r"[^\s:/\-–]+", re.sub(r"\([^)]*\)|\[[^]]*\]", " ",
+                                                         title))]
+    asks = [" ".join(words)]
+    asks += [" ".join(words[i:i + 2]) for i in range(len(words) - 1)]
+    asks += sorted((w for w in words if len(w) > 5), key=len, reverse=True)[:2]
+    seen, cands = set(), {}
+    for q in asks[:7]:
+        if not q or q.lower() in seen:
+            continue
+        seen.add(q.lower())
+        try:
+            got = gb_get("Util/Game/NameMatch?_sName=" + urllib.parse.quote(q[:60]))
+        except (OSError, ValueError) as exc:
+            raise OSError(f"GameBanana didn't answer ({exc})") from exc
+        for r in (got or {}).get("_aRecords") or []:
+            cands[r["_idRow"]] = r
+        if any(title_score(title, r.get("_sName", "")) >= 0.99 for r in cands.values()):
+            break
+    scored = sorted(((title_score(title, r.get("_sName", "")), r) for r in cands.values()),
+                    key=lambda x: -x[0])
+    return scored[0][1] if scored and scored[0][0] >= 0.7 else None
+
+
+def gb_listing(game, refresh=False):
+    """GameBanana's mods for the game, most downloaded first (kept 6 hours)."""
+    gb = gb_game_id(game)
+    if not gb:
+        return []
+    path = os.path.join(STATE_DIR, "gamebanana", f"{gb}.json")
+    data = read_json(path, {})
+    if not refresh and time.time() - data.get("at", 0) < GB_AGE and "items" in data:
+        return data["items"]
+    items = []
+    try:
+        for page in range(1, 5):
+            got = gb_get(f"Mod/Index?_nPerpage=50&_nPage={page}&_sSort=Generic_MostDownloaded"
+                         f"&_aFilters%5BGeneric_Game%5D={gb}")
+            recs = (got or {}).get("_aRecords") or []
+            for r in recs:
+                if r.get("_bIsObsolete") or r.get("_bHasContentRatings") or \
+                        not r.get("_bHasFiles"):
+                    continue
+                items.append({"id": f"gb-{r['_idRow']}", "gb": r["_idRow"],
+                              "name": r.get("_sName", ""),
+                              "owner": (r.get("_aSubmitter") or {}).get("_sName", ""),
+                              "kind": (r.get("_aRootCategory") or {}).get("_sName", ""),
+                              "version": r.get("_sVersion") or "",
+                              "updated": int(r.get("_tsDateUpdated") or r.get("_tsDateAdded")
+                                             or 0),
+                              "likes": int(r.get("_nLikeCount") or 0)})
+            if (got or {}).get("_aMetadata", {}).get("_bIsComplete", True) or not recs:
+                break
+    except (OSError, ValueError) as exc:
+        if "items" in data:
+            return data["items"]
+        raise OSError(f"GameBanana didn't answer ({exc})") from exc
+    write_json(path, {"at": time.time(), "items": items})
+    return items
+
+
+def gb_files(gb_mod):
+    """A mod's files that GameBanana's virus check passed, newest first."""
+    got = gb_get(f"Mod/{gb_mod}?_csvProperties=_aFiles,_sName,_sDescription,_sVersion,"
+                 "_tsDateUpdated,_aSubmitter")
+    files = [f for f in got.get("_aFiles") or []
+             if (f.get("_sAvResult") or "clean") == "clean" and f.get("_sDownloadUrl")]
+    files.sort(key=lambda f: -int(f.get("_tsDateAdded") or 0))
+    return got, files
+
+
+def _unpack_mod(archive, into):
+    """Any zip, 7z or rar: bsdtar (never a name outside the folder), else 7z."""
+    os.makedirs(into, exist_ok=True)
+    if shutil.which("bsdtar"):
+        res = subprocess.run(["bsdtar", "-xf", archive, "-C", into, "--no-same-owner"],
+                             capture_output=True, text=True)
+        if res.returncode == 0:
+            return
+    seven = shutil.which("7z") or shutil.which("7za")
+    if seven:
+        res = subprocess.run([seven, "x", "-y", f"-o{into}", archive], capture_output=True,
+                             text=True)
+        if res.returncode == 0:
+            for dirpath, dirs, files in os.walk(into):
+                for n in dirs + files:
+                    p = os.path.join(dirpath, n)
+                    if os.path.islink(p) or not os.path.realpath(p).startswith(
+                            os.path.realpath(into) + os.sep):
+                        raise OSError("the mod has a file outside its folder")
+            return
+    raise OSError("the mod could not be unpacked (it needs bsdtar or 7z)")
+
+
+MOD_DIRS = {"eden": ("romfs", "exefs", "cheats"), "azahar": ("romfs", "exefs")}
+TEXTURE_EXT = (".png", ".dds", ".jpg", ".jpeg")
+
+
+def mod_roots(folder, emu):
+    """[(name, folder)] of what the emulator loads, wherever the archive put it."""
+    roots = []
+    if emu in ("eden", "azahar"):
+        want = MOD_DIRS[emu]
+        for dirpath, dirs, files in os.walk(folder):
+            hit = [d for d in dirs if d.lower() in want] or (
+                [f for f in files if f.lower().endswith(".ips") or f.lower() == "code.bin"]
+                if emu == "azahar" else [])
+            if hit:
+                roots.append((os.path.basename(dirpath) if dirpath != folder else "", dirpath))
+                dirs[:] = []
+    else:
+        for dirpath, dirs, files in os.walk(folder):
+            if any(f.lower().endswith(TEXTURE_EXT) for f in files):
+                # The pack's own top folder (often named after the disc id).
+                rel = os.path.relpath(dirpath, folder).split(os.sep)
+                top = folder if rel == ["."] else os.path.join(folder, rel[0])
+                if top not in [r[1] for r in roots]:
+                    roots.append((os.path.basename(top) if top != folder else "", top))
+                dirs[:] = []
+    return roots
+
+
+def add_game_mod(game, gb_mod, file_id=None, cfg=None, log=say, switch_on=True):
+    """A GameBanana mod onto the NAS and this PC, checked against GameBanana's
+    checksum; only a mod the game's emulator can load is kept."""
+    import hashlib
+    import urllib.request
+    cfg = cfg or config()
+    emu = MOD_SYSTEMS[game["system"]][0]
+    nas = game_mods_nas(game, cfg)
+    if not nas:
+        raise OSError("the NAS library isn't reachable: mods are kept there, so every PC "
+                      "has them")
+    meta, files = gb_files(gb_mod)
+    if not files:
+        raise OSError("it has no file to download that passed GameBanana's virus check")
+    f = next((x for x in files if str(x["_idRow"]) == str(file_id)), None) if file_id \
+        else files[0]
+    if f is None:
+        raise OSError("that file is no longer on GameBanana")
+    mid = f"gb-{gb_mod}"
+    data = game_mod_list(game, cfg)
+    have = data.get(mid) or {}
+    if have.get("file_id") == f["_idRow"]:
+        if switch_on and not have.get("on"):
+            have["on"] = True
+            write_game_mod_list(game, data, cfg)
+        return data
+    folder = os.path.join(nas, mid)
+    os.makedirs(folder, exist_ok=True)
+    name = safe_name(f.get("_sFile") or f"{mid}.zip")
+    part = os.path.join(folder, name + ".part")
+    log(f"Downloading {meta.get('_sName')} ({max(1, int(f.get('_nFilesize') or 0) >> 20)} MB)")
+    h, size = hashlib.md5(), 0
+    req = urllib.request.Request(f["_sDownloadUrl"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            for chunk in iter(lambda: resp.read(1 << 20), b""):
+                h.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
+    except OSError as exc:
+        _unlink_quiet(part)
+        raise OSError(f"the download failed ({getattr(exc, 'reason', exc)})") from exc
+    want = (f.get("_sMd5Checksum") or "").lower()
+    if (want and h.hexdigest() != want) or (f.get("_nFilesize") and
+                                            size != int(f["_nFilesize"])):
+        _unlink_quiet(part)
+        raise OSError("the download is not the file GameBanana lists; it was thrown away")
+    work = tempfile.mkdtemp(prefix=".mod-", dir=os.path.dirname(game_mods_local(game))
+                            if os.path.isdir(os.path.dirname(game_mods_local(game)))
+                            else None)
+    try:
+        _unpack_mod(part, work)
+        if not mod_roots(work, emu):
+            raise OSError(f"it isn't a mod {EMU_NAMES.get(emu, emu)} can load (nothing in it "
+                          "is in the form the emulator reads)")
+    except OSError:
+        shutil.rmtree(work, ignore_errors=True)
+        _unlink_quiet(part)
+        raise
+    final = os.path.join(folder, name)
+    os.replace(part, final)
+    for old in os.listdir(folder):
+        if old != name:
+            _unlink_quiet(os.path.join(folder, old))
+    dest = os.path.join(game_mods_local(game), mid)
+    shutil.rmtree(dest, ignore_errors=True)
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    shutil.move(work, dest)
+    with open(os.path.join(dest, ".cachy-console-version"), "w") as fh:
+        fh.write(f"{f['_idRow']}\n")
+    data = game_mod_list(game, cfg)
+    data[mid] = {"id": mid, "gb": gb_mod, "name": meta.get("_sName", mid),
+                 "owner": (meta.get("_aSubmitter") or {}).get("_sName", ""),
+                 "version": meta.get("_sVersion") or "", "file": name,
+                 "file_id": f["_idRow"], "md5": h.hexdigest(), "size": size,
+                 "updated": int(meta.get("_tsDateUpdated") or 0), "source": "gamebanana",
+                 "on": switch_on or bool(have.get("on")), "deps": [],
+                 "description": re.sub(r"<[^>]+>", " ", meta.get("_sDescription") or "")[:300],
+                 "added": int(time.time())}
+    write_game_mod_list(game, data, cfg)
+    log(f"{data[mid]['name']} is added and switched on." if switch_on else
+        f"{data[mid]['name']} is up to date.")
+    return data
+
+
+def _unlink_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def game_mod_files(game, gb_mod):
+    """The files a mod offers (some have one per game version or option)."""
+    meta, files = gb_files(gb_mod)
+    return [{"id": f["_idRow"], "file": f.get("_sFile", ""),
+             "size": int(f.get("_nFilesize") or 0),
+             "description": f.get("_sDescription") or "",
+             "added": int(f.get("_tsDateAdded") or 0)} for f in files]
+
+
+def local_game_mod(game, mod, cfg=None):
+    """This PC's unpacked copy of a mod, from the NAS's file when it changed."""
+    dest = os.path.join(game_mods_local(game), mod["id"])
+    try:
+        with open(os.path.join(dest, ".cachy-console-version")) as fh:
+            if fh.read().strip() == str(mod.get("file_id") or mod.get("stamp", "")):
+                return dest
+    except OSError:
+        pass
+    nas = game_mods_nas(game, cfg)
+    src = nas and os.path.join(nas, mod["id"], mod.get("file") or "")
+    if mod.get("source") == "own":
+        src = nas and os.path.join(nas, mod.get("nas") or mod["id"])
+    if not src or not os.path.exists(src):
+        return dest if os.path.isdir(dest) else None
+    os.makedirs(game_mods_local(game), exist_ok=True)
+    work = tempfile.mkdtemp(prefix=".mod-", dir=game_mods_local(game))
+    try:
+        if os.path.isdir(src):
+            shutil.rmtree(work)
+            shutil.copytree(src, work)
+        else:
+            if mod.get("md5"):
+                import hashlib
+                h = hashlib.md5()
+                with open(src, "rb") as fh:
+                    for chunk in iter(lambda: fh.read(1 << 20), b""):
+                        h.update(chunk)
+                if h.hexdigest() != mod["md5"]:
+                    raise OSError(f"{mod['name']}: the file on the NAS changed since it was "
+                                  "added; add it again")
+            _unpack_mod(src, work)
+        with open(os.path.join(work, ".cachy-console-version"), "w") as fh:
+            fh.write(f"{mod.get('file_id') or mod.get('stamp', '')}\n")
+    except OSError:
+        shutil.rmtree(work, ignore_errors=True)
+        raise
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(work, dest)
+    return dest
+
+
+def own_game_mods(game, cfg=None):
+    """Mods put in the game's NAS folder by hand: listed, off until switched on."""
+    data = game_mod_list(game, cfg)
+    nas = game_mods_nas(game, cfg)
+    if not nas or not os.path.isdir(nas):
+        return data
+    changed = False
+    for name in sorted(os.listdir(nas)):
+        if name.startswith(".") or name == "mods.json" or name in data or \
+                name.startswith("gb-"):
+            continue
+        p = os.path.join(nas, name)
+        stamp = str(int(os.path.getmtime(p)))
+        data[name] = {"id": name, "name": re.sub(r"[_]+", " ", os.path.splitext(name)[0]),
+                      "owner": "", "version": "", "source": "own", "nas": name, "on": False,
+                      "deps": [], "stamp": stamp, "added": int(time.time())}
+        changed = True
+    if changed:
+        write_game_mod_list(game, data, cfg)
+    return data
+
+
+def set_game_mod(game, mid, on=None, remove=False, cfg=None):
+    data = own_game_mods(game, cfg)
+    if mid not in data:
+        raise OSError("that mod isn't added to this game")
+    if remove:
+        mod = data.pop(mid)
+        nas = game_mods_nas(game, cfg)
+        if nas and mod.get("source") != "own":
+            shutil.rmtree(os.path.join(nas, mid), ignore_errors=True)
+        shutil.rmtree(os.path.join(game_mods_local(game), mid), ignore_errors=True)
+        if mod.get("source") == "own":          # the person's own file stays
+            data[mid] = {**mod, "on": False}
+    else:
+        data[mid]["on"] = bool(on)
+    write_game_mod_list(game, data, cfg)
+    return data
+
+
+def game_mod_updates(game, cfg=None, refresh=False):
+    """{mod id: name} of the GameBanana mods updated since they were added."""
+    data = game_mod_list(game, cfg)
+    if not any(m.get("source") == "gamebanana" for m in data.values()):
+        return {}
+    listing = {m["id"]: m for m in gb_listing(game, refresh=refresh)}
+    return {mid: m["name"] for mid, m in data.items() if m.get("source") == "gamebanana"
+            and mid in listing and listing[mid]["updated"] > m.get("updated", 0)}
+
+
+def update_game_mods(game, cfg=None, log=say):
+    """Each updated mod's newest file: the one like the file added before when
+    the mod offers several. Which are on stays as it was."""
+    cfg = cfg or config()
+    n = 0
+    data = game_mod_list(game, cfg)
+    for mid in sorted(game_mod_updates(game, cfg, refresh=True)):
+        mod = data[mid]
+        try:
+            files = game_mod_files(game, mod["gb"])
+        except (OSError, ValueError) as exc:
+            log(f"{mod['name']}: {exc}")
+            continue
+        if not files:
+            continue
+        old = os.path.splitext(mod.get("file", ""))[0].lower()
+
+        def alike(f):
+            new = os.path.splitext(f["file"])[0].lower()
+            return len(os.path.commonprefix([old, new]))
+        pick = files[0] if len(files) == 1 else max(files, key=lambda f: (alike(f), f["added"]))
+        add_game_mod(game, mod["gb"], pick["id"], cfg, log, switch_on=False)
+        n += 1
+    return n
+
+
+def game_mods_summary(game, cfg=None):
+    data = own_game_mods(game, cfg)
+    try:
+        updates = game_mod_updates(game, cfg)
+    except OSError:
+        updates = {}
+    rows = [{**m, "needed": bool(m.get("on")), "needed_by": [], "newer": "update"
+             if mid in updates else ""}
+            for mid, m in sorted(data.items(), key=lambda x: x[1].get("name", "").lower())]
+    state = load_state()
+    return {"mods": rows, "on": sum(1 for m in data.values() if m.get("on")),
+            "folder": "mods", "store": True, "sources": ["gamebanana"],
+            "play_with": bool(state["games"].get(base_id(game["id"]), {}).get("play_mods")),
+            "nas": game_mods_nas(game, cfg), "updates": updates}
+
+
+# -- the emulator's mod folders: filled for a game with mods, empty otherwise
+
+def emu_mod_dir(game, emu, cfg=None):
+    tid = mod_target_id(game, cfg)
+    if not tid:
+        return None
+    if emu == "eden":
+        return os.path.join(ctl.data_dir("eden"), "load", tid)
+    if emu == "azahar":
+        return os.path.join(ctl.data_dir("azahar"), "load", "mods", tid)
+    if emu in ("dolphin", "primehack"):
+        base = ctl.data_dir("dolphin") if emu == "dolphin" else os.path.join(
+            ctl.FLATPAK, "io.github.shiiion.primehack", "data", "dolphin-emu")
+        return os.path.join(base, "Load", "Textures", tid)
+    return None
+
+
+def _dolphin_ini(game, emu):
+    base = ctl.data_dir("dolphin") if emu == "dolphin" else os.path.join(
+        ctl.FLATPAK, "io.github.shiiion.primehack", "data", "dolphin-emu")
+    return os.path.join(base, "GameSettings", f"{mod_target_id(game)}.ini")
+
+
+def clear_game_mods(game, emu, cfg=None):
+    """The emulator's mod folder for the game back to how it was: what was put
+    there goes; mods someone put there by hand are kept as a mod (off)."""
+    target = emu_mod_dir(game, emu, cfg)
+    if not target or not os.path.isdir(target):
+        return
+    manifest = os.path.join(target, EMU_PLACED)
+    placed = read_json(manifest, {}) or {}
+    for rel in sorted(placed.get("placed") or [], key=len, reverse=True):
+        p = os.path.join(target, rel)
+        if os.path.realpath(p).startswith(os.path.realpath(target) + os.sep) and \
+                (os.path.isfile(p) or os.path.islink(p)):
+            _unlink_quiet(p)
+    if "ini" in placed:
+        ini = _dolphin_ini(game, emu)
+        if placed["ini"] is None:
+            _unlink_quiet(ini)
+        else:
+            with open(ini, "w") as fh:
+                fh.write(placed["ini"])
+    _unlink_quiet(manifest)
+    for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
+        if dirpath != target:
+            try:
+                os.rmdir(dirpath)
+            except OSError:
+                pass
+    loose = []
+    for dirpath, _dirs, files in os.walk(target):
+        loose += [os.path.relpath(os.path.join(dirpath, f), target) for f in files]
+    if loose:
+        dest = os.path.join(game_mods_local(game), "added-by-hand")
+        for rel in loose:
+            os.makedirs(os.path.dirname(os.path.join(dest, rel)), exist_ok=True)
+            shutil.move(os.path.join(target, rel), os.path.join(dest, rel))
+        rec = {"id": "added-by-hand", "name": "Added by hand", "owner": "", "version": "",
+               "source": "own", "deps": [], "on": False, "stamp": "here",
+               "added": int(time.time())}
+        nas = game_mods_nas(game, cfg)
+        if nas:
+            try:
+                shutil.copytree(dest, os.path.join(nas, "added-by-hand"), dirs_exist_ok=True)
+                rec["nas"] = "added-by-hand"
+            except OSError:
+                pass
+        data = game_mod_list(game, cfg)
+        data.setdefault("added-by-hand", rec)
+        write_game_mod_list(game, data, cfg)
+        for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
+            if dirpath != target:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+
+
+def place_game_mods(game, emu, cfg=None, log=say):
+    """The mods switched on into the emulator's mod folder for the game."""
+    cfg = cfg or config()
+    target = emu_mod_dir(game, emu, cfg)
+    if not target:
+        raise OSError("the game's id couldn't be read, so its mod folder isn't known")
+    clear_game_mods(game, emu, cfg)
+    data = own_game_mods(game, cfg)
+    on = [m for m in sorted(data.values(), key=lambda m: m.get("added", 0)) if m.get("on")]
+    plan, names = [], []
+    for mod in on:
+        src = local_game_mod(game, mod, cfg)
+        if not src:
+            log(f"{mod['name']} is not on this PC or the NAS; left out this time")
+            continue
+        roots = mod_roots(src, emu) if mod["id"] != "added-by-hand" else [("", src)]
+        for name, root in roots:
+            sub = "" if emu == "azahar" else safe_name(
+                f"{mod['name']} - {name}" if name and len(roots) > 1 else mod["name"])
+            for dirpath, _dirs, files in os.walk(root):
+                for f in files:
+                    if f == ".cachy-console-version":
+                        continue
+                    full = os.path.join(dirpath, f)
+                    rel = os.path.relpath(full, root)
+                    plan.append((full, os.path.join(sub, rel) if sub else rel))
+        names.append(mod["name"])
+    manifest = {"placed": [d for _s, d in plan]}
+    if emu in ("dolphin", "primehack") and plan:
+        ini = _dolphin_ini(game, emu)
+        try:
+            with open(ini) as fh:
+                manifest["ini"] = fh.read()
+        except OSError:
+            manifest["ini"] = None
+    os.makedirs(target, exist_ok=True)
+    write_json(os.path.join(target, EMU_PLACED), manifest)
+    for src, rel in plan:
+        dest = os.path.join(target, rel)
+        if os.path.exists(dest):
+            log(f"two mods have {rel}; the first one's is used")
+            continue
+        os.makedirs(os.path.dirname(dest), exist_ok=True)
+        try:
+            os.link(src, dest)
+        except OSError:
+            shutil.copy2(src, dest)
+    if "ini" in manifest:
+        text = manifest["ini"] or ""
+        span = _ini_section(text, "Video_Settings")
+        line = "HiresTextures = True"
+        if span:
+            body = re.sub(r"(?m)^HiresTextures\s*=.*\n?", "", text[span[0]:span[1]])
+            text = text[:span[0]] + body.rstrip("\n") + "\n" + line + "\n" + text[span[1]:]
+        else:
+            text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + \
+                f"[Video_Settings]\n{line}\n"
+        os.makedirs(os.path.dirname(ini), exist_ok=True)
+        with open(ini, "w") as fh:
+            fh.write(text)
+    return names
+
+
+def leave_other(game, emu, roots, cfg=None, log=say):
+    """Before one of a game's two saves (with mods, without) goes in the
+    emulator's folders: the other is on the NAS, and its files here are
+    stashed. Raises OSError when it can't reach the NAS, so neither is lost."""
+    other = plain_game(game) if game.get("modded") else modded_game(game)
+    state = load_state()
+    rec = state["games"].get(other["id"]) or {}
+    if not rec.get("owner") or not rec.get("files"):
+        return
+    if rec.get("pending"):
+        push_saves(other, rec["owner"], rec.get("emulator", emu), roots,
+                   rec.get("files", []), cfg, log)
+    keys = set(rec.get("files", [])) | set(rec.get("known", []))
+    where = stash(keys, roots, f"{other['stem']}-{rec['owner']}")
+    if where:
+        log(f"{'The game without mods' if game.get('modded') else 'The modded game'}'s save "
+            f"is on the NAS (and kept in {where}).")
+    state = load_state()
+    r = state["games"].setdefault(other["id"], {})
+    r.update(owner=None, files=[])
+    save_state(state)
+
+
+def has_modded_save(game, player, cfg=None):
+    g = modded_game(game)
+    rec = load_state()["games"].get(g["id"]) or {}
+    if rec.get("owner") == player and rec.get("files"):
+        return True
+    try:
+        return bool(read_save(player, g, cfg))
+    except OSError:
+        return False
+
+
+def set_play_mods(game, on):
+    state = load_state()
+    state["games"].setdefault(base_id(game["id"]), {})["play_mods"] = bool(on)
+    save_state(state)
+
+
+def plays_with_mods(game, cfg=None):
+    """The way the game was last played: with mods, when any are on."""
+    if not mods_supported(game):
+        return False
+    if not load_state()["games"].get(base_id(game["id"]), {}).get("play_mods"):
+        return False
+    return any(m.get("on") for m in game_mod_list(game, cfg).values())
+
+
+def game_mods_store(games, cfg=None):
+    """The games with mods added, for the Mods tab."""
+    rows = []
+    for g in games:
+        if not mods_supported(g):
+            continue
+        local = os.path.join(game_mods_local(g), "mods.json")
+        nas = game_mods_nas(g, cfg)
+        if not os.path.isfile(local) and not (nas and os.path.isdir(nas)):
+            continue
+        data = own_game_mods(g, cfg)
+        try:
+            news = game_mod_updates(g, cfg)
+        except OSError:
+            news = {}
+        rows.append({"id": g["id"], "title": g["title"], "system": g["system"],
+                     "added": len(data), "on": sum(1 for m in data.values() if m.get("on")),
+                     "updates": len(news),
+                     "play_with": bool(load_state()["games"].get(g["id"], {})
+                                       .get("play_mods"))})
+    return rows
+
+
+def update_all_game_mods(cfg=None, log=say):
+    cfg = cfg or config()
+    n = 0
+    for row in game_mods_store(read_library(), cfg):
+        game = find_game(row["id"])
+        if game and row["added"]:
+            try:
+                n += update_game_mods(game, cfg, log)
+            except OSError as exc:
+                log(f"{game['title']}: {exc}")
+    return n
+
+
+class PortModSource:
+    """A PC port's mods, through the Decomps expansion (Thunderstore)."""
+    store, has_files = "Thunderstore", False
+
+    def __init__(self, tool, r):
+        self.tool, self.slug = tool, r["slug"]
+        self.title = r.get("project") or r.get("name") or r["slug"]
+
+    def run(self, *args):
+        out = subprocess.run([self.tool, *args], capture_output=True, text=True)
+        lines = (out.stdout + out.stderr).strip().splitlines()
+        return out.returncode == 0, (lines[-1] if lines else "").replace(
+            "cachy-console-decomps: ", "")
+
+    def summary(self):
+        return port_mods(self.tool, self.slug) or {"error": "the expansion didn't answer"}
+
+    def toggle(self, mid, on):
+        return self.run("mods-on" if on else "mods-off", self.slug, mid)
+
+    def remove(self, mid):
+        return self.run("mods-remove", self.slug, mid)
+
+    def update(self):
+        return self.run("mods-update", self.slug)
+
+    def find(self):
+        try:
+            out = subprocess.run([self.tool, "mods-find", self.slug, "--json"],
+                                 capture_output=True, text=True, timeout=120)
+            return json.loads(out.stdout or "null") or {"error": (
+                out.stderr.strip().splitlines() or ["no answer"])[-1].replace(
+                    "cachy-console-decomps: ", "")}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"error": str(exc)}
+
+    def add(self, m, file_id=None):
+        return self.run("mods-add", self.slug, m["id"])
+
+
+class GameModSource:
+    """An emulator game's mods (GameBanana, and the game's NAS folder)."""
+    store, has_files = "GameBanana", True
+
+    def __init__(self, game):
+        self.game, self.title = game, game["title"]
+
+    @staticmethod
+    def _do(fn, done="Done."):
+        try:
+            out = fn()
+            return True, (f"{out} mod{'s' if out != 1 else ''} updated." if isinstance(out, int)
+                          and not isinstance(out, bool) else done)
+        except (OSError, ValueError) as exc:
+            return False, str(exc)
+
+    def summary(self):
+        try:
+            return game_mods_summary(self.game)
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc), "mods": []}
+
+    def toggle(self, mid, on):
+        return self._do(lambda: set_game_mod(self.game, mid, on=on) and None)
+
+    def remove(self, mid):
+        return self._do(lambda: set_game_mod(self.game, mid, remove=True) and None,
+                        "It's off the NAS.")
+
+    def update(self):
+        return self._do(lambda: update_game_mods(self.game, log=lambda m: None))
+
+    def find(self):
+        try:
+            have = game_mod_list(self.game)
+            return [{**m, "added": m["id"] in have} for m in gb_listing(self.game)]
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    def files(self, m):
+        try:
+            return game_mod_files(self.game, m["gb"])
+        except (OSError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    def add(self, m, file_id=None):
+        return self._do(lambda: add_game_mod(self.game, m["gb"], file_id,
+                                             log=lambda x: None) and None,
+                        "It loads when you play with mods.")
+
+
 def port_mods(tool, slug):
     """A port's mods, as `cachy-console-decomps mods SLUG --json` gives them."""
     try:
@@ -10071,6 +11056,19 @@ def ui_classes():
                           ("No", "Turn it on later in Cachy Console -> Emulators",
                            lambda: answer(False))])
             self.handlers["b"] = then
+            self.finish_page()
+
+        def ask_mods_start(self, r, player, then, back):
+            """A player's first game with mods: from their save, or a new one."""
+            self.page(f"{player}'s first game with mods",
+                      "A game with mods keeps its own save, so your normal save is never "
+                      "changed by it. Where should this one start?", "Ⓐ choose    Ⓑ back")
+            self.choices([("Start from my save", "A copy of your normal save; the normal "
+                           "one stays as it is", lambda: then("copy")),
+                          ("Start fresh", "A new game, with the mods from the beginning",
+                           lambda: then("fresh")),
+                          ("Back", None, back)])
+            self.handlers["b"] = back
             self.finish_page()
 
         def message(self, title, text, code=0, then=None):
@@ -10736,7 +11734,8 @@ def ui_classes():
 
         def start(self):
             try:
-                self.session = Session(self.game, log=lambda m: print(m, flush=True))
+                self.session = Session(self.game, log=lambda m: print(m, flush=True),
+                                       mods=getattr(self.args, "mods", None))
             except LookupError as exc:
                 return self.message("This game can't start", str(exc), code=1)
             qs = take_quick_start(self.game)
@@ -10749,8 +11748,15 @@ def ui_classes():
 
         def chose_player(self, player):
             self.player = player
-            if save_conflicts(player, self.game):
-                return self.ask_conflict(self.game, player,
+            if self.session.modded and not has_modded_save(self.session.base, player):
+                return self.ask_mods_start(self.game, player, lambda how: (
+                    setattr(self.session, "mods_start", how), self.chose_player_go(player)),
+                    lambda: self.ask_player(self.game, self.chose_player, self.quit))
+            self.chose_player_go(player)
+
+        def chose_player_go(self, player):
+            if save_conflicts(player, self.session.game):
+                return self.ask_conflict(self.session.game, player,
                                          lambda: self.after_conflict(player),
                                          lambda: self.ask_player(self.game, self.chose_player,
                                                                  self.quit))
@@ -10855,6 +11861,7 @@ def ui_classes():
             out = [("On this PC", here), ("All games", shown)]
             if decomps_tool():
                 out.append(("PC Ports", self.port_rows()))
+            if decomps_tool() or any(mods_supported(g) for g in shown):
                 out.append(("Mods", self.mod_store_rows()))
             out.append(("Online", self.online_count()))
             if achievements_on():
@@ -12230,7 +13237,7 @@ def ui_classes():
                     items.append(("Mods", (f"{mods_on} on  ·  switch them on or off, find more"
                                            if mods.get("mods") else
                                            "Find mods for it; your game itself never changes"),
-                                  lambda: self.mods_page(r, lambda: self.port_page(
+                                  lambda: self.mods_page(PortModSource(tool, r), lambda: self.port_page(
                                       r, None, back_to))))
                 if build.get("version") and build["version"] != inst.get("version"):
                     items.append(("Update", f"To {build['version']}, saves and settings kept",
@@ -12365,89 +13372,64 @@ def ui_classes():
                           work, lambda code: done())
             self.ask_player(pgame, chose, back)
 
-        def ask_mods_start(self, r, player, then, back):
-            """A player's first game with mods: from their save, or a new one."""
-            self.page(f"{player}'s first game with mods",
-                      "A game with mods keeps its own save, so your normal save is never "
-                      "changed by it. Where should this one start?", "Ⓐ choose    Ⓑ back")
-            self.choices([("Start from my save", "A copy of your normal save; the normal "
-                           "one stays as it is", lambda: then("copy")),
-                          ("Start fresh", "A new game, with the mods from the beginning",
-                           lambda: then("fresh")),
-                          ("Back", None, back)])
-            self.handlers["b"] = back
-            self.finish_page()
-
-        def mods_page(self, r, back, info=None, selected=0):
-            """The port's mods: each on or off, removed, or more found."""
-            tool = decomps_tool()
+        def mods_page(self, src, back, info=None, selected=0):
+            """A game's mods (a PC port's or an emulator game's): each on or
+            off, removed, updated, or more found."""
             if info is None:
-                self.busy(r.get("project") or r.get("name"), "Looking at its mods…",
-                          lambda: port_mods(tool, r["slug"]),
-                          lambda got: self.mods_page(r, back, got, selected))
+                self.busy(src.title, "Looking at its mods…", src.summary,
+                          lambda got: self.mods_page(src, back, got, selected))
                 return
-            title = r.get("project") or r.get("name")
-            again = lambda sel=0: self.mods_page(r, back, None, sel)  # noqa: E731
+            again = lambda sel=0: self.mods_page(src, back, None, sel)  # noqa: E731
 
-            def run(args, sel, done_title=None):
-                def work():
-                    out = subprocess.run([tool, *args], capture_output=True, text=True)
-                    lines = (out.stdout + out.stderr).strip().splitlines()
-                    return out.returncode == 0, lines[-1] if lines else ""
-
+            def act(title, sub, work, sel, done_title=None):
                 def done(res):
                     ok, text = res
                     if ok and not done_title:
                         return again(sel)
-                    self.message(done_title if ok else "Not done",
-                                 text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
+                    self.message(done_title if ok else "Not done", text, 0 if ok else 1,
                                  lambda: again(sel))
-                return work, done
+                self.busy(title, sub, work, done)
 
-            self.page(f"{title}  ·  Mods",
+            self.page(f"{src.title}  ·  Mods",
                       "Mods load only when you play with mods, and that game keeps its own "
                       "save. Playing without mods is always the game as it came.",
                       "Ⓐ on / off    Ⓧ remove    Ⓑ back")
             if info.get("error"):
                 self.label(info["error"], "facts")
-            rows = info.get("mods") or []
-            items = []
-            for i, m in enumerate(rows):
-                state = "On" if m.get("on") else ("Used by " + ", ".join(m["needed_by"])
-                                                  if m.get("needed") else "Off")
-                desc = (m.get("description") or "").strip()
-                detail = "  ·  ".join(x for x in (
-                    state, f"by {m['owner']}" if m.get("owner") else "",
-                    (f"{m.get('version')} → {m['newer']}" if m.get("newer")
-                     else m.get("version") or ""),
-                    desc[:70] + ("…" if len(desc) > 70 else ""))
-                    if x)
-
-                def toggle(m=m, i=i):
-                    work, done = run(["mods-off" if m.get("on") else "mods-on", r["slug"],
-                                      m["id"]], i)
-                    self.busy(m["name"], "Switching it " + ("off" if m.get("on") else "on")
-                              + "…", work, done)
-                mark = "●  " if m.get("on") else "◐  " if m.get("needed") else "○  "
-                items.append((mark + m["name"], detail, toggle))
+            mods = info.get("mods") or []
+            rows, items = [], []
             news = len(info.get("updates") or {})
             if news:
-                def update():
-                    work, done = run(["mods-update", r["slug"]], 0, "Mods updated")
-                    self.busy("Updating mods", "The newest versions go to your NAS.", work,
-                              done)
-                items.insert(0, (f"Update {news} mod{'s' if news != 1 else ''}",
-                                 "Their newest versions, on the NAS for every PC", update))
-                rows = [None, *rows]
-            if info.get("store"):
-                items.append(("Find mods", "On Thunderstore, most popular first",
-                              lambda: self.mods_find(r, lambda: again(len(rows)))))
-            items.append(("Your own mods", f"Put them in {info.get('nas') or 'Mods on your NAS'}"
-                          " and they show up here", lambda: self.message(
-                              "Your own mods", "Put a mod's folder or file in\n"
-                              f"{info.get('nas') or 'the Mods folder of your NAS library'}\n"
-                              "and it shows up here, off until you switch it on.", 0,
-                              lambda: again(len(rows)))))
+                items.append((f"Update {news} mod{'s' if news != 1 else ''}",
+                              "Their newest versions, on the NAS for every PC",
+                              lambda: act("Updating mods", "The newest versions go to your "
+                                          "NAS.", src.update, 0, "Mods updated")))
+                rows.append(None)
+            for m in mods:
+                i = len(items)
+                state = "On" if m.get("on") else ("Used by " + ", ".join(m["needed_by"])
+                                                  if m.get("needed_by") else "Off")
+                desc = re.sub(r"\s+", " ", m.get("description") or "").strip()
+                newer = m.get("newer")
+                detail = "  ·  ".join(x for x in (
+                    state, f"by {m['owner']}" if m.get("owner") else "",
+                    (f"{m.get('version') or 'now'} → {newer}" if newer and newer != "update"
+                     else "an update is ready" if newer else m.get("version") or ""),
+                    desc[:70] + ("…" if len(desc) > 70 else "")) if x)
+                mark = "●  " if m.get("on") else "◐  " if m.get("needed") else "○  "
+                items.append((mark + m["name"], detail, lambda m=m, i=i: act(
+                    m["name"], "Switching it " + ("off" if m.get("on") else "on") + "…",
+                    lambda: src.toggle(m["id"], not m.get("on")), i)))
+                rows.append(m)
+            if info.get("store", True) and src.store:
+                items.append(("Find mods", f"On {src.store}, most popular first",
+                              lambda: self.mods_find(src, lambda: again(len(rows)))))
+            nas = info.get("nas") or "the Mods folder of your NAS library"
+            items.append(("Your own mods", f"Put them in {nas} and they show up here",
+                          lambda: self.message("Your own mods", f"Put a mod's folder or file "
+                                               f"in\n{nas}\nand it shows up here, off until "
+                                               "you switch it on.", 0,
+                                               lambda: again(len(rows)))))
             items.append(("Back", None, back))
             self.choices(items, selected=min(selected, len(items) - 1))
 
@@ -12457,83 +13439,91 @@ def ui_classes():
                 if not 0 <= i < len(rows) or rows[i] is None:
                     return
                 m = rows[i]
-
-                def yes():
-                    work, done = run(["mods-remove", r["slug"], m["id"]], 0, "Removed")
-                    self.busy(m["name"], "Removing it from the NAS…", work, done)
                 self.page(f"Remove {m['name']}?",
                           "It is taken off the NAS and every PC. Your saves are kept."
                           if m.get("source") != "own" else
                           "It is switched off; its file on the NAS is yours and stays.",
                           "Ⓐ choose    Ⓑ back")
-                self.choices([("Remove it", None, yes), ("Keep it", None, lambda: again(i))])
+                self.choices([("Remove it", None, lambda: act(
+                    m["name"], "Removing it from the NAS…", lambda: src.remove(m["id"]), 0,
+                    "Removed")), ("Keep it", None, lambda: again(i))])
                 self.handlers["b"] = lambda: again(i)
                 self.finish_page()
             self.handlers.update(b=back, x=remove)
             self.finish_page()
 
-        def mods_find(self, r, back, found=None):
-            """Thunderstore's mods for the port, most popular first: Ⓐ adds one."""
-            tool = decomps_tool()
+        def mods_find(self, src, back, found=None):
+            """The game's mods on Thunderstore or GameBanana, most popular first:
+            Ⓐ adds one (and, for a mod with several files, asks which)."""
             if found is None:
-                def work():
-                    try:
-                        out = subprocess.run([tool, "mods-find", r["slug"], "--json"],
-                                             capture_output=True, text=True, timeout=120)
-                        return json.loads(out.stdout or "null") or {"error": (
-                            out.stderr.strip().splitlines() or ["no answer"])[-1]}
-                    except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
-                        return {"error": str(exc)}
-                self.busy("Find mods", "Asking Thunderstore…", work,
-                          lambda got: self.mods_find(r, back, got))
+                self.busy("Find mods", f"Asking {src.store}…", src.find,
+                          lambda got: self.mods_find(src, back, got))
                 return
             if isinstance(found, dict):
-                return self.message("Thunderstore didn't answer",
-                                    found["error"].replace("cachy-console-decomps: ", ""), 1,
-                                    back)
+                return self.message(f"{src.store} didn't answer", found["error"], 1, back)
+            if not found:
+                return self.message("No mods found", f"{src.store} has no mods for "
+                                    f"{src.title} yet, or doesn't know the game by that name. "
+                                    "Mods you put in its NAS folder still show up.", 0, back)
+            again = lambda: self.mods_find(src, back, found)  # noqa: E731
             self.clear(wide=True)
-            self.label(f"{r.get('project') or r.get('name')}  ·  Find mods", "title")
-            self.label("Most popular first. A mod and what it needs go to your NAS, so every "
-                       "PC has them; your game itself never changes.", "subtitle")
+            self.label(f"{src.title}  ·  Find mods", "title")
+            self.label("Most popular first. A mod goes to your NAS, so every PC has it; your "
+                       "game itself never changes.", "subtitle")
             self.card_list()
-            self.card_header("Thunderstore", [f"{len(found)} mods"], "ports")
-            for m in found[:150]:
-                facts = "  ·  ".join(x for x in (
-                    f"by {m['owner']}" if m.get("owner") else "",
-                    f"{count_words(m.get('downloads', 0))} downloads",
-                    human(m["size"]) if m.get("size") else "",
-                    f"needs {len(m['deps'])} more" if m.get("deps") else "",
-                    (m.get("description") or "")[:60]) if x)
+            self.card_header(src.store, [f"{len(found)} mods"], "ports")
 
-                def add(m=m):
-                    def work():
-                        out = subprocess.run([tool, "mods-add", r["slug"], m["id"]],
-                                             capture_output=True, text=True)
-                        lines = (out.stdout + out.stderr).strip().splitlines()
-                        return out.returncode == 0, lines[-1] if lines else ""
+            def added(m, ok, text):
+                self.message(f"{m['name']} is on" if ok else "Not added",
+                             "It loads when you play with mods." if ok else text,
+                             0 if ok else 1, back)
 
-                    def done(res):
-                        ok, text = res
-                        self.message(f"{m['name']} is on" if ok else "Not added",
-                                     "It loads when you play with mods." if ok else
-                                     text.replace("cachy-console-decomps: ", ""), 0 if ok else 1,
-                                     back)
-                    self.busy(m["name"], "Downloading it to your NAS…", work, done)
+            def add(m, file_id=None):
+                self.busy(m["name"], "Downloading it to your NAS…",
+                          lambda: src.add(m, file_id), lambda res: added(m, *res))
 
-                def ask_big(m=m, add=add):
-                    if m.get("size", 0) < 500 << 20:
-                        return add()
-                    again = lambda: self.mods_find(r, back, found)  # noqa: E731
-                    self.page(f"Add {m['name']}?", f"It is {human(m['size'])}: it downloads "
-                              "to your NAS once, and every PC copies it from there.",
+            def pick_file(m):
+                def got(files):
+                    if isinstance(files, dict):
+                        return self.message("Not added", files["error"], 1, again)
+                    if len(files) <= 1:
+                        return add(m, files[0]["id"] if files else None)
+                    self.page(m["name"], "It comes in more than one file (often one per "
+                              "version of the game, or options). Which one?",
                               "Ⓐ choose    Ⓑ back")
-                    self.choices([("Download it", None, add), ("Not now", None, again)])
+                    self.choices([(f["file"], "  ·  ".join(x for x in (
+                        human(f["size"]) if f.get("size") else "",
+                        re.sub(r"\s+", " ", f.get("description") or "")[:80]) if x),
+                        lambda f=f: add(m, f["id"])) for f in files] +
+                        [("Back", None, again)])
                     self.handlers["b"] = again
                     self.finish_page()
+                if not src.has_files:
+                    return ask_big(m, lambda: add(m))
+                self.busy(m["name"], "Looking at its files…", lambda: src.files(m), got)
+
+            def ask_big(m, then):
+                if m.get("size", 0) < 500 << 20:
+                    return then()
+                self.page(f"Add {m['name']}?", f"It is {human(m['size'])}: it downloads "
+                          "to your NAS once, and every PC copies it from there.",
+                          "Ⓐ choose    Ⓑ back")
+                self.choices([("Download it", None, then), ("Not now", None, again)])
+                self.handlers["b"] = again
+                self.finish_page()
+
+            for m in found[:200]:
+                facts = "  ·  ".join(x for x in (
+                    f"by {m['owner']}" if m.get("owner") else "", m.get("kind") or "",
+                    f"{count_words(m['downloads'])} downloads" if m.get("downloads") else "",
+                    f"{count_words(m['likes'])} likes" if m.get("likes") else "",
+                    human(m["size"]) if m.get("size") else "",
+                    f"needs {len(m['deps'])} more" if m.get("deps") else "",
+                    re.sub(r"\s+", " ", m.get("description") or "")[:60]) if x)
                 self.card_tile(m["name"], facts, "Added" if m.get("added") else "Add",
                                "own" if m.get("added") else "go",
-                               (lambda: None) if m.get("added") else ask_big, "ports",
-                               dim=bool(m.get("added")))
+                               (lambda: None) if m.get("added") else
+                               (lambda m=m: pick_file(m)), "ports", dim=bool(m.get("added")))
             self.card_end("ports")
             self.label("Ⓐ add    Ⓑ back", "hint")
             self.handlers.update(b=back, up=lambda: self.list_move(-1),
@@ -12780,16 +13770,21 @@ def ui_classes():
             if data is None and not getattr(self, "mod_store_loading", False):
                 self.mod_store_loading = True
                 threading.Thread(target=self.load_mod_store, daemon=True).start()
-            return (data or {}).get("rows") or []
+            return ((data or {}).get("rows") or []) + ((data or {}).get("games") or [])
 
         def load_mod_store(self):
             tool = decomps_tool()
-            data = {"rows": [], "error": ""}
+            data = {"rows": [], "games": [], "error": ""}
+            if tool:
+                try:
+                    out = subprocess.run([tool, "mods-store", "--json"], capture_output=True,
+                                         text=True, timeout=180)
+                    data["rows"] = json.loads(out.stdout or "[]")
+                except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                    data["error"] = str(exc)
             try:
-                out = subprocess.run([tool, "mods-store", "--json"], capture_output=True,
-                                     text=True, timeout=180)
-                data["rows"] = json.loads(out.stdout or "[]")
-            except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+                data["games"] = game_mods_store(self.games)
+            except OSError as exc:
                 data["error"] = str(exc)
 
             def done():
@@ -12816,12 +13811,16 @@ def ui_classes():
                 self.win.show_all()
                 return
             rows = data["rows"]
-            ports = {r["slug"]: r for r in self.port_rows()}
+            grows = data.get("games") or []
+            ports = {r["slug"]: r for r in self.port_rows()} if tool else {}
             more = [r for r in ports.values() if r.get("takes_mods") and not r.get("installed")
                     and not (r.get("build") or {}).get("none")]
-            if not rows and not more:
-                self.label(data.get("error") or "None of your games has a PC port that takes "
-                           "mods yet.", "facts")
+            with_mods = {r["id"] for r in grows}
+            shown_ids = {g["id"] for g in one_per_game(self.games, load_state())[0]}
+            findable = [g for g in self.games if mods_supported(g) and g["id"] not in with_mods
+                        and g["id"] in shown_ids]
+            if not rows and not more and not grows and not findable:
+                self.label(data.get("error") or "None of your games takes mods yet.", "facts")
                 self.label("Ⓛ Ⓡ switch list    Ⓑ close", "hint")
                 self.win.show_all()
                 return
@@ -12831,27 +13830,32 @@ def ui_classes():
                              r.get("owned") or [] if find_game(i, self.games)), None)
 
             self.card_list()
-            updates = sum(r["updates"] for r in rows)
-            if rows:
+            updates = sum(r["updates"] for r in rows) + sum(r["updates"] for r in grows)
+            if rows or grows:
                 self.card_header("Your games", [
-                    f"{len(rows)} game{'s' if len(rows) != 1 else ''}",
-                    f"{sum(r['on'] for r in rows)} mods on",
+                    f"{len(rows) + len(grows)} game{'s' if len(rows) + len(grows) != 1 else ''}",
+                    f"{sum(r['on'] for r in rows + grows)} mods on",
                     f"{updates} update{'s' if updates != 1 else ''}" if updates
                     else "every mod up to date"], "ports")
                 if updates:
                     def update_all():
                         def work():
-                            out = subprocess.run([tool, "mods-update"], capture_output=True,
-                                                 text=True)
-                            lines = (out.stdout + out.stderr).strip().splitlines()
-                            return out.returncode == 0, lines[-1] if lines else ""
+                            n, bad = 0, []
+                            if tool:
+                                out = subprocess.run([tool, "mods-update"], capture_output=True,
+                                                     text=True)
+                                if out.returncode:
+                                    bad.append((out.stdout + out.stderr).strip()
+                                               .splitlines()[-1:] or ["PC ports"])
+                            n += update_all_game_mods(log=lambda m: bad.append(m))
+                            return not bad, "; ".join(map(str, bad))[:300] or "Done."
                         self.busy("Updating mods", "The newest versions go to your NAS, so "
                                   "every PC has them.", work, lambda res: self.message(
                                       "Mods updated" if res[0] else "Not every mod updated",
                                       res[1].replace("cachy-console-decomps: ", ""),
                                       0 if res[0] else 1, self.mods_back))
                     self.card_tile("Update all mods", f"{updates} newer version"
-                                   f"{'s' if updates != 1 else ''} on Thunderstore", "Update",
+                                   f"{'s' if updates != 1 else ''} ready", "Update",
                                    "go", update_all, "ports")
                 for r in rows:
                     g = game_of(r)
@@ -12868,9 +13872,43 @@ def ui_classes():
                     self.card_tile(g["title"] if g else r.get("name"), facts,
                                    "Update" if r["updates"] else "Mods" if r["added"]
                                    else "Get mods", "go",
-                                   lambda port=port: self.mods_page(port, self.mods_back),
+                                   lambda port=port: self.mods_page(
+                                       PortModSource(tool, port), self.mods_back),
                                    "ports")
+                for r in grows:
+                    g = find_game(r["id"], self.games)
+                    if not g:
+                        continue
+                    facts = "  ·  ".join(x for x in (
+                        DISPLAY.get(g["system"], g["system"]),
+                        f"{r['added']} added" if r["added"] else "no mods yet",
+                        f"{r['on']} on" if r["on"] else "",
+                        f"{r['updates']} update{'s' if r['updates'] != 1 else ''}"
+                        if r["updates"] else "",
+                        "plays with mods" if r.get("play_with") and r["on"] else "") if x)
+                    self.card_tile(g["title"], facts, "Update" if r["updates"] else "Mods",
+                                   "go", lambda g=g: self.mods_page(GameModSource(g),
+                                                                    self.mods_back), "ports")
                 self.card_end("ports")
+            if findable:
+                self.card_header("Find mods for a game", [
+                    "Switch in Eden, 3DS in Azahar, GameCube and Wii texture packs in "
+                    "Dolphin", "from GameBanana"], "eden")
+                by_sys = {}
+                for g in findable:
+                    by_sys.setdefault(g["system"], []).append(g)
+                order = ("switch", "n3ds", "wii", "gc")
+                for i, system in enumerate(sorted(by_sys, key=lambda x: (
+                        order.index(x) if x in order else 9, DISPLAY.get(x, x)))):
+                    self.card_section(DISPLAY.get(system, system),
+                                      f"{len(by_sys[system])} games", "eden", first=i == 0)
+                    for g in sorted(by_sys[system], key=lambda g: (not is_installed(g),
+                                                                   g["title"].lower())):
+                        self.card_tile(g["title"], "On this PC" if is_installed(g)
+                                       else "On the NAS", "Get mods", "own",
+                                       lambda g=g: self.mods_page(GameModSource(g),
+                                                                  self.mods_back), "eden")
+                self.card_end("eden")
             if more:
                 self.card_header("Set up a port to mod it", [
                     f"{len(more)} more of your games take mods once their PC port is set "
@@ -13481,8 +14519,21 @@ def ui_classes():
             self.mode_game = game
             self.mode_label = Gtk.Label(xalign=0)
             self.mode_label.get_style_context().add_class("mode")
-            if here:
-                items = [("Play", None, lambda: self.play(game)),
+            emu_key = self.emulator_of(game)
+            moddable = mods_supported(game) and emu_key in MOD_SYSTEMS.get(game["system"], ())
+            mods_on = sum(1 for m in game_mod_list(game).values() if m.get("on")) \
+                if moddable else 0
+            if here and mods_on:
+                plain = ("Play without mods", "The game as it came, with your normal save",
+                         lambda: self.play(game, mods=False))
+                modded = (f"Play with mods ({mods_on})", "Its own save, kept apart from your "
+                          "normal one", lambda: self.play(game, mods=True))
+                items = [modded, plain] if state["games"].get(game["id"], {}).get(
+                    "play_mods") else [plain, modded]
+                items.append(("Remove from this PC", "Your saves stay on the NAS",
+                              lambda: self.remove(game)))
+            elif here:
+                items = [("Play", None, lambda: self.play(game, mods=False)),
                          ("Remove from this PC", "Your saves stay on the NAS",
                           lambda: self.remove(game))]
             elif (self.downloading and self.downloading["game"]["id"] == game["id"]) or \
@@ -13491,7 +14542,11 @@ def ui_classes():
             else:
                 items = [("Install", f"Copy it to this PC ({human(game['size'])}) with the "
                           "save you choose", lambda: self.install(game))]
-            emu_key = self.emulator_of(game)
+            if moddable:
+                items.append(("Mods", f"{mods_on} on  ·  switch them on or off, find more"
+                              if mods_on else "Find mods for it; the game itself never "
+                              "changes", lambda: self.mods_page(GameModSource(game),
+                                                                self.back_to(game))))
             if emu_key and len(ctl.layouts(emu_key)) >= 2:
                 items.append((f"Buttons: {ctl.game_layout(game['id'], emu_key) or 'the ones every game uses'}",
                               f"{ctl.EMULATORS[emu_key].name} has more than one layout",
@@ -13589,9 +14644,12 @@ def ui_classes():
                 self.enqueue(game, session, player, choice)
             self.ask_player(game, chose_player, self.back_to(game))
 
-        def play(self, game, player=None, choice=None, online=False):
+        def play(self, game, player=None, choice=None, online=False, mods=None):
+            if mods is not None and mods_supported(game) and not online:
+                set_play_mods(game, mods)       # its Steam tile plays it this way too
             appid = load_state()["games"].get(game["id"], {}).get("appid")
             if appid and not online:
+                # (Its Play screens ask where a first game with mods starts.)
                 # Through its own tile, so Steam counts the time and shows it
                 # as the game that is running.
                 subprocess.Popen(["steam", f"steam://rungameid/{tile_gameid(appid)}"],
@@ -13599,7 +14657,8 @@ def ui_classes():
                 GLib.timeout_add(1500, self.quit)
                 return
             try:
-                session = Session(game, log=lambda m: print(m, flush=True))
+                session = Session(game, log=lambda m: print(m, flush=True),
+                                  mods=False if online else mods)
             except LookupError as exc:
                 return self.message("This game can't start", str(exc), 1, self.back_to(game))
             session.online = online
@@ -13612,6 +14671,10 @@ def ui_classes():
                 return go(player, choice)
 
             def chose_player(p):
+                if session.modded and not has_modded_save(game, p):
+                    return self.ask_mods_start(game, p, lambda how: (
+                        setattr(session, "mods_start", how), go(p, "continue")),
+                        lambda: self.ask_player(game, chose_player, self.back_to(game)))
                 if session.needs_save_question(p):
                     self.ask_save(game, session, p, lambda c: go(p, c), self.back_to(game))
                 else:
@@ -13934,7 +14997,22 @@ def main(argv=None):
     p.add_argument("--player")
     p.add_argument("--save", choices=("continue", "new"))
     p.add_argument("--no-ui", action="store_true")
+    p.add_argument("--mods", dest="mods", action="store_true", default=None,
+                   help="with the game's mods (and their own save)")
+    p.add_argument("--no-mods", dest="mods", action="store_false", help="the game as it came")
+    p.add_argument("--mods-start", choices=("copy", "fresh"), default="fresh",
+                   help="a first game with mods: from a copy of the normal save, or new")
     p.set_defaults(func=cmd_play)
+    p = sub.add_parser("mods", help="a game's mods (Switch in Eden, 3DS in Azahar, "
+                       "GameCube/Wii texture packs in Dolphin)")
+    p.add_argument("action", choices=("list", "find", "files", "add", "on", "off", "remove",
+                                      "update", "store"))
+    p.add_argument("id", nargs="?")
+    p.add_argument("mod", nargs="?")
+    p.add_argument("file", nargs="?")
+    p.add_argument("--refresh", action="store_true")
+    p.add_argument("--json", action="store_true")
+    p.set_defaults(func=cmd_mods)
     p = sub.add_parser("saves-watch", help="the service: each save sent once the game wrote it")
     p.set_defaults(func=cmd_saves_watch)
     p = sub.add_parser("fetch", help="each game here gets its player's newest save now")
