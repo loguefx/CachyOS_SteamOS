@@ -10525,6 +10525,9 @@ def listing_loadable(paths, game, emu):
     kind = EMU_MOD_KIND.get(emu)
     if takes_riivolution(game, emu) and any(p.lower().endswith(".xml") for p in paths):
         return True             # read when it's added: the patch file says which game
+    if kind == "textures" and any(DOLPHIN_TEXTURE.match(os.path.basename(p).lower())
+                                  for p in paths if emu in ("dolphin", "primehack")):
+        return True
     if takes_extracted(game, emu) and not any(
             DOLPHIN_TEXTURE.match(os.path.basename(p).lower()) for p in paths):
         try:
@@ -10564,7 +10567,8 @@ def why_unusable(game, emu):
     name = EMU_NAMES.get(emu, emu)
     if takes_extracted(game, emu):
         return ("none of its files are ones the game has, or go beside them, so where they "
-                "go isn't known")
+                "go isn't known" + (" (and it has no Riivolution patch)"
+                                    if game.get("system") == "wii" else ""))
     if emu in ("dolphin", "primehack"):
         what = ("texture packs (tex1_… pictures) and Riivolution patches"
                 if game.get("system") == "wii" else "texture packs (tex1_… pictures)")
@@ -10592,8 +10596,9 @@ def unusable_why(gb_mod, updated=0):
     return None
 
 
-# -- GameCube mods that replace the game's own files: played from a copy of
-# the disc's files (Dolphin boots an extracted disc from its sys/main.dol).
+# -- GameCube and Wii mods that replace the game's own files: played from a
+# copy of the disc's files (Dolphin boots an extracted disc from its
+# sys/main.dol; of a Wii disc only the game's own partition, DATA/, is copied).
 # The copy is made once and never changed; each game with mods is a fresh
 # folder of links to it with the mods' files linked over, gone afterwards.
 
@@ -10601,7 +10606,12 @@ DOLPHIN_FLATPAK = "org.DolphinEmu.dolphin-emu"
 
 
 def takes_extracted(game, emu):
-    return emu in ("dolphin",) and game.get("system") == "gc"
+    return emu in ("dolphin",) and game.get("system") in ("gc", "wii")
+
+
+def disc_part(game):
+    """Where the game's files are in its extracted copy: "" or "DATA/"."""
+    return "DATA/" if game.get("system") == "wii" else ""
 
 
 def dolphin_tool():
@@ -10641,13 +10651,14 @@ def disc_files(game, cfg=None):
     tool = dolphin_tool()
     if not tool:
         raise OSError("Dolphin's dolphin-tool isn't here, so the game's files can't be read")
+    wii = ["-g"] if disc_part(game) else []
     try:
-        out = subprocess.run(tool + ["extract", "-i", src, "-l"], capture_output=True,
+        out = subprocess.run(tool + ["extract", "-i", src, "-l"] + wii, capture_output=True,
                              text=True, timeout=300)
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise OSError(f"dolphin-tool couldn't read the disc ({exc})") from exc
     names = [x.strip() for x in out.stdout.splitlines() if x.strip() and
-             not x.strip().endswith("/")]
+             not x.strip().endswith("/") and not x.startswith("///")]
     if out.returncode != 0 or not names:
         raise OSError("dolphin-tool couldn't read the disc's files")
     files = sorted({"files/" + n.lstrip("/") for n in names} |
@@ -10730,7 +10741,7 @@ def extracted_copy(game, cfg=None, log=say):
     try:
         with open(os.path.join(home, "clean.stamp")) as fh:
             if fh.read().strip() == stamp and os.path.isfile(
-                    os.path.join(clean, "sys", "main.dol")):
+                    os.path.join(clean, disc_part(game), "sys", "main.dol")):
                 return clean
     except OSError:
         pass
@@ -10738,6 +10749,7 @@ def extracted_copy(game, cfg=None, log=say):
     if not tool:
         raise OSError("Dolphin's dolphin-tool isn't here, so the game's files can't be copied")
     os.makedirs(home, exist_ok=True)
+    part_dir = disc_part(game)
     need = os.path.getsize(src) * 2 if src.lower().endswith((".rvz", ".ciso", ".gcz")) \
         else os.path.getsize(src)
     if shutil.disk_usage(home).free < need + (1 << 30):
@@ -10748,12 +10760,14 @@ def extracted_copy(game, cfg=None, log=say):
     shutil.rmtree(part, ignore_errors=True)
     shutil.rmtree(clean, ignore_errors=True)
     try:
-        out = subprocess.run(tool + ["extract", "-i", src, "-o", part, "-q"],
+        out = subprocess.run(tool + ["extract", "-i", src, "-o", part, "-q"] +
+                             (["-g"] if part_dir else []),
                              capture_output=True, text=True, timeout=1800)
     except (OSError, subprocess.TimeoutExpired) as exc:
         shutil.rmtree(part, ignore_errors=True)
         raise OSError(f"dolphin-tool couldn't copy the game's files ({exc})") from exc
-    if out.returncode != 0 or not os.path.isfile(os.path.join(part, "sys", "main.dol")):
+    if out.returncode != 0 or not os.path.isfile(os.path.join(part, part_dir, "sys",
+                                                              "main.dol")):
         shutil.rmtree(part, ignore_errors=True)
         raise OSError("dolphin-tool couldn't copy the game's files" +
                       (f" ({out.stderr.strip()[-200:]})" if out.stderr.strip() else ""))
@@ -10779,7 +10793,7 @@ def build_play_copy(game, files, cfg=None, log=say):
             except OSError:
                 shutil.copy2(a, b)
     for disc, src in files.items():
-        dest = os.path.join(play, disc)
+        dest = os.path.join(play, disc_part(game) + disc)
         if not os.path.realpath(dest).startswith(os.path.realpath(play) + os.sep):
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -10789,7 +10803,7 @@ def build_play_copy(game, files, cfg=None, log=say):
             os.link(src, dest)
         except OSError:
             shutil.copy2(src, dest)
-    return os.path.join(play, "sys", "main.dol")
+    return os.path.join(play, disc_part(game), "sys", "main.dol")
 
 
 def remove_extracted(game, cfg=None):
@@ -11528,9 +11542,8 @@ def clear_game_mods(game, emu, cfg=None):
     if placed.get("descriptor"):
         _unlink_quiet(placed["descriptor"])
     if placed.get("play_copy"):
-        play = os.path.dirname(os.path.dirname(placed["play_copy"]))
-        if os.path.basename(play) == "play" and \
-                os.path.realpath(play).startswith(os.path.realpath(cache_root(cfg)) + os.sep):
+        play = os.path.join(extracted_home(game, cfg), "play")
+        if os.path.realpath(placed["play_copy"]).startswith(os.path.realpath(play) + os.sep):
             shutil.rmtree(play, ignore_errors=True)
     _unlink_quiet(manifest)
     if kind == "patch":
@@ -11605,18 +11618,21 @@ def place_game_mods(game, emu, cfg=None, log=say):
         roots = mod_roots(src, emu) if mod["id"] != "added-by-hand" or \
             kind in ("patch", "pack") else [("", src)]
         had = len(riivo)
-        if takes_riivolution(game, emu):
+        patched = takes_riivolution(game, emu) and bool(riivolution_xmls(src))
+        if patched:
             for xml in riivolution_xmls(src):
                 entry, why = riivolution_patch(xml, src, disc)
                 if entry:
                     riivo.append(entry)
                 else:
                     log(f"{mod['name']}: {why}; left out")
-            if not roots and len(riivo) == had:
-                continue
+        # A mod with a Riivolution patch goes in through it alone; one without,
+        # by its files (its pictures that are Dolphin textures as textures).
         others = [r for r in mod_rels(src) if not r.lower().endswith(DOC_EXT) and not
                   DOLPHIN_TEXTURE.match(os.path.basename(r).lower())] \
-            if takes_extracted(game, emu) and mod["id"] != "added-by-hand" else []
+            if takes_extracted(game, emu) and mod["id"] != "added-by-hand" and \
+            not patched else []
+        mapped = {}
         if others:
             try:
                 mapped = map_disc_files(mod_rels(src), disc_files(game, cfg))
@@ -11624,20 +11640,21 @@ def place_game_mods(game, emu, cfg=None, log=say):
                 if not roots:
                     raise OSError(f"{mod['name']}: {exc}") from exc
                 log(f"{mod['name']}: only its textures this time ({exc})")
-                mapped = {}
-            for rel, disc in mapped.items():
-                if disc in gcfiles:
-                    log(f"two mods have {disc}; the first one's is used")
+            for rel, dpath in mapped.items():
+                if dpath in gcfiles:
+                    log(f"two mods have {dpath}; the first one's is used")
                 else:
-                    gcfiles[disc] = os.path.join(src, rel)
+                    gcfiles[dpath] = os.path.join(src, rel)
             if mapped:
-                # its pictures that aren't Dolphin textures were game files
                 roots = [r for r in roots if any(
                     DOLPHIN_TEXTURE.match(f.lower()) for _d, _s, fs in os.walk(r[1])
                     for f in fs)]
-                if not roots:
-                    names.append(mod["name"])
-                    continue
+        if kind == "textures" and not roots:
+            if mapped or len(riivo) > had:
+                names.append(mod["name"])
+            elif not patched:
+                log(f"{mod['name']}: nothing in it can be loaded; left out")
+            continue
         if kind == "patch":
             if plan or not roots:
                 log(f"{mod['name']}: a game takes one patch; left out")
@@ -11683,6 +11700,8 @@ def place_game_mods(game, emu, cfg=None, log=say):
                                               safe_name(base_id(game["id"])) + ".json")
     if gcfiles:
         manifest["play_copy"] = build_play_copy(game, gcfiles, cfg, log)
+        if riivo:       # both: the Riivolution patches go over the copy with the files
+            manifest["base"] = manifest["play_copy"]
     if kind == "textures" and plan:
         for path, section, key in texture_switches(game, emu):
             text = _read_text(path)
@@ -11705,7 +11724,8 @@ def place_game_mods(game, emu, cfg=None, log=say):
         os.makedirs(os.path.dirname(manifest["descriptor"]), exist_ok=True)
         write_json(manifest["descriptor"], {
             "type": "dolphin-game-mod-descriptor", "version": 1,
-            "base-file": os.path.abspath(local_launch(plain_game(game), cfg)),
+            "base-file": manifest.get("base") or os.path.abspath(
+                local_launch(plain_game(game), cfg)),
             "display-name": game["title"] + " (with mods)",
             "riivolution": {"patches": riivo}})
     for path, section, key, _old, _existed in manifest["settings"]:

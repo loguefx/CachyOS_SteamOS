@@ -257,12 +257,15 @@ later in **Cachy Console → Expansions**:
     so anything Cemu or you changed stays. A mod that is a `content/` folder
     of game files is made into a graphic pack when played, with the game's
     title ids from Cemu's own game list (so play it once without mods first).
-  - **Wii (Dolphin)**: texture packs, and Riivolution patches (most level and
-    character mods): Dolphin starts the game through a mod descriptor, with
-    each option on its default. The patch's save redirect is left out, so
-    the game with mods keeps its own save where Cachy Console follows it.
+  - **Wii (Dolphin)**: texture packs, Riivolution patches (most level mods):
+    Dolphin starts the game through a mod descriptor, with each option on
+    its default, the patch's save redirect left out so the game with mods
+    keeps its own save where Cachy Console follows it; and mods that replace
+    the game's files (most character and kart mods), from a copy of the
+    game's own partition, as for GameCube below. With both on, the patches
+    go over that copy.
   - **GameCube (Dolphin)**: texture packs, and mods that replace the game's
-    own files. For those, the disc's files are copied once (with Dolphin's
+    own files. For those (and Wii's), the disc's files are copied once (with Dolphin's
     `dolphin-tool`) into `nas-games/.modded/<game>/clean/`, never changed
     after; each game with mods is a fresh folder of links to that copy with
     the mods' files linked over theirs, which Dolphin starts from its

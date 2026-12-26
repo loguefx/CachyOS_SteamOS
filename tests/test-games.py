@@ -4149,7 +4149,8 @@ def test_mods_each_console():
         g.disc_files = real_disc
 
     # -- a mod that can't load: said before anything is downloaded, and remembered
-    real_files, real_paths = g.gb_files, g.gb_file_paths
+    real_files, real_paths, real_disc = g.gb_files, g.gb_file_paths, g.disc_files
+    g.disc_files = lambda game, cfg=None: ["files/Race/Kart/mario.szs", "sys/main.dol"]
     g.gb_files = lambda gid: ({"_sName": "Sonic"}, [{"_idRow": 9, "_sFile": "s.zip",
                                                     "_sDownloadUrl": "x"}])
     g.gb_file_paths = lambda fid: ["MKW_Sonic/Driver.szs", "MKW_Sonic/icon.png"]
@@ -4168,7 +4169,7 @@ def test_mods_each_console():
         check("GameBanana not listing it: offered, looked at once downloaded",
               [f["id"] for f in g.game_mod_files(wii, 4243)], [9])
     finally:
-        g.gb_files, g.gb_file_paths = real_files, real_paths
+        g.gb_files, g.gb_file_paths, g.disc_files = real_files, real_paths, real_disc
 
     # -- Riivolution, a whole game: Dolphin starts through a mod descriptor
     tmpl = g.read_json(g.SRM_TEMPLATES, [])
@@ -4505,11 +4506,13 @@ def test_mod_review_cases():
     g.gb_files = lambda gid: ({"_sName": "Two"}, [{"_idRow": 1, "_sDownloadUrl": "x"},
                                                   {"_idRow": 2, "_sDownloadUrl": "x"}])
     g.gb_file_paths = lambda fid: (["a/tex1_64x64_ab_5.png"] if fid == 2 else ["a/x.szs"])
+    real_disc = g.disc_files
+    g.disc_files = lambda game, cfg=None: ["files/other.szs", "sys/main.dol"]
     try:
         check("one of its files can be used: only that one offered, never marked",
               ([f["id"] for f in g.game_mod_files(wii, 78)], g.unusable_why(78)), ([2], None))
     finally:
-        g.gb_files, g.gb_file_paths = real_files, real_paths
+        g.gb_files, g.gb_file_paths, g.disc_files = real_files, real_paths, real_disc
 
     # -- a file added by hand on two PCs with the same name: both kept on the NAS
     gc = {"id": "gc-hand", "system": "gc", "stem": "Hand (USA)", "title": "Hand", "rel": "h",
@@ -4555,6 +4558,106 @@ def test_mod_review_cases():
           '<patch id="p"/></wiidisc>')
     entry, why = g.riivolution_patch(os.path.join(d, "riivolution", "m.xml"), d, "")
     check("an option its author left off stays off", entry["options"][0]["choice"], 0)
+
+
+def test_wii_file_mods():
+    print("Wii mods that replace the game's files: from a copy of its DATA partition")
+    disc = ["files/Race/Kart/mario.szs", "files/Scene/UI/Title.szs", "files/Boot/x.bin",
+            "sys/main.dol", "sys/boot.bin", "sys/bi2.bin", "sys/apploader.img", "sys/fst.bin"]
+    fixture = os.path.join(HOME, "wiidisc")
+    for rel in disc:
+        write(os.path.join(fixture, "DATA", rel), f"ORIGINAL {rel}\n")
+    for extra in ("ticket.bin", "tmd.bin", "cert.bin", "h3.bin", "disc/header.bin"):
+        write(os.path.join(fixture, "DATA", extra), "x")
+    tool = os.path.join(HOME, "fake-dolphin-tool-wii")
+    calls = os.path.join(HOME, "dolphin-tool-wii.calls")
+    write(tool, f"""#!/bin/sh
+echo "$*" >> "{calls}"
+[ "$1" = extract ] || exit 1
+out=""; list=""; g=""
+while [ $# -gt 0 ]; do case "$1" in -o) out="$2"; shift;; -l) list=1;; -g) g=1;; esac; shift; done
+[ -n "$g" ] || exit 3
+if [ -n "$list" ]; then echo "/// PARTITION: DATA </> ///"
+  cd "{fixture}/DATA/files" && find . -type d | sed 's|^\\./||; s|$|/|' | grep -v '^\\./$'
+  find . -type f | sed 's|^\\./||'; exit 0; fi
+mkdir -p "$out" && cp -r "{fixture}/DATA" "$out/"
+""", 0o755)
+    old_tool = os.environ.get("CACHY_DOLPHIN_TOOL")
+    os.environ["CACHY_DOLPHIN_TOOL"] = tool
+    tmpl = g.read_json(g.SRM_TEMPLATES, [])
+    g.write_json(g.SRM_TEMPLATES, tmpl + [{
+        "configTitle": "Nintendo Wii - Dolphin", "romDirectory": "${romsdirglobal}/wii",
+        "executable": {"path": "dolphin-emu.sh"}, "executableArgs": "-b -e \"${filePath}\"",
+        "parserInputs": {"glob": "**/${title}@(.iso|.ISO|.rvz|.RVZ)"}}])
+    iso = os.path.join(NAS, "Nintendo", "Wii", "Kart Wii (USA).iso")
+    os.makedirs(os.path.dirname(iso), exist_ok=True)
+    with open(iso, "wb") as fh:
+        fh.write(b"RMCE01" + b"\0" * 2048)
+    seen = os.path.join(HOME, "wii-seen.txt")
+    wsave = os.path.join(g.ctl.data_dir("dolphin"), "Wii", "title", "00010000", "524d4345",
+                         "data")
+    write(os.path.join(LAUNCHERS, "dolphin-emu.sh"), f"""#!/bin/sh
+for a; do last="$a"; done
+mkdir -p "{wsave}" && echo played >> "{wsave}/rksys.dat"
+echo "$last" > "{seen}"
+case "$last" in
+  */sys/main.dol) d=$(dirname "$(dirname "$last")"); cat "$d/files/Race/Kart/mario.szs" >> "{seen}";;
+  *.json) cp "$last" "{seen}.json";;
+esac
+exit 0
+""", 0o755)
+    try:
+        quiet(g.cmd_scan, None)
+        game = next(x for x in g.read_library() if x["title"].startswith("Kart Wii"))
+        nas = g.game_mods_nas(game)
+        write(os.path.join(nas, "Kart Skin", "Skin", "Race", "Kart", "mario.szs"), "SKIN\n")
+        write(os.path.join(nas, "Kart Skin", "Skin", "preview.png"), "PNG")
+        g.set_game_mod(game, "Kart Skin", on=True)
+
+        def go(mods):
+            write(seen, "not started")
+            return quiet(g.cmd_play, argparse.Namespace(id=game["id"], player="Alex", save=None,
+                                                        no_ui=True, mods=mods,
+                                                        mods_start="fresh"))
+        check("a skin that replaces a kart's file can be used on a Wii game",
+              g.listing_loadable(["Skin/Race/Kart/mario.szs", "Skin/preview.png"], game,
+                                 "dolphin"), True)
+        code, out = go(True)
+        lines = read(seen).splitlines()
+        check("with mods: Dolphin starts the copy's DATA partition, the skin over the kart",
+              (code, lines[0].endswith(os.path.join("play", "DATA", "sys", "main.dol")),
+               lines[1:]), (0, True, ["SKIN"]))
+        home = g.extracted_home(game)
+        check("only the game's own partition is copied, and never changed",
+              (sorted(os.listdir(os.path.join(home, "clean"))),
+               read(os.path.join(home, "clean", "DATA", "files", "Race", "Kart", "mario.szs"))),
+              (["DATA"], "ORIGINAL files/Race/Kart/mario.szs\n"))
+        check("every dolphin-tool call reads the game's partition only",
+              all("-g" in c for c in read(calls).splitlines()), True)
+
+        # a Riivolution patch and a file mod at once: the patch goes over the copy
+        xml = ('<wiidisc version="1"><id game="RMC"/><options><section name="S">'
+               '<option name="On"><choice name="Yes"><patch id="p"/></choice></option>'
+               '</section></options><patch id="p"><folder external="/Race" disc="/Race"/>'
+               '</patch></wiidisc>')
+        write(os.path.join(nas, "Track Pack", "riivolution", "tracks.xml"), xml)
+        write(os.path.join(nas, "Track Pack", "Race", "Kart", "mario.szs"), "TRACKPACK\n")
+        g.set_game_mod(game, "Track Pack", on=True)
+        code, out = go(True)
+        d = g.read_json(seen + ".json", {})
+        check("with a Riivolution patch too: Dolphin starts through it, over the copy",
+              (code, d.get("base-file", "").endswith(os.path.join("play", "DATA", "sys",
+                                                                  "main.dol"))), (0, True))
+        check("a Riivolution mod's files go in through its patch only, not the copy too",
+              "two mods have" in out, False)
+        check("after: the copy played is gone", os.path.exists(os.path.join(home, "play")),
+              False)
+    finally:
+        g.write_json(g.SRM_TEMPLATES, tmpl)
+        if old_tool is None:
+            os.environ.pop("CACHY_DOLPHIN_TOOL", None)
+        else:
+            os.environ["CACHY_DOLPHIN_TOOL"] = old_tool
 
 
 def disc_image(path, serial, size=2048, skip=0):
@@ -5024,7 +5127,8 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
              test_mod_sessions, test_game_mods_screens, test_mod_ids_hard_cases,
-             test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases):
+             test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
+             test_wii_file_mods):
     try:
         test()
     except Exception as exc:  # noqa: BLE001
