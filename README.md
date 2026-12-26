@@ -305,7 +305,11 @@ later in **Cachy Console → Expansions**:
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,
 grouped by emulator (Dolphin NetPlay, Eden rooms, PC ports with online play)
-and then by game: join one with Ⓐ, or host your own.
+and then by game: join one with Ⓐ, or host your own. Hosting a Dolphin game
+asks who can join: friends with your code (not listed anywhere) or anyone
+(listed in Dolphin's public games under the game's name). The code is shown
+on the TV; a friend with Cachy Console types it in **Join a friend** with the
+controller, and on Windows in Dolphin's own NetPlay window.
 
 ```bash
 cachy-console-expansions add decomps     # or: list, update, remove

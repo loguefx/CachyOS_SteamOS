@@ -4590,12 +4590,14 @@ NETPLAY_PORT = 2626                  # Dolphin's own NetPlay port, on Windows to
 DOLPHIN_DOWNLOAD = "https://dolphin-emu.org/download/"
 
 
-def netplay_command(launcher, player, code=None):
+def netplay_command(launcher, player, code=None, public=None, title=""):
     """Dolphin opened for NetPlay: the player's name as the nickname, the
     traversal server (a code to share, no router setup: what Dolphin on Windows
     uses too), always the same port (so a firewall rule can let it in), and a
-    friend's code already typed when joining. Only for this run: Dolphin's own
-    settings are left as they were."""
+    friend's code already typed when joining. Hosting, public says whether the
+    game is listed in Dolphin's public games (under the game's title, never
+    the player's name) or joined only with the code. Only for this run:
+    Dolphin's own settings are left as they were."""
     nick = player.replace("=", "").strip() or "Player"     # Dolphin stops a value at "="
     argv = [launcher, "-C", f"Dolphin.NetPlay.Nickname={nick}",
             "-C", "Dolphin.NetPlay.TraversalChoice=traversal",
@@ -4603,7 +4605,33 @@ def netplay_command(launcher, player, code=None):
             "-C", f"Dolphin.NetPlay.ListenPort={NETPLAY_PORT}"]
     if code:
         argv += ["-C", f"Dolphin.NetPlay.HostCode={code}"]
+    elif public is not None:
+        argv += ["-C", f"Dolphin.NetPlay.UseIndex={'True' if public else 'False'}"]
+        if public:
+            name = re.sub(r"[=\r\n]", " ", title).strip()[:40] or "A NetPlay game"
+            argv += ["-C", f"Dolphin.NetPlay.IndexName={name}",
+                     "-C", "Dolphin.NetPlay.IndexPassword=",
+                     "-C", f"Dolphin.NetPlay.IndexRegion={netplay_region()}"]
     return argv
+
+
+def netplay_region(zone=None):
+    """Dolphin's lobby region for this PC (NA, SA, EU, EA, OC, AF), from its
+    time zone; only where a public game is listed."""
+    if zone is None:
+        zone = os.environ.get("TZ", "").lstrip(":")
+        if not zone:
+            try:
+                zone = os.readlink("/etc/localtime").split("zoneinfo/")[-1]
+            except OSError:
+                zone = ""
+    area, _, city = zone.partition("/")
+    south = ("Argentina", "Sao_Paulo", "Santiago", "Bogota", "Lima", "Caracas", "Montevideo",
+             "Asuncion", "La_Paz", "Guayaquil", "Belem", "Fortaleza", "Recife", "Manaus")
+    if area == "America":
+        return "SA" if city.split("/")[0] in south else "NA"
+    return {"Europe": "EU", "Asia": "EA", "Australia": "OC", "Pacific": "OC",
+            "Africa": "AF"}.get(area, "NA")
 
 
 def netplay_code(text):
@@ -15538,13 +15566,28 @@ def ui_classes():
                 self.label("\n".join(lines), "facts")
                 self.choices([
                     ("Host a game", "Friends join with the code you get",
-                     lambda: self.run_netplay(game, launcher, player, head, version)),
+                     lambda: who_joins()),
                     ("Join a friend", "Type the code from their NetPlay window",
                      lambda: ask_code()),
                     ("Back", None, back)])
                 self.handlers["b"] = back
                 self.finish_page()
                 return False
+
+            def who_joins():
+                again = lambda: shown(head_cache["found"])  # noqa: E731
+                host = lambda public: self.run_netplay(  # noqa: E731
+                    game, launcher, player, head_cache.get("head"), head_cache.get("version"),
+                    public=public)
+                self.page("Who can join?", f"Hosting {game['title']}", "Ⓐ choose    Ⓑ back")
+                self.choices([
+                    ("Friends with your code", "Not listed anywhere: only someone you give the "
+                     "code to can join", lambda: host(False)),
+                    ("Anyone", "Listed in Dolphin's public games under the game's name; "
+                     "friends can still join with the code", lambda: host(True)),
+                    ("Back", None, again)])
+                self.handlers["b"] = again
+                self.finish_page()
 
             def ask_code(again=""):
                 def typed(text):
@@ -15567,7 +15610,7 @@ def ui_classes():
             self.busy(f"Play {game['title']} online", "Checking the game and Dolphin…",
                       work, keep)
 
-        def run_netplay(self, game, launcher, player, head, version, code=None):
+        def run_netplay(self, game, launcher, player, head, version, code=None, public=None):
             """Dolphin opened, NetPlay hosted or joined for the player, a panel
             over it with the code, who's in and what to press; ☰ starts the game
             (host), Ⓑ leaves. Dolphin's own NetPlay window shows behind it."""
@@ -15581,7 +15624,8 @@ def ui_classes():
             env = {**os.environ, "QT_LINUX_ACCESSIBILITY_ALWAYS_ON": "1"}
             match_pads("dolphin", log=lambda m: print(m, flush=True))
             try:
-                proc = subprocess.Popen(netplay_command(launcher, player, code),
+                proc = subprocess.Popen(netplay_command(launcher, player, code, public,
+                                                        game["title"]),
                                         stdin=subprocess.DEVNULL, env=env)
             except OSError as exc:
                 self.win.show_all()
@@ -15632,7 +15676,7 @@ def ui_classes():
                         if lob is not None:
                             if state.pop("start", False) and lob["host"]:
                                 np.start()
-                            show(self.netplay_text(lob, version, msg))
+                            show(self.netplay_text(lob, version, msg, public))
                     time.sleep(1)
                 finish(None)
 
@@ -15649,12 +15693,17 @@ def ui_classes():
                 GLib.idle_add(back_here)
             threading.Thread(target=work, daemon=True).start()
 
-        def netplay_text(self, lob, version, msg=""):
+        def netplay_text(self, lob, version, msg="", public=None):
             lines = []
             if lob["host"]:
                 lines.append(f"Your code:  {lob['code'] or '…'}")
-                lines.append("Friends: Dolphin → Tools → Start NetPlay → Traversal Server "
-                             "→ Connect, with this code.")
+                lines.append("Friends with Cachy Console: the game's page → Play online → "
+                             "Join a friend, with this code. On Windows: Dolphin → Tools → "
+                             "Start NetPlay → Traversal Server → Connect.")
+                if public:
+                    lines.append("Listed in Dolphin's public games: anyone can join.")
+                elif public is False:
+                    lines.append("Not listed: only people with the code can join.")
             else:
                 lines.append("In the game. Waiting for the host to start it.")
             names = ", ".join(f"{p['name']} ({p['version']})" for p in lob["players"])

@@ -48,6 +48,13 @@ g.steam_page = lambda wait=2: None
 FAILURES = []
 
 
+def unarm(GLib, source):
+    """A test's safety stop taken away once its loop is over, so it can never
+    end a later test's loop."""
+    if GLib.MainContext.default().find_source_by_id(source):
+        GLib.source_remove(source)
+
+
 def check(label, got, want):
     ok = got == want
     print(f"  {'PASS' if ok else 'FAIL'}  {label}")
@@ -1814,8 +1821,9 @@ def test_download_queue():
             Gtk.main_quit()
             return False
         GLib.idle_add(go)
-        GLib.timeout_add(20000, Gtk.main_quit)
+        guard = GLib.timeout_add(20000, Gtk.main_quit)
         Gtk.main()
+        unarm(GLib, guard)
         check("both downloaded, one after the other, with the player's save set up",
               ([g.is_installed(x) for x in games],
                g.load_state()["games"][games[1]["id"]].get("owner")), ([True, True], "Queue"))
@@ -1895,8 +1903,9 @@ def test_save_screens():
             Gtk.main_quit()
             return False
         GLib.idle_add(step1)
-        GLib.timeout_add(15000, Gtk.main_quit)
+        guard = GLib.timeout_add(15000, Gtk.main_quit)
         Gtk.main()
+        unarm(GLib, guard)
     finally:
         pass
     check("both saves offered, by where they were made",
@@ -2004,8 +2013,9 @@ def test_health():
         Gtk.main_quit()
         return False
     GLib.idle_add(go)
-    GLib.timeout_add(30000, Gtk.main_quit)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     check("the last tab is Check, and it ends with a bug report",
           ("Make a bug report" in seen, "Check again" in seen), (True, True))
 
@@ -2130,8 +2140,9 @@ def test_second_device():
         GLib.timeout_add(900, step)
         return False
     GLib.idle_add(go)
-    GLib.timeout_add(20000, Gtk.main_quit)
+    guard = GLib.timeout_add(20000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     g.discover_nas, g.list_shares, g.connect_share = real
     check("the NAS found is offered first", "My NAS" in seen.get("find", []), True)
     check("then its shares", "Games" in seen.get("share", []), True)
@@ -2422,6 +2433,33 @@ def test_netplay():
                  "-C", "Dolphin.NetPlay.HostCode=1a2b3c4d"])
     check("hosting: no code", "Dolphin.NetPlay.HostCode" in " ".join(
         g.netplay_command("/l/d.sh", "Logue")), False)
+    old_tz = os.environ.get("TZ")
+    os.environ["TZ"] = "Europe/Berlin"
+    try:
+        friends = g.netplay_command("/l/d.sh", "Logue", public=False, title="Mario Kart")
+        anyone = g.netplay_command("/l/d.sh", "Logue", public=True,
+                                   title="Double Dash = 2\nplayers")
+    finally:
+        if old_tz is None:
+            os.environ.pop("TZ", None)
+        else:
+            os.environ["TZ"] = old_tz
+    check("friends only: kept out of the public list, nothing else said",
+          (friends[-2:], "IndexName" in " ".join(friends)),
+          (["-C", "Dolphin.NetPlay.UseIndex=False"], False))
+    check("anyone: listed under the game's title (no '=' or new line), no password, "
+          "the region of this PC; the player's name only as Dolphin's nickname",
+          (anyone[-8:], sum("Logue" in a for a in anyone)),
+          (["-C", "Dolphin.NetPlay.UseIndex=True",
+            "-C", "Dolphin.NetPlay.IndexName=Double Dash   2 players",
+            "-C", "Dolphin.NetPlay.IndexPassword=", "-C", "Dolphin.NetPlay.IndexRegion=EU"], 1))
+    check("joining: who can join is the host's to say", "UseIndex" in " ".join(
+        g.netplay_command("/l/d.sh", "Logue", "1a2b3c4d", public=True)), False)
+    check("regions from the time zone",
+          [g.netplay_region(z) for z in ("America/Los_Angeles", "America/Sao_Paulo",
+                                         "Europe/Paris", "Asia/Tokyo", "Australia/Sydney",
+                                         "Africa/Cairo", "UTC", "")],
+          ["NA", "SA", "EU", "EA", "OC", "AF", "NA", "NA"])
     players = [{"name": "Logue", "status": "OK", "version": "2609b Linux"},
                {"name": "Sam", "status": "OK", "version": "2609b Windows"},
                {"name": "Kai", "status": "Not Found", "version": "2603 Windows"}]
@@ -2464,8 +2502,8 @@ def test_netplay():
     g.disc_header = lambda *a: {"id": "GZLE01", "revision": "0", "name": "X"}
     g.netplay_firewall = lambda *a, **k: "blocked"
     ran, seen = [], {}
-    st.run_netplay = lambda game, launcher, player, head, version, code=None: ran.append(
-        (player, head["id"], version, code))
+    st.run_netplay = lambda game, launcher, player, head, version, code=None, public=None: \
+        ran.append((player, head["id"], version, code, public))
 
     def texts(w):
         out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
@@ -2485,6 +2523,11 @@ def test_netplay():
              lambda: typed("1A2B 3C4D"),
              lambda: st.dolphin_online(game, "/l/dolphin.sh", "Alex"),
              lambda: st.on_action("start"),                            # Start = A here
+             lambda: seen.update(who=texts(st.win)),
+             lambda: st.on_action("a"),                                # friends with the code
+             lambda: st.dolphin_online(game, "/l/dolphin.sh", "Alex"),
+             lambda: st.on_action("a"),                                # Host a game
+             lambda: (st.on_action("down"), st.on_action("a")),        # Anyone
              lambda: Gtk.main_quit()]
 
     def step():
@@ -2507,8 +2550,15 @@ def test_netplay():
            "Traversal Server" in page, "firewall" in page), (True, True, True, True))
     check("a wrong code is said, and asked again",
           any("isn't a NetPlay code" in t for t in seen.get("bad", [])), True)
-    check("joining with the code typed; hosting with the game's ID (Start as A)",
-          ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d"), ("Alex", "GZLE01", "2609b", None)])
+    check("hosting asks who can join, first choice friends with the code",
+          [t for t in seen.get("who", []) if t in ("Who can join?", "Friends with your code",
+                                                    "Anyone")],
+          ["Who can join?", "Friends with your code", "Anyone"])
+    check("joining with the code typed; hosting with the game's ID (Start as A), "
+          "friends-only or listed for anyone",
+          ran, [("Alex", "GZLE01", "2609b", "1a2b3c4d", None),
+                ("Alex", "GZLE01", "2609b", None, False),
+                ("Alex", "GZLE01", "2609b", None, True)])
 
 
 def test_cover_sources():
@@ -3066,8 +3116,9 @@ def test_carry_on_and_coop():
         return bool(steps)
     # A step a second: the screens are drawn in time even on a busy PC.
     GLib.timeout_add(1000, step)
-    GLib.timeout_add(30000, Gtk.main_quit)
+    guard = GLib.timeout_add(30000, Gtk.main_quit)
     Gtk.main()
+    unarm(GLib, guard)
     g.physical_pads, g.order_controllers, g.load_players = real
     check("the offer names the game, the player, where and when",
           [t for t in seen.get("carry", []) if "Steam Deck" in t],
@@ -3281,8 +3332,9 @@ def test_library_screen_and_achievements():
         # Another test's leftover timer may stop the loop: go on until done.
         deadline = time.time() + 30
         while not seen.get("finished") and time.time() < deadline:
-            GLib.timeout_add(1000, Gtk.main_quit)
+            tick = GLib.timeout_add(1000, Gtk.main_quit)
             Gtk.main()
+            unarm(GLib, tick)
     finally:
         g.GRID_FIRST, g.GRID_BATCH, g.config = first, batch, orig_config
         for k, v in orig.items():
