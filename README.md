@@ -247,6 +247,22 @@ later in **Cachy Console → Expansions**:
   (`<game> (mods)`), and the save not being played is always on the NAS
   first: a game never starts while it can't be. Updated once a day
   (`GAMES_MODS_UPDATE`), keeping which mods are on.
+  - **Wii U (Cemu)**: Cemu's community graphic packs, matched by the game's
+    name (a pack with resolutions asks which), and GameBanana's. They go in
+    Cemu's `graphicPacks/cachy-console/` and are switched on in Cemu's
+    settings for a game with mods; afterwards only those entries come out,
+    so anything Cemu or you changed stays.
+  - **PlayStation (DuckStation) and PS2 (PCSX2)**: texture packs, by the
+    serial read from the disc, in `textures/<serial>/replacements/`, with
+    texture replacement on for that game only (PCSX2's setting is for every
+    game, so it is on only while that game runs, then set back).
+  - **Cartridge games in RetroArch** (NES, SNES, N64, Game Boy, Genesis…):
+    ROM hacks and translations (`.ips`, `.bps`, `.ups`), one at a time. The
+    patch is put beside the game's copy on this PC, named after it, and
+    RetroArch applies it as the game loads; the game's file never changes.
+    Drop your own patches in the game's `Mods/` folder on the NAS.
+  Settings changed for a game with mods are put back key by key, never by
+  rewriting the file.
 
 The Game Library's sidebar is split into **Games**, **Online** and
 **Achievements**. Online lists the open public lobbies for games you have,

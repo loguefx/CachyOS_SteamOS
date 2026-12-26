@@ -5218,8 +5218,8 @@ def cmd_mods(args):
         warn(f"no game {args.id} in the library")
         return 1
     if not mods_supported(game):
-        warn(f"mods are followed for Switch (Eden), 3DS (Azahar) and GameCube/Wii (Dolphin) "
-             f"games; {game['title']} is {DISPLAY.get(game['system'], game['system'])}")
+        warn(f"mods aren't followed for {DISPLAY.get(game['system'], game['system'])} games "
+             f"like {game['title']}")
         return 1
     try:
         if args.action == "list":
@@ -5232,15 +5232,29 @@ def cmd_mods(args):
                         + ("  (updated)" if m.get("newer") else ""))
             return 0
         if args.action == "find":
-            have = game_mod_list(game)
-            rows = [{**m, "added": m["id"] in have}
-                    for m in gb_listing(game, refresh=args.refresh)]
+            if args.refresh:
+                gb_listing(game, refresh=True)
+            rows = GameModSource(game).find()
+            if isinstance(rows, dict):
+                raise OSError(rows["error"])
             if args.json:
                 print(json.dumps(rows))
             else:
                 for m in rows[:60]:
-                    say(f"{m['gb']:>8}  {m['name'][:60]:60} {m['kind']}"
+                    say(f"{m.get('gb') or m['id']:>8}  {m['name'][:60]:60} {m['kind']}"
                         + ("  added" if m["added"] else ""))
+            return 0
+        if args.action == "files" and args.mod and str(args.mod).startswith("cgp-"):
+            m = next((x for x in pack_listing(game) if x["id"] == args.mod), None)
+            rows = pack_files(m) if m else []
+            if args.json:
+                print(json.dumps(rows))
+            else:
+                for f in rows:
+                    say(f["file"])
+            return 0
+        if args.action == "add" and args.mod and str(args.mod).startswith("cgp-"):
+            add_pack_mod(game, args.mod, args.file)
             return 0
         if args.action == "files" and args.mod:
             rows = game_mod_files(game, str(args.mod).removeprefix("gb-"))
@@ -9874,8 +9888,27 @@ EMU_MODS_HOME = os.path.join(DATA_HOME, NAME, "mods", "games")
 EMU_PLACED = ".cachy-console-mods.json"
 GAMEBANANA = os.environ.get("CACHY_GAMEBANANA") or "https://gamebanana.com"
 GB_AGE = 6 * 3600
+GRAPHIC_PACKS = os.environ.get("CACHY_GRAPHIC_PACKS") or \
+    "https://api.github.com/repos/cemu-project/cemu_graphic_packs/releases/latest"
+# ROM hacks and translations: RetroArch applies a patch named after the game,
+# beside it, as the game loads; the game's own file never changes.
+PATCH_EXT = (".ips", ".bps", ".ups")
+PATCH_SYSTEMS = ("nes", "snes", "n64", "gb", "gbc", "gba", "genesis", "mastersystem",
+                 "gamegear", "sega32x", "pcengine", "atari2600", "atarilynx", "virtualboy")
 MOD_SYSTEMS = {"switch": ("eden",), "n3ds": ("azahar",), "gc": ("dolphin", "primehack"),
-               "wii": ("dolphin", "primehack")}
+               "wii": ("dolphin", "primehack"), "wiiu": ("cemu",), "psx": ("duckstation",),
+               "ps2": ("pcsx2",), **{s: ("retroarch",) for s in PATCH_SYSTEMS}}
+# How each emulator loads a mod:
+#   folders   a folder per mod in the game's mod folder              (Eden)
+#   merge     every mod's contents in the game's one mod folder      (Azahar)
+#   textures  texture packs, with custom textures on for the game     (Dolphin,
+#             DuckStation; PCSX2's setting is for every game, so on only while it runs)
+#   pack      Cemu graphic packs, switched on in Cemu's settings
+#   patch     one .ips/.bps/.ups beside the game                      (RetroArch)
+EMU_MOD_KIND = {"eden": "folders", "azahar": "merge", "dolphin": "textures",
+                "primehack": "textures", "duckstation": "textures", "pcsx2": "textures",
+                "cemu": "pack", "retroarch": "patch"}
+CEMU_OURS = "graphicPacks/cachy-console/"
 
 
 def modded_game(game):
@@ -9926,11 +9959,22 @@ def n3ds_tid(path):
 
 def mod_target_id(game, cfg=None):
     """What the emulator names the game's mod folder after."""
+    if game["system"] == "wiiu" or game["system"] in PATCH_SYSTEMS:
+        return safe_name(base_id(game["id"]))       # packs know their game; patches sit beside it
     cache = read_json(os.path.join(STATE_DIR, "mod-ids.json"), {})
     if game["id"] in cache:
         return cache[game["id"]]
     if game["system"] in ("gc", "wii"):
         tid = disc_ids([game], cfg).get(game["id"])
+    elif game["system"] in ("psx", "ps2"):
+        path = local_launch(game, cfg)
+        if not os.path.exists(path):
+            path = game_path(game, cfg)
+        if os.path.isdir(path):
+            files = sorted(f for f in os.listdir(path)
+                           if f.lower().endswith((".cue", ".iso", ".bin")))
+            path = os.path.join(path, files[0]) if files else path
+        tid = disc_serial(path)
     else:
         path = local_launch(game, cfg)
         if not os.path.exists(path):
@@ -10124,27 +10168,273 @@ TEXTURE_EXT = (".png", ".dds", ".jpg", ".jpeg")
 
 
 def mod_roots(folder, emu):
-    """[(name, folder)] of what the emulator loads, wherever the archive put it."""
+    """[(name, folder or file)] of what the emulator loads, wherever the
+    archive put it."""
+    kind = EMU_MOD_KIND.get(emu)
     roots = []
-    if emu in ("eden", "azahar"):
-        want = MOD_DIRS[emu]
-        for dirpath, dirs, files in os.walk(folder):
-            hit = [d for d in dirs if d.lower() in want] or (
+    for dirpath, dirs, files in os.walk(folder):
+        dirs.sort()
+        if kind in ("folders", "merge"):
+            hit = [d for d in dirs if d.lower() in MOD_DIRS[emu]] or (
                 [f for f in files if f.lower().endswith(".ips") or f.lower() == "code.bin"]
-                if emu == "azahar" else [])
+                if kind == "merge" else [])
             if hit:
                 roots.append((os.path.basename(dirpath) if dirpath != folder else "", dirpath))
                 dirs[:] = []
-    else:
-        for dirpath, dirs, files in os.walk(folder):
-            if any(f.lower().endswith(TEXTURE_EXT) for f in files):
-                # The pack's own top folder (often named after the disc id).
-                rel = os.path.relpath(dirpath, folder).split(os.sep)
-                top = folder if rel == ["."] else os.path.join(folder, rel[0])
-                if top not in [r[1] for r in roots]:
-                    roots.append((os.path.basename(top) if top != folder else "", top))
+        elif kind == "pack":
+            if "rules.txt" in files:
+                roots.append((os.path.relpath(dirpath, folder).replace(os.sep, " - ")
+                              if dirpath != folder else "", dirpath))
                 dirs[:] = []
+        elif kind == "patch":
+            roots += [(os.path.splitext(f)[0], os.path.join(dirpath, f)) for f in sorted(files)
+                      if f.lower().endswith(PATCH_EXT)]
+        elif any(f.lower().endswith(TEXTURE_EXT) for f in files):
+            # The pack's own top folder (often named after the disc id).
+            rel = os.path.relpath(dirpath, folder).split(os.sep)
+            top = folder if rel == ["."] else os.path.join(folder, rel[0])
+            if top not in [r[1] for r in roots]:
+                roots.append((os.path.basename(top) if top != folder else "", top))
+            dirs[:] = []
     return roots
+
+
+def read_disc_file(path, name):
+    """A file from the top folder of a CD/DVD image (.iso, .bin, or a .cue's
+    first track), or None. Compressed images (.chd) can't be read."""
+    import struct
+    if path.lower().endswith(".cue"):
+        try:
+            with open(path, errors="replace") as fh:
+                m = re.search(r'FILE\s+"([^"]+)"', fh.read())
+        except OSError:
+            return None
+        if not m:
+            return None
+        path = os.path.join(os.path.dirname(path), m.group(1))
+    try:
+        with open(path, "rb") as fh:
+            for size, skip in ((2048, 0), (2352, 24), (2352, 16)):
+                fh.seek(16 * size + skip)
+                if fh.read(6)[1:6] != b"CD001":
+                    continue
+                fh.seek(16 * size + skip)
+                pvd = fh.read(2048)
+
+                def sector(n, length):
+                    out = b""
+                    for i in range((length + 2047) // 2048):
+                        fh.seek((n + i) * size + skip)
+                        out += fh.read(2048)
+                    return out[:length]
+                lba = struct.unpack("<I", pvd[158:162])[0]
+                length = struct.unpack("<I", pvd[166:170])[0]
+                data = sector(lba, min(length, 1 << 16))
+                i = 0
+                while i < len(data):
+                    n = data[i]
+                    if n == 0:
+                        i = (i // 2048 + 1) * 2048
+                        continue
+                    rec = data[i:i + n]
+                    fname = rec[33:33 + rec[32]].decode("ascii", "replace").split(";")[0]
+                    if fname.upper() == name.upper():
+                        return sector(struct.unpack("<I", rec[2:6])[0],
+                                      min(struct.unpack("<I", rec[10:14])[0], 1 << 16))
+                    i += n
+                return None
+    except (OSError, struct.error):
+        pass
+    return None
+
+
+def disc_serial(path):
+    """A PlayStation disc's serial (SLUS-20946), as DuckStation and PCSX2 name
+    its texture folder: from the disc's SYSTEM.CNF, else from its file name."""
+    data = read_disc_file(path, "SYSTEM.CNF")
+    if data:
+        m = re.search(rb"BOOT2?\s*=\s*cdrom0?:\\?([A-Z]{4})_(\d{3})\.(\d{2})", data)
+        if m:
+            return f"{m.group(1).decode()}-{m.group(2).decode()}{m.group(3).decode()}"
+    m = re.search(r"\b([A-Z]{4})[-_ ](\d{3})\.?(\d{2})\b", os.path.basename(path))
+    return f"{m.group(1)}-{m.group(2)}{m.group(3)}" if m else None
+
+
+# -- Cemu's community graphic packs: one download, listed by the game's name
+
+def parse_rules(path):
+    """A graphic pack's rules.txt: its definition, and its presets by category."""
+    info, presets, section, cur = {}, {}, "", None
+    try:
+        with open(path, errors="replace") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        line = line.split("#", 1)[0].strip() if not line.lstrip().startswith("description") \
+            else line.strip()
+        m = re.fullmatch(r"\[([^]]+)\]", line)
+        if m:
+            section = m.group(1).strip().lower()
+            cur = {} if section == "preset" else None
+            if cur is not None:
+                presets.setdefault("_order", []).append(cur)
+            continue
+        if "=" not in line:
+            continue
+        k, v = (x.strip() for x in line.split("=", 1))
+        v = v.strip('"')
+        if section == "definition":
+            info[k.lower()] = v
+        elif cur is not None and not k.startswith("$"):
+            cur[k.lower()] = v
+    cats = {}
+    for pr in presets.get("_order", []):
+        if pr.get("name"):
+            cats.setdefault(pr.get("category", ""), []).append(
+                {"name": pr["name"], "default": pr.get("default") in ("1", "true")})
+    info["presets"] = cats
+    return info
+
+
+def graphic_packs(refresh=False, log=say):
+    """{"tag", "dir", "packs": [...]} of the newest community graphic packs,
+    downloaded once per release (checked every 6 hours)."""
+    import hashlib
+    import urllib.request
+    home = os.path.join(STATE_DIR, "graphicpacks")
+    index = read_json(os.path.join(home, "index.json"), {}) or {}
+    if index and not refresh and time.time() - index.get("checked", 0) < GB_AGE and \
+            os.path.isdir(index.get("dir", "")):
+        return index
+    try:
+        rel = fetch_json(GRAPHIC_PACKS, timeout=30)
+        tag = str(rel.get("tag_name") or "")
+        asset = next((a for a in rel.get("assets") or []
+                      if a.get("name", "").lower().endswith(".zip")), None)
+        if not tag or not asset:
+            raise OSError("the release has no packs")
+    except (OSError, ValueError) as exc:
+        if index and os.path.isdir(index.get("dir", "")):
+            return index
+        raise OSError(f"Cemu's graphic packs couldn't be fetched ({exc})") from exc
+    folder = os.path.join(home, safe_name(tag))
+    if index.get("tag") != tag or not os.path.isdir(folder):
+        os.makedirs(home, exist_ok=True)
+        part = os.path.join(home, "download.part")
+        log(f"Downloading Cemu's graphic packs ({tag})")
+        req = urllib.request.Request(asset["browser_download_url"],
+                                     headers={"User-Agent": NAME})
+        try:
+            with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+                shutil.copyfileobj(resp, out)
+            if asset.get("size") and os.path.getsize(part) != int(asset["size"]):
+                raise OSError("the download was cut short")
+            work = tempfile.mkdtemp(prefix=".packs-", dir=home)
+            _unpack_mod(part, work)
+        except OSError as exc:
+            _unlink_quiet(part)
+            raise OSError(f"Cemu's graphic packs couldn't be fetched ({exc})") from exc
+        _unlink_quiet(part)
+        shutil.rmtree(folder, ignore_errors=True)
+        os.replace(work, folder)
+    packs = []
+    for dirpath, dirs, files in os.walk(folder):
+        dirs.sort()
+        if "rules.txt" not in files:
+            continue
+        info = parse_rules(os.path.join(dirpath, "rules.txt"))
+        if not info or not info.get("path"):
+            continue
+        with open(os.path.join(dirpath, "rules.txt"), "rb") as fh:
+            digest = hashlib.sha1(fh.read()).hexdigest()
+        parts = info["path"].split("/")
+        packs.append({"rel": os.path.relpath(dirpath, folder), "path": info["path"],
+                      "game": parts[0], "name": "/".join(parts[1:]) or info.get("name", ""),
+                      "description": (info.get("description") or "").replace("|", " "),
+                      "version": info.get("version", ""), "hash": digest,
+                      "presets": info["presets"]})
+    for old in os.listdir(home):
+        if old not in (safe_name(tag), "index.json") and not old.startswith("."):
+            shutil.rmtree(os.path.join(home, old), ignore_errors=True)
+    index = {"tag": tag, "dir": folder, "checked": time.time(), "packs": packs}
+    write_json(os.path.join(home, "index.json"), index)
+    return index
+
+
+def pack_id(pack):
+    return "cgp-" + re.sub(r"[^A-Za-z0-9]+", "-", pack["rel"]).strip("-")
+
+
+def pack_listing(game, refresh=False):
+    """The community graphic packs made for this game (by its name)."""
+    index = graphic_packs(refresh)
+    names = {}
+    for p in index["packs"]:
+        names.setdefault(p["game"], title_score(game["title"], p["game"]))
+    want = {n for n, sc in names.items() if sc >= 0.7}
+    kinds = ("graphics", "enhancements", "mods", "workarounds")
+    order = sorted((p for p in index["packs"] if p["game"] in want), key=lambda p: (
+        next((i for i, k in enumerate(kinds) if p["name"].lower().startswith(k)), 9),
+        p["name"].lower()))
+    return [{"id": pack_id(p), "pack": p["rel"], "name": p["name"],
+             "owner": "Cemu graphic packs", "kind": p["name"].split("/")[0],
+             "description": p["description"], "version": p["version"],
+             "hash": p["hash"], "presets": p["presets"]} for p in order]
+
+
+def main_category(presets):
+    """The presets someone picks from: resolution first, else the first kind."""
+    cats = [c for c in presets if presets[c]]
+    if not cats:
+        return None
+    return next((c for c in cats if "resolution" in c.lower()), cats[0])
+
+
+def pack_files(m):
+    cat = main_category(m.get("presets") or {})
+    if cat is None:
+        return []
+    return [{"id": pr["name"], "file": pr["name"], "size": 0,
+             "description": "the pack's own choice" if pr["default"] else "",
+             "prompt": f"Pick its {cat.lower() or 'setting'}. Add it again to change it."}
+            for pr in m["presets"][cat]]
+
+
+def add_pack_mod(game, pid, preset=None, cfg=None, log=say, switch_on=True):
+    """A community graphic pack onto the NAS (as a folder) and this PC."""
+    cfg = cfg or config()
+    nas = game_mods_nas(game, cfg)
+    if not nas:
+        raise OSError("the NAS library isn't reachable: mods are kept there, so every PC "
+                      "has them")
+    index = graphic_packs()
+    pack = next((p for p in index["packs"] if pack_id(p) == pid), None)
+    if not pack:
+        raise OSError("that pack isn't in Cemu's graphic packs any more")
+    data = game_mod_list(game, cfg)
+    have = data.get(pid) or {}
+    if preset is None:
+        preset = (have.get("preset") or {}).get("preset")
+    cat = main_category(pack["presets"])
+    dest = os.path.join(nas, pid)
+    work = dest + ".part"
+    shutil.rmtree(work, ignore_errors=True)
+    shutil.copytree(os.path.join(index["dir"], pack["rel"]), os.path.join(work, pack["rel"]))
+    shutil.rmtree(dest, ignore_errors=True)
+    os.replace(work, dest)
+    stamp = f"{index['tag']}-{pack['hash'][:12]}"
+    data[pid] = {"id": pid, "name": pack["name"], "owner": "Cemu graphic packs",
+                 "version": pack["version"], "source": "graphicpacks", "nas": pid,
+                 "pack": pack["rel"], "hash": pack["hash"], "release": index["tag"],
+                 "stamp": stamp, "on": switch_on or bool(have.get("on")), "deps": [],
+                 "preset": {"category": cat, "preset": preset} if cat is not None and preset
+                 else None, "description": pack["description"][:300],
+                 "added": have.get("added") or int(time.time())}
+    write_game_mod_list(game, data, cfg)
+    log(f"{pack['name']} is added and switched on." if switch_on else
+        f"{pack['name']} is up to date.")
+    return data
 
 
 def add_game_mod(game, gb_mod, file_id=None, cfg=None, log=say, switch_on=True):
@@ -10208,6 +10498,7 @@ def add_game_mod(game, gb_mod, file_id=None, cfg=None, log=say, switch_on=True):
         raise
     final = os.path.join(folder, name)
     os.replace(part, final)
+
     for old in os.listdir(folder):
         if old != name:
             _unlink_quiet(os.path.join(folder, old))
@@ -10226,10 +10517,20 @@ def add_game_mod(game, gb_mod, file_id=None, cfg=None, log=say, switch_on=True):
                  "on": switch_on or bool(have.get("on")), "deps": [],
                  "description": re.sub(r"<[^>]+>", " ", meta.get("_sDescription") or "")[:300],
                  "added": int(time.time())}
+    if switch_on:
+        only_one_patch(game, data, mid)
     write_game_mod_list(game, data, cfg)
     log(f"{data[mid]['name']} is added and switched on." if switch_on else
         f"{data[mid]['name']} is up to date.")
     return data
+
+
+def only_one_patch(game, data, mid):
+    """A cartridge game takes one patch: switching one on switches the rest off."""
+    if MOD_SYSTEMS.get(game["system"], ("",))[0] == "retroarch":
+        for other, m in data.items():
+            if other != mid:
+                m["on"] = False
 
 
 def _unlink_quiet(path):
@@ -10259,7 +10560,7 @@ def local_game_mod(game, mod, cfg=None):
         pass
     nas = game_mods_nas(game, cfg)
     src = nas and os.path.join(nas, mod["id"], mod.get("file") or "")
-    if mod.get("source") == "own":
+    if mod.get("source") in ("own", "graphicpacks"):
         src = nas and os.path.join(nas, mod.get("nas") or mod["id"])
     if not src or not os.path.exists(src):
         return dest if os.path.isdir(dest) else None
@@ -10279,7 +10580,10 @@ def local_game_mod(game, mod, cfg=None):
                 if h.hexdigest() != mod["md5"]:
                     raise OSError(f"{mod['name']}: the file on the NAS changed since it was "
                                   "added; add it again")
-            _unpack_mod(src, work)
+            if src.lower().endswith(PATCH_EXT):
+                shutil.copy2(src, os.path.join(work, os.path.basename(src)))
+            else:
+                _unpack_mod(src, work)
         with open(os.path.join(work, ".cachy-console-version"), "w") as fh:
             fh.write(f"{mod.get('file_id') or mod.get('stamp', '')}\n")
     except OSError:
@@ -10299,7 +10603,7 @@ def own_game_mods(game, cfg=None):
     changed = False
     for name in sorted(os.listdir(nas)):
         if name.startswith(".") or name == "mods.json" or name in data or \
-                name.startswith("gb-"):
+                name.startswith(("gb-", "cgp-")) or name.endswith(".part"):
             continue
         p = os.path.join(nas, name)
         stamp = str(int(os.path.getmtime(p)))
@@ -10326,6 +10630,8 @@ def set_game_mod(game, mid, on=None, remove=False, cfg=None):
             data[mid] = {**mod, "on": False}
     else:
         data[mid]["on"] = bool(on)
+        if on:
+            only_one_patch(game, data, mid)
     write_game_mod_list(game, data, cfg)
     return data
 
@@ -10333,11 +10639,18 @@ def set_game_mod(game, mid, on=None, remove=False, cfg=None):
 def game_mod_updates(game, cfg=None, refresh=False):
     """{mod id: name} of the GameBanana mods updated since they were added."""
     data = game_mod_list(game, cfg)
-    if not any(m.get("source") == "gamebanana" for m in data.values()):
-        return {}
-    listing = {m["id"]: m for m in gb_listing(game, refresh=refresh)}
-    return {mid: m["name"] for mid, m in data.items() if m.get("source") == "gamebanana"
-            and mid in listing and listing[mid]["updated"] > m.get("updated", 0)}
+    out = {}
+    if any(m.get("source") == "graphicpacks" for m in data.values()):
+        packs = {pack_id(p): p for p in graphic_packs(refresh)["packs"]}
+        out.update({mid: m["name"] for mid, m in data.items()
+                    if m.get("source") == "graphicpacks" and mid in packs
+                    and packs[mid]["hash"] != m.get("hash")})
+    if any(m.get("source") == "gamebanana" for m in data.values()):
+        listing = {m["id"]: m for m in gb_listing(game, refresh=refresh)}
+        out.update({mid: m["name"] for mid, m in data.items()
+                    if m.get("source") == "gamebanana" and mid in listing
+                    and listing[mid]["updated"] > m.get("updated", 0)})
+    return out
 
 
 def update_game_mods(game, cfg=None, log=say):
@@ -10348,6 +10661,10 @@ def update_game_mods(game, cfg=None, log=say):
     data = game_mod_list(game, cfg)
     for mid in sorted(game_mod_updates(game, cfg, refresh=True)):
         mod = data[mid]
+        if mod.get("source") == "graphicpacks":
+            add_pack_mod(game, mid, None, cfg, log, switch_on=False)
+            n += 1
+            continue
         try:
             files = game_mod_files(game, mod["gb"])
         except (OSError, ValueError) as exc:
@@ -10393,48 +10710,199 @@ def emu_mod_dir(game, emu, cfg=None):
     if emu == "azahar":
         return os.path.join(ctl.data_dir("azahar"), "load", "mods", tid)
     if emu in ("dolphin", "primehack"):
-        base = ctl.data_dir("dolphin") if emu == "dolphin" else os.path.join(
-            ctl.FLATPAK, "io.github.shiiion.primehack", "data", "dolphin-emu")
-        return os.path.join(base, "Load", "Textures", tid)
+        return os.path.join(dolphin_user(emu), "Load", "Textures", tid)
+    if emu == "duckstation":
+        return os.path.join(ctl.data_dir("duckstation"), "textures", tid, "replacements")
+    if emu == "pcsx2":
+        return os.path.join(ctl.conf_dir("pcsx2"), "textures", tid, "replacements")
+    if emu == "cemu":
+        return os.path.join(ctl.data_dir("cemu"), *CEMU_OURS.split("/"), tid)
+    if emu == "retroarch":
+        return os.path.dirname(local_launch(plain_game(game), cfg))
     return None
 
 
-def _dolphin_ini(game, emu):
-    base = ctl.data_dir("dolphin") if emu == "dolphin" else os.path.join(
+def dolphin_user(emu):
+    return ctl.data_dir("dolphin") if emu == "dolphin" else os.path.join(
         ctl.FLATPAK, "io.github.shiiion.primehack", "data", "dolphin-emu")
-    return os.path.join(base, "GameSettings", f"{mod_target_id(game)}.ini")
+
+
+def _dolphin_ini(game, emu):
+    return os.path.join(dolphin_user(emu), "GameSettings", f"{mod_target_id(game)}.ini")
+
+
+def texture_switches(game, emu):
+    """[(settings file, section, key)] that turn the game's custom textures on."""
+    if emu in ("dolphin", "primehack"):
+        return [(_dolphin_ini(game, emu), "Video_Settings", "HiresTextures")]
+    if emu == "duckstation":
+        ini = os.path.join(ctl.data_dir("duckstation"), "gamesettings",
+                           f"{mod_target_id(game)}.ini")
+        return [(ini, "TextureReplacements", "EnableTextureReplacements"),
+                (ini, "TextureReplacements", "EnableVRAMWriteReplacements")]
+    if emu == "pcsx2":       # for every game: on only while this one runs
+        return [(os.path.join(ctl.conf_dir("pcsx2"), "inis", "PCSX2.ini"), "EmuCore/GS",
+                 "LoadTextureReplacements")]
+    return []
+
+
+def ini_key(text, section, key):
+    span = _ini_section(text, section)
+    if not span:
+        return None
+    m = re.search(rf"(?m)^{re.escape(key)}[ \t]*=[ \t]*(.*)$", text[span[0]:span[1]])
+    return m.group(1).strip() if m else None
+
+
+def ini_put(text, section, key, value):
+    """The key set (value None: taken out) in its section; nothing else moves.
+    A section left empty by taking it out goes too."""
+    span = _ini_section(text, section)
+    pat = rf"(?m)^{re.escape(key)}[ \t]*=.*\n?"
+    if span:
+        body = text[span[0]:span[1]]
+        if value is None:
+            body = re.sub(pat, "", body)
+            if not body.strip():
+                head = text.rfind("[", 0, span[0])
+                return (text[:head].rstrip("\n") + ("\n\n" if text[:head].strip() else "") +
+                        text[span[1]:].lstrip("\n")).strip("\n") + "\n" \
+                    if (text[:head] + text[span[1]:]).strip() else ""
+        elif re.search(pat, body):
+            body = re.sub(pat, f"{key} = {value}\n", body, count=1)
+        else:
+            body = body.rstrip("\n") + ("\n" if body.strip() else "") + f"{key} = {value}\n" + \
+                ("\n" if span[1] < len(text) else "")
+        return text[:span[0]] + body + text[span[1]:]
+    if value is None:
+        return text
+    return text.rstrip("\n") + ("\n\n" if text.strip() else "") + f"[{section}]\n{key} = {value}\n"
+
+
+def _read_text(path):
+    try:
+        with open(path, errors="replace") as fh:
+            return fh.read()
+    except OSError:
+        return None
+
+
+def _write_text(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = path + ".cachy-tmp"
+    with open(tmp, "w") as fh:
+        fh.write(text)
+    os.replace(tmp, path)
+
+
+def cemu_settings():
+    return os.path.join(ctl.conf_dir("cemu"), "settings.xml")
+
+
+def cemu_entries(text, keep):
+    """Cemu's settings with the graphic pack entries keep() refuses taken out."""
+    def one(m):
+        return m.group(0) if keep(html.unescape(m.group(1))) else ""
+    text = re.sub(r'[ \t]*<Entry filename="([^"]*)"[^>]*?/>[ \t]*\n?', one, text)
+    return re.sub(r'[ \t]*<Entry filename="([^"]*)"[^>]*?(?<!/)>.*?</Entry>[ \t]*\n?', one,
+                  text, flags=re.S)
+
+
+def cemu_switch_on(entries):
+    """Our packs switched on in Cemu's settings (Cemu keeps every other one)."""
+    path = cemu_settings()
+    text = _read_text(path) or '<?xml version="1.0" encoding="UTF-8"?>\n<content>\n</content>\n'
+    text = cemu_entries(text, lambda f: not f.startswith(CEMU_OURS))
+    xml = ""
+    for fname, preset in entries:
+        xml += f'        <Entry filename="{html.escape(fname, quote=True)}">'
+        if preset and preset.get("preset"):
+            xml += "\n            <Preset>\n"
+            if preset.get("category"):
+                xml += f"                <category>{html.escape(preset['category'])}</category>\n"
+            xml += f"                <preset>{html.escape(preset['preset'])}</preset>\n" \
+                   "            </Preset>\n        "
+        xml += "</Entry>\n"
+    if re.search(r"<GraphicPack\s*/>", text):
+        text = re.sub(r"<GraphicPack\s*/>", f"<GraphicPack>\n{xml}    </GraphicPack>", text,
+                      count=1)
+    elif "</GraphicPack>" in text:
+        text = text.replace("</GraphicPack>", xml + "    </GraphicPack>", 1)
+    else:
+        text = text.replace("</content>", f"    <GraphicPack>\n{xml}    </GraphicPack>\n"
+                            "</content>", 1)
+    _write_text(path, text)
+
+
+def cemu_switch_off():
+    path = cemu_settings()
+    text = _read_text(path)
+    if text and CEMU_OURS in text:
+        _write_text(path, cemu_entries(text, lambda f: not f.startswith(CEMU_OURS)))
+
+
+def placed_manifest(game, emu, target):
+    """Where the list of what was put in place is kept: beside it, except for a
+    patch, which sits in the game's own folder."""
+    if EMU_MOD_KIND.get(emu) == "patch":
+        return os.path.join(game_mods_local(game), f"placed-{emu}.json")
+    return os.path.join(target, EMU_PLACED)
+
+
+def patch_names(game, cfg=None):
+    """The file names RetroArch takes as a patch for the game."""
+    stem = os.path.splitext(os.path.basename(plain_game(game)["launch"]))[0]
+    return {stem + ext for ext in PATCH_EXT} | {
+        f"{stem}{ext}{n}" for ext in PATCH_EXT for n in range(1, 10)}
 
 
 def clear_game_mods(game, emu, cfg=None):
     """The emulator's mod folder for the game back to how it was: what was put
-    there goes; mods someone put there by hand are kept as a mod (off)."""
+    there goes, settings changed go back; mods someone put there by hand are
+    kept as a mod (off)."""
     target = emu_mod_dir(game, emu, cfg)
-    if not target or not os.path.isdir(target):
+    if not target:
         return
-    manifest = os.path.join(target, EMU_PLACED)
+    kind = EMU_MOD_KIND.get(emu)
+    manifest = placed_manifest(game, emu, target)
     placed = read_json(manifest, {}) or {}
     for rel in sorted(placed.get("placed") or [], key=len, reverse=True):
         p = os.path.join(target, rel)
         if os.path.realpath(p).startswith(os.path.realpath(target) + os.sep) and \
                 (os.path.isfile(p) or os.path.islink(p)):
             _unlink_quiet(p)
-    if "ini" in placed:
+    if "ini" in placed:                 # left by an older version: the whole file
         ini = _dolphin_ini(game, emu)
         if placed["ini"] is None:
             _unlink_quiet(ini)
         else:
-            with open(ini, "w") as fh:
-                fh.write(placed["ini"])
+            _write_text(ini, placed["ini"])
+    for path, section, key, old, existed in placed.get("settings") or []:
+        text = _read_text(path)
+        if text is None:
+            continue
+        text = ini_put(text, section, key, old)
+        if not existed and not text.strip():
+            _unlink_quiet(path)
+        else:
+            _write_text(path, text)
+    if kind == "pack":
+        cemu_switch_off()
     _unlink_quiet(manifest)
-    for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
-        if dirpath != target:
-            try:
-                os.rmdir(dirpath)
-            except OSError:
-                pass
-    loose = []
-    for dirpath, _dirs, files in os.walk(target):
-        loose += [os.path.relpath(os.path.join(dirpath, f), target) for f in files]
+    if kind == "patch":
+        loose = [n for n in patch_names(game, cfg) if os.path.isfile(os.path.join(target, n))]
+    else:
+        if not os.path.isdir(target):
+            return
+        for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
+            if dirpath != target:
+                try:
+                    os.rmdir(dirpath)
+                except OSError:
+                    pass
+        loose = []
+        for dirpath, _dirs, files in os.walk(target):
+            loose += [os.path.relpath(os.path.join(dirpath, f), target) for f in files]
     if loose:
         dest = os.path.join(game_mods_local(game), "added-by-hand")
         for rel in loose:
@@ -10453,12 +10921,18 @@ def clear_game_mods(game, emu, cfg=None):
         data = game_mod_list(game, cfg)
         data.setdefault("added-by-hand", rec)
         write_game_mod_list(game, data, cfg)
-        for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
-            if dirpath != target:
-                try:
-                    os.rmdir(dirpath)
-                except OSError:
-                    pass
+        if kind != "patch":
+            for dirpath, _dirs, _files in sorted(os.walk(target), key=lambda x: -len(x[0])):
+                if dirpath != target:
+                    try:
+                        os.rmdir(dirpath)
+                    except OSError:
+                        pass
+    if kind == "textures" and emu in ("duckstation", "pcsx2"):
+        try:        # an empty replacements folder would hide an older pack's layout
+            os.rmdir(target)
+        except OSError:
+            pass
 
 
 def place_game_mods(game, emu, cfg=None, log=say):
@@ -10467,19 +10941,33 @@ def place_game_mods(game, emu, cfg=None, log=say):
     target = emu_mod_dir(game, emu, cfg)
     if not target:
         raise OSError("the game's id couldn't be read, so its mod folder isn't known")
+    kind = EMU_MOD_KIND.get(emu)
     clear_game_mods(game, emu, cfg)
     data = own_game_mods(game, cfg)
     on = [m for m in sorted(data.values(), key=lambda m: m.get("added", 0)) if m.get("on")]
-    plan, names = [], []
+    plan, names, packs = [], [], []
     for mod in on:
         src = local_game_mod(game, mod, cfg)
         if not src:
             log(f"{mod['name']} is not on this PC or the NAS; left out this time")
             continue
-        roots = mod_roots(src, emu) if mod["id"] != "added-by-hand" else [("", src)]
+        roots = mod_roots(src, emu) if mod["id"] != "added-by-hand" or \
+            kind in ("patch", "pack") else [("", src)]
+        if kind == "patch":
+            if plan or not roots:
+                log(f"{mod['name']}: a game takes one patch; left out")
+                continue
+            stem = os.path.splitext(os.path.basename(plain_game(game)["launch"]))[0]
+            path = roots[0][1]
+            plan.append((path, stem + os.path.splitext(path)[1].lower()))
+            names.append(mod["name"])
+            continue
         for name, root in roots:
-            sub = "" if emu == "azahar" else safe_name(
+            sub = "" if kind == "merge" else safe_name(
                 f"{mod['name']} - {name}" if name and len(roots) > 1 else mod["name"])
+            if kind == "pack":
+                packs.append((f"{CEMU_OURS}{mod_target_id(game, cfg)}/{sub}/rules.txt",
+                              mod.get("preset")))
             for dirpath, _dirs, files in os.walk(root):
                 for f in files:
                     if f == ".cachy-console-version":
@@ -10488,19 +10976,19 @@ def place_game_mods(game, emu, cfg=None, log=say):
                     rel = os.path.relpath(full, root)
                     plan.append((full, os.path.join(sub, rel) if sub else rel))
         names.append(mod["name"])
-    manifest = {"placed": [d for _s, d in plan]}
-    if emu in ("dolphin", "primehack") and plan:
-        ini = _dolphin_ini(game, emu)
-        try:
-            with open(ini) as fh:
-                manifest["ini"] = fh.read()
-        except OSError:
-            manifest["ini"] = None
+    manifest = {"placed": [d for _s, d in plan], "settings": []}
+    if kind == "textures" and plan:
+        for path, section, key in texture_switches(game, emu):
+            text = _read_text(path)
+            manifest["settings"].append([path, section, key,
+                                         ini_key(text or "", section, key), text is not None])
     os.makedirs(target, exist_ok=True)
-    write_json(os.path.join(target, EMU_PLACED), manifest)
+    mpath = placed_manifest(game, emu, target)
+    os.makedirs(os.path.dirname(mpath), exist_ok=True)
+    write_json(mpath, manifest)
     for src, rel in plan:
         dest = os.path.join(target, rel)
-        if os.path.exists(dest):
+        if os.path.lexists(dest):
             log(f"two mods have {rel}; the first one's is used")
             continue
         os.makedirs(os.path.dirname(dest), exist_ok=True)
@@ -10508,19 +10996,11 @@ def place_game_mods(game, emu, cfg=None, log=say):
             os.link(src, dest)
         except OSError:
             shutil.copy2(src, dest)
-    if "ini" in manifest:
-        text = manifest["ini"] or ""
-        span = _ini_section(text, "Video_Settings")
-        line = "HiresTextures = True"
-        if span:
-            body = re.sub(r"(?m)^HiresTextures\s*=.*\n?", "", text[span[0]:span[1]])
-            text = text[:span[0]] + body.rstrip("\n") + "\n" + line + "\n" + text[span[1]:]
-        else:
-            text = text.rstrip("\n") + ("\n\n" if text.strip() else "") + \
-                f"[Video_Settings]\n{line}\n"
-        os.makedirs(os.path.dirname(ini), exist_ok=True)
-        with open(ini, "w") as fh:
-            fh.write(text)
+    for path, section, key, _old, _existed in manifest["settings"]:
+        _write_text(path, ini_put(_read_text(path) or "", section, key,
+                                  "True" if emu in ("dolphin", "primehack") else "true"))
+    if packs:
+        cemu_switch_on(packs)
     return names
 
 
@@ -10650,11 +11130,16 @@ class PortModSource:
 
 
 class GameModSource:
-    """An emulator game's mods (GameBanana, and the game's NAS folder)."""
-    store, has_files = "GameBanana", True
+    """An emulator game's mods (GameBanana, Cemu's graphic packs, and the
+    game's NAS folder)."""
+    has_files = True
 
     def __init__(self, game):
         self.game, self.title = game, game["title"]
+        self.store = "Cemu's graphic packs and GameBanana" if game["system"] == "wiiu" \
+            else "GameBanana"
+        self.order = "Graphic packs first, then GameBanana's most popular." \
+            if game["system"] == "wiiu" else "Most popular first."
 
     @staticmethod
     def _do(fn, done="Done."):
@@ -10682,19 +11167,35 @@ class GameModSource:
         return self._do(lambda: update_game_mods(self.game, log=lambda m: None))
 
     def find(self):
+        found, errors = [], []
+        sources = ([lambda: pack_listing(self.game)] if self.game["system"] == "wiiu"
+                   else []) + [lambda: gb_listing(self.game)]
+        for listing in sources:
+            try:
+                found += listing()
+            except (OSError, ValueError) as exc:
+                errors.append(str(exc))
+        if errors and not found:
+            return {"error": errors[0]}
         try:
             have = game_mod_list(self.game)
-            return [{**m, "added": m["id"] in have} for m in gb_listing(self.game)]
-        except (OSError, ValueError) as exc:
-            return {"error": str(exc)}
+        except (OSError, ValueError):
+            have = {}
+        return [{**m, "added": m["id"] in have} for m in found]
 
     def files(self, m):
+        if m.get("pack"):
+            return pack_files(m)
         try:
             return game_mod_files(self.game, m["gb"])
         except (OSError, ValueError) as exc:
             return {"error": str(exc)}
 
     def add(self, m, file_id=None):
+        if m.get("pack"):
+            return self._do(lambda: add_pack_mod(self.game, m["id"], file_id,
+                                                 log=lambda x: None) and None,
+                            "It loads when you play with mods.")
         return self._do(lambda: add_game_mod(self.game, m["gb"], file_id,
                                              log=lambda x: None) and None,
                         "It loads when you play with mods.")
@@ -13468,8 +13969,8 @@ def ui_classes():
             again = lambda: self.mods_find(src, back, found)  # noqa: E731
             self.clear(wide=True)
             self.label(f"{src.title}  ·  Find mods", "title")
-            self.label("Most popular first. A mod goes to your NAS, so every PC has it; your "
-                       "game itself never changes.", "subtitle")
+            self.label(getattr(src, "order", "Most popular first.") + " A mod goes to your "
+                       "NAS, so every PC has it; your game itself never changes.", "subtitle")
             self.card_list()
             self.card_header(src.store, [f"{len(found)} mods"], "ports")
 
@@ -13488,9 +13989,9 @@ def ui_classes():
                         return self.message("Not added", files["error"], 1, again)
                     if len(files) <= 1:
                         return add(m, files[0]["id"] if files else None)
-                    self.page(m["name"], "It comes in more than one file (often one per "
-                              "version of the game, or options). Which one?",
-                              "Ⓐ choose    Ⓑ back")
+                    self.page(m["name"], files[0].get("prompt") or "It comes in more than "
+                              "one file (often one per version of the game, or options). "
+                              "Which one?", "Ⓐ choose    Ⓑ back")
                     self.choices([(f["file"], "  ·  ".join(x for x in (
                         human(f["size"]) if f.get("size") else "",
                         re.sub(r"\s+", " ", f.get("description") or "")[:80]) if x),
@@ -13892,12 +14393,12 @@ def ui_classes():
                 self.card_end("ports")
             if findable:
                 self.card_header("Find mods for a game", [
-                    "Switch in Eden, 3DS in Azahar, GameCube and Wii texture packs in "
-                    "Dolphin", "from GameBanana"], "eden")
+                    "Switch, 3DS, Wii U, GameCube, Wii, PlayStation, and ROM hacks for "
+                    "cartridge games", "from GameBanana and Cemu's graphic packs"], "eden")
                 by_sys = {}
                 for g in findable:
                     by_sys.setdefault(g["system"], []).append(g)
-                order = ("switch", "n3ds", "wii", "gc")
+                order = ("switch", "n3ds", "wiiu", "wii", "gc", "ps2", "psx")
                 for i, system in enumerate(sorted(by_sys, key=lambda x: (
                         order.index(x) if x in order else 9, DISPLAY.get(x, x)))):
                     self.card_section(DISPLAY.get(system, system),
@@ -15003,8 +15504,8 @@ def main(argv=None):
     p.add_argument("--mods-start", choices=("copy", "fresh"), default="fresh",
                    help="a first game with mods: from a copy of the normal save, or new")
     p.set_defaults(func=cmd_play)
-    p = sub.add_parser("mods", help="a game's mods (Switch in Eden, 3DS in Azahar, "
-                       "GameCube/Wii texture packs in Dolphin)")
+    p = sub.add_parser("mods", help="a game's mods (Eden, Azahar, Dolphin and DuckStation/"
+                       "PCSX2 texture packs, Cemu graphic packs, RetroArch ROM patches)")
     p.add_argument("action", choices=("list", "find", "files", "add", "on", "off", "remove",
                                       "update", "store"))
     p.add_argument("id", nargs="?")

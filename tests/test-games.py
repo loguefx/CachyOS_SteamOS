@@ -3674,6 +3674,204 @@ def test_mod_folders_dolphin_azahar():
           g.n3ds_tid(cart3ds(0x0004000000055D00)), "0004000000055D00")
 
 
+def disc_image(path, serial, size=2048, skip=0):
+    """A tiny CD image whose top folder holds SYSTEM.CNF naming the serial."""
+    def sect(data):
+        data = data.ljust(2048, b"\0")[:2048]
+        return (b"\0" * skip + data).ljust(size, b"\0")
+    cnf = f"BOOT = cdrom:\\{serial[:4]}_{serial[5:8]}.{serial[8:]};1\r\nTCB = 4\r\n".encode()
+
+    def rec(name, lba, length, flags=0):
+        n = name.encode()
+        body = bytes([0]) + struct.pack("<I", lba) + struct.pack(">I", lba) + \
+            struct.pack("<I", length) + struct.pack(">I", length) + bytes(7) + \
+            bytes([flags, 0, 0]) + struct.pack("<H", 1) + struct.pack(">H", 1) + \
+            bytes([len(n)]) + n
+        body += b"\0" * (len(body) % 2 == 1)
+        return bytes([len(body) + 1]) + body
+    root = rec("\0", 20, 2048, 2) + rec("\1", 20, 2048, 2) + rec("SYSTEM.CNF;1", 21, len(cnf))
+    pvd = bytearray(2048)
+    pvd[0:6] = b"\x01CD001"
+    pvd[156:156 + 34] = rec("\0", 20, 2048, 2)[:34]
+    with open(path, "wb") as fh:
+        for i in range(22):
+            fh.write(sect(bytes(pvd) if i == 16 else root if i == 20 else cnf if i == 21
+                          else b""))
+
+
+def test_mods_cemu_playstation_patches():
+    print("mods: Cemu graphic packs, DuckStation/PCSX2 texture packs, RetroArch patches")
+    import http.server
+    import zipfile as zf
+    root = os.path.join(HOME, "modnas")
+    os.makedirs(root, exist_ok=True)
+    quietlog = lambda m: None  # noqa: E731
+
+    def own(game, files):
+        nas = g.game_mods_nas(game)
+        for rel, text in files.items():
+            write(os.path.join(nas, rel), text)
+
+    # -- Cemu: the community release, by the game's name
+    rules = ("[Definition]\ntitleIds = 0005000010145D00\nname = Graphics\n"
+             'path = "Kart Racer U/Graphics"\ndescription = Changes the resolution.\n'
+             "version = 7\n\n[Default]\n$width = 1280\n\n[Preset]\ncategory = Resolution\n"
+             "name = 1280x720 (Default)\n$width = 1280\ndefault = 1\n\n[Preset]\n"
+             "category = Resolution\nname = 2560x1440\n$width = 2560\n")
+    other = rules.replace("Kart Racer U/Graphics", "Other Game/Graphics")
+    rel = {"tag": "Github1", "rules": rules}
+
+    def release():
+        buf = io.BytesIO()
+        with zf.ZipFile(buf, "w") as z:
+            z.writestr("KartRacerU_Graphics/rules.txt", rel["rules"])
+            z.writestr("KartRacerU_Graphics/patch.txt", "[x]")
+            z.writestr("OtherGame_Graphics/rules.txt", other)
+        return buf.getvalue()
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def do_GET(self):  # noqa: N802
+            body = release() if self.path.endswith(".zip") else json.dumps({
+                "tag_name": rel["tag"], "assets": [{"name": "graphicPacks1.zip", "size": len(
+                    release()), "browser_download_url": f"{URL}/packs.zip"}]}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+    URL = f"http://127.0.0.1:{srv.server_address[1]}"
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    old = g.GRAPHIC_PACKS
+    g.GRAPHIC_PACKS = URL + "/latest"
+    try:
+        wiiu = {"id": "wiiu-kart", "system": "wiiu", "stem": "Kart Racer U (USA)",
+                "title": "Kart Racer U", "rel": "z", "launch": "Kart Racer U (USA).wux",
+                "root": root}
+        found = g.GameModSource(wiiu).find()
+        names = [m["name"] for m in found] if isinstance(found, list) else found
+        check("graphic packs made for the game, by its name", names, ["Graphics"])
+        pid = found[0]["id"]
+        check("a pack's resolutions to pick from", [f["file"] for f in g.pack_files(found[0])],
+              ["1280x720 (Default)", "2560x1440"])
+        settings = g.cemu_settings()
+        mine = ('<?xml version="1.0" encoding="UTF-8"?>\n<content>\n    <fullscreen>true'
+                '</fullscreen>\n    <GraphicPack>\n        <Entry filename="graphicPacks/'
+                'downloadedGraphicPacks/Mine/rules.txt"/>\n    </GraphicPack>\n</content>\n')
+        write(settings, mine)
+        ok, text = g.GameModSource(wiiu).add(found[0], "2560x1440")
+        check("added to the NAS as a folder", (ok, os.path.isfile(os.path.join(
+            g.game_mods_nas(wiiu), pid, "KartRacerU_Graphics", "rules.txt"))), (True, True))
+        g.place_game_mods(wiiu, "cemu", log=quietlog)
+        packdir = g.emu_mod_dir(wiiu, "cemu")
+        text = read(settings)
+        check("in Cemu's graphic packs, switched on with the resolution picked",
+              (os.path.isfile(os.path.join(packdir, "Graphics", "rules.txt")),
+               f'filename="graphicPacks/cachy-console/wiiu-kart/Graphics/rules.txt"' in text,
+               "<category>Resolution</category>" in text,
+               "<preset>2560x1440</preset>" in text, "Mine/rules.txt" in text),
+              (True, True, True, True, True))
+        write(settings, read(settings).replace("<fullscreen>true", "<fullscreen>false"))
+        g.clear_game_mods(wiiu, "cemu")
+        check("after: only our entry taken out; Cemu's own changes and packs kept",
+              (read(settings), os.path.exists(packdir)),
+              (mine.replace("<fullscreen>true", "<fullscreen>false"), True))
+        check("and its folder emptied", os.listdir(packdir), [])
+        rel.update(tag="Github2", rules=rules.replace("version = 7", "version = 8"))
+        g.write_json(os.path.join(g.STATE_DIR, "graphicpacks", "index.json"),
+                     {**g.read_json(os.path.join(g.STATE_DIR, "graphicpacks", "index.json"), {}),
+                      "checked": 0})
+        check("a newer release of the pack is an update", list(g.game_mod_updates(wiiu)), [pid])
+        g.update_game_mods(wiiu, log=quietlog)
+        m = g.game_mod_list(wiiu)[pid]
+        check("updated, still on, same resolution",
+              (m["release"], m["on"], m["preset"]["preset"]), ("Github2", True, "2560x1440"))
+    finally:
+        g.GRAPHIC_PACKS = old
+        srv.shutdown()
+
+    # -- DuckStation: by the disc's serial, custom textures on for that game only
+    psx = {"id": "psx-spyro", "system": "psx", "stem": "Dragon (USA)", "title": "Dragon",
+           "rel": "PSX/Dragon (USA)", "launch": "Dragon (USA)/Dragon (USA).cue", "root": root,
+           "folder": True}
+    disc = g.local_launch(psx)
+    write(disc, 'FILE "Dragon (USA).bin" BINARY\n  TRACK 01 MODE2/2352\n')
+    disc_image(os.path.join(os.path.dirname(disc), "Dragon (USA).bin"), "SCUS-94228", 2352, 24)
+    check("the serial read from the disc", g.mod_target_id(psx), "SCUS-94228")
+    iso = os.path.join(HOME, "ps2.iso")
+    disc_image(iso, "SLUS-20946")
+    check("a PS2 DVD image too", g.disc_serial(iso), "SLUS-20946")
+    own(psx, {"HD Pack/SCUS-94228/replacements/vram-1.png": "P1",
+              "HD Pack/SCUS-94228/replacements/sub/vram-2.png": "P2"})
+    g.set_game_mod(psx, "HD Pack", on=True)
+    g.place_game_mods(psx, "duckstation", log=quietlog)
+    rep = g.emu_mod_dir(psx, "duckstation")
+    ini = g.texture_switches(psx, "duckstation")[0][0]
+    check("texture pack in DuckStation's replacements for the disc",
+          sorted(os.path.relpath(os.path.join(r, f), rep) for r, _d, fs in os.walk(rep)
+                 for f in fs if not f.startswith(".")),
+          ["HD Pack/replacements/sub/vram-2.png", "HD Pack/replacements/vram-1.png"])
+    check("texture replacement on for this game only",
+          read(ini), "[TextureReplacements]\nEnableTextureReplacements = true\n"
+          "EnableVRAMWriteReplacements = true\n")
+    g.clear_game_mods(psx, "duckstation")
+    check("after: the folder and the game's settings file gone again",
+          (os.path.exists(rep), os.path.exists(ini)), (False, False))
+
+    # -- PCSX2: its setting is for every game, so on only while this one runs
+    ps2 = {**psx, "id": "ps2-x", "system": "ps2", "stem": "Ratchet (USA)"}
+    g.write_json(os.path.join(g.STATE_DIR, "mod-ids.json"),
+                 {**g.read_json(os.path.join(g.STATE_DIR, "mod-ids.json"), {}),
+                  "ps2-x": "SCUS-97199"})
+    pcsx2_ini = g.texture_switches(ps2, "pcsx2")[0][0]
+    before = "[EmuCore/GS]\nUpscaleMultiplier = 3\nLoadTextureReplacements = false\n\n[UI]\nX = 1\n"
+    write(pcsx2_ini, before)
+    own(ps2, {"Textures/a.png": "A"})
+    g.set_game_mod(ps2, "Textures", on=True)
+    g.place_game_mods(ps2, "pcsx2", log=quietlog)
+    check("PCSX2: textures in place and loading switched on",
+          (os.path.isfile(os.path.join(g.emu_mod_dir(ps2, "pcsx2"), "Textures", "a.png")),
+           "LoadTextureReplacements = true" in read(pcsx2_ini)), (True, True))
+    g.clear_game_mods(ps2, "pcsx2")
+    check("and put back exactly after", read(pcsx2_ini), before)
+
+    # -- RetroArch: one patch beside the game, never the game itself
+    snes = {"id": "snes-x", "system": "snes", "stem": "Quest (Japan)", "title": "Quest",
+            "rel": "SNES/Quest (Japan).sfc", "launch": "Quest (Japan).sfc", "root": root}
+    rom = g.local_launch(snes)
+    write(rom, "ROM")
+    write(os.path.join(os.path.dirname(rom), "Other Game.sfc"), "OTHER")
+    write(os.path.join(os.path.dirname(rom), "Other Game.ips"), "THEIRS")
+    own(snes, {"Translation.bps": "BPS", "Hard Mode/hack.ips": "IPS"})
+    g.set_game_mod(snes, "Translation.bps", on=True)
+    g.set_game_mod(snes, "Hard Mode", on=True)
+    mods = g.game_mod_list(snes)
+    check("a cartridge game takes one patch: switching one on switches the other off",
+          (mods["Hard Mode"]["on"], mods["Translation.bps"]["on"]), (True, False))
+    names = g.place_game_mods(snes, "retroarch", log=quietlog)
+    side = os.path.join(os.path.dirname(rom), "Quest (Japan).ips")
+    check("the patch beside the game, named after it, for RetroArch to apply",
+          (names, read(side), read(rom)), (["Hard Mode"], "IPS", "ROM"))
+    g.clear_game_mods(snes, "retroarch")
+    check("taken away after; the game and other games' files untouched",
+          (os.path.exists(side), read(rom), read(os.path.join(os.path.dirname(rom),
+                                                               "Other Game.ips"))),
+          (False, "ROM", "THEIRS"))
+    write(os.path.join(os.path.dirname(rom), "Quest (Japan).bps"), "MINE")
+    g.clear_game_mods(snes, "retroarch")
+    mods = g.game_mod_list(snes)
+    check("a patch someone put beside it doesn't load without mods; kept as a mod, off",
+          (os.path.exists(os.path.join(os.path.dirname(rom), "Quest (Japan).bps")),
+           mods.get("added-by-hand", {}).get("on")), (False, False))
+    g.set_game_mod(snes, "added-by-hand", on=True)
+    g.place_game_mods(snes, "retroarch", log=quietlog)
+    check("and loads again when switched on", read(os.path.join(os.path.dirname(rom),
+                                                               "Quest (Japan).bps")), "MINE")
+    g.clear_game_mods(snes, "retroarch")
+
+
 def cart3ds(tid):
     path = os.path.join(HOME, "cart.3ds")
     head = bytearray(0x200)
@@ -3941,7 +4139,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_real_save_folders, test_library_screen_and_achievements,
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
-             test_mod_folders_dolphin_azahar):
+             test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches):
     try:
         test()
     except Exception as exc:  # noqa: BLE001
