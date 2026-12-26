@@ -27,15 +27,31 @@ PlayStation pad, the Xbox button on an Xbox pad and Home on a Switch pad.
 | Press the guide button twice, from the desktop | Opens console mode on the TV. By default only the player-one kind of controller does this (`PRIMARY_CONTROLLER`, `GUIDE_PRIMARY_ONLY=off` lets any) |
 | Press the guide button twice with a game open on the desktop | Asks *Close all games?* first. A (✕ on PlayStation) closes them and opens console mode, B (○) goes back to the game |
 | Guide button → Power → **Switch to Desktop** | Leaves console mode |
-| Hold **Select** (View, Share, Minus) for a second in a Game Library game | Pauses the game and opens its menu: **Resume**, **Save state**, **Load state**, **Take a screenshot**, **Change controls**, **Quit to the Library** |
+| Hold **Select** (View, Share, Minus) for a second in a Game Library game | Pauses the game and opens its menu: **Resume**, **Save state**, **Load state**, **Achievements**, **Take a screenshot**, **Change controls**, **Quit to the Library** |
 
 The in-game menu works in console mode with every emulator. Save and load
-state follow the slot picked in the emulator (Dolphin, PCSX2, DuckStation,
-PPSSPP and RetroArch), and Azahar's quick save. Change controls opens the
+state follow the slot picked in the emulator (Dolphin, PrimeHack, PCSX2,
+DuckStation, PPSSPP and RetroArch), and Azahar's quick save. Change controls opens the
 emulator's own controller-friendly menu where it has one (PCSX2, DuckStation,
 PPSSPP, RetroArch).
 
-Dolphin, Cemu, Eden and Azahar get Cachy Console's own **Change controls**
+**Achievements** (with RetroAchievements on in Settings) lists the game's
+achievements over the paused game, unlocked first, with how many you have and
+your points; ↑↓ scroll, Ⓑ back to the menu. It is looked up fresh each time,
+so one unlocked a minute ago shows.
+
+**Quick Resume** (GameCube and Wii, in Dolphin and PrimeHack; `QUICK_RESUME`,
+on by default): **Quit (your spot is kept)** keeps the game's exact spot, and
+the next time you play it, from the Library or its Steam tile, it carries on
+from there. A state brings back the game's memory as it was, so the spot is
+only used while your save files are byte for byte what they were at that
+quit. Played since, here or on another PC, another save, or the game with
+mods instead, and the spot is dropped and the game starts from your save as
+always, so an old spot can never write over a newer save. Each player has
+their own. A game that came back to its spot has **Start from your save
+instead** in its menu.
+
+Dolphin, PrimeHack, Cemu, Eden and Azahar get Cachy Console's own **Change controls**
 screen instead. It lists player one's buttons (A → the button on your
 controller). Pick one with A, then press the button you want for it. **Done**
 starts the game again with the new buttons, and **Put back how they were**
@@ -47,7 +63,10 @@ change:
 - **Cemu, Eden and Azahar** have no state the menu can keep, so the menu asks
   first: anything not saved in the game itself is lost.
 
-Screenshots go to **Pictures › Cachy Console › the game**, and Quit
+Screenshots go to **Pictures › Cachy Console › the game**, and the Game
+Library's **Screenshots** list shows them by game, newest first, with the
+selected one beside the list: Ⓐ opens it over the whole screen (◀ ▶ the
+others), Ⓨ deletes it after asking. Quit
 closes the emulator its own way, so the save goes to the NAS as usual. A tap of
 Select still reaches the game, and EmuDeck's Select + button hotkeys keep
 working. To do this, Cachy Console adds Page Up, Page Down, Scroll Lock and
@@ -248,7 +267,12 @@ later in **Cachy Console → Expansions**:
   catalog; only builds it verified are used, each checked against its pinned
   checksum, and no game files are ever downloaded. Each port you set up gets
   its own tile in Steam, and its saves sync to the NAS per player like every
-  other game's. **PC Ports** in the sidebar lists them all, by game.
+  other game's. **PC Ports** in the sidebar lists them all, by game; Ⓨ
+  there filters them: **Online co-op** (ports the catalog says play co-op
+  online), **Any online play** (co-op or versus) and **Co-op on this PC**.
+  The online filters also list the catalog's online ports for games not in
+  your library yet, under their own heading: put your own copy of the game
+  on the NAS and it can be set up.
   Once a game's port is set up, **Play as a PC port** on the game's page goes
   straight to it, and the port keeps its own saves (`PC Ports` saves, apart
   from the emulator game's). **Set up a port for every game** (in PC Ports)

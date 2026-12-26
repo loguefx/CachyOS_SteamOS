@@ -19,6 +19,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = os.path.join(os.path.dirname(HERE), "bin")
 ROOT = tempfile.mkdtemp(prefix="cachy-gamemenu-test-")
 os.environ.update(XDG_STATE_HOME=os.path.join(ROOT, "state"),
+                  XDG_CONFIG_HOME=os.path.join(ROOT, "config"),     # never this PC's sign-ins
+                  XDG_CACHE_HOME=os.path.join(ROOT, "cache"),
                   CACHY_PICTURES=os.path.join(ROOT, "Pictures"),
                   CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="")
 FAILURES = []
@@ -663,8 +665,87 @@ def test_wanted():
     check("on the desktop: never", gm.wanted({}), None)
 
 
+def test_resume_and_extras():
+    print("Quick Resume's quit, the achievements screen, PrimeHack")
+    check("a quit that keeps the spot says so; a resumed game can start from its save",
+          [label for _a, label in gm.items({"save", "load", "quit", "keep", "fresh",
+                                             "achievements"})],
+          ["Resume", "Save state", "Load state", "Achievements", "Take a screenshot",
+           "Start from your save instead", "Quit (your spot is kept)"])
+    check("without them, as before", [a for a, _l in gm.items({"quit"})],
+          ["resume", "screenshot", "quit"])
+    pid = 5151
+    check("no spot kept: None", gm.take_quit(pid), None)
+    state = write(os.path.join(ROOT, "st", "quit.sav"), "spot")
+    gm.write_quit(pid, state)
+    check("the spot from the menu's quit, read once", (gm.take_quit(pid), gm.take_quit(pid)),
+          (state, None))
+    gm.write_quit(pid, os.path.join(ROOT, "st", "gone.sav"))
+    check("a spot whose file is gone: None", gm.take_quit(pid), None)
+    saves = os.path.join(ROOT, "QuitStates")
+    rom = write(os.path.join(ROOT, "roms", "ww2.iso"), "GZLE01" + "\0" * 64)
+    menu = gm.GameMenu(1, "dolphin", ":0", "Wind Waker", actions={"quit", "keep"},
+                       pads=FakePads(), rom=rom)
+    real = gm.press_key
+    gm.press_key = lambda d, k: write(os.path.join(saves, "GZLE01.s10"), "at quit")
+    try:
+        out = menu.hidden_save(saves, wait=5, name="quit")
+    finally:
+        gm.press_key = real
+    check("its own file, apart from the controls change's", os.path.basename(out),
+          "quit-GZLE01.sav")
+    ph = write(os.path.join(ROOT, "primehack", "Hotkeys.ini"), DOLPHIN)
+    check("PrimeHack: Dolphin's keys in its own Hotkeys.ini",
+          (gm.bind("primehack", {"primehack": ph}),
+           "Save State/Save State Slot 10 = `XInput2/0/Virtual core pointer:Scroll_Lock`"
+           in read(ph)), ({"save", "load", "quit", "controls"}, True))
+    check("and its state keys are Dolphin's", gm.EMU_KEYS["primehack"], gm.DOLPHIN_KEYS)
+    write(os.path.join(ROOT, "primehack", "WiimoteNew.ini"), WIIMOTE)
+    check("PrimeHack's controls are Dolphin's, in its folder",
+          type(gm.controls_for("primehack", "wii",
+                               files={"primehack": os.path.join(ROOT, "primehack")})).__name__,
+          "DolphinControls")
+    check("no achievements without RetroAchievements signed in",
+          gm.achievements_wanted("snes", {"RETROACHIEVEMENTS": "on"}), False)
+
+    class FakeAch:
+        RA_SYSTEMS = {"snes": ()}
+
+        @staticmethod
+        def load_account():
+            return {"user": "u", "key": "k"}
+
+        @staticmethod
+        def library_counts(acct, games):
+            return {"this": {"ra": 7}} if games[0]["title"] == "Known" else {}
+
+        @staticmethod
+        def game_progress(acct, gid):
+            return {"List": [{"Title": "First", "Description": "a", "Points": 5},
+                             {"Title": "Second", "Description": "b", "Points": 10,
+                              "DateEarned": "2026-12-01"}]}
+    real_load = gm._load
+    gm._load = lambda module, filename: FakeAch if "achievements" in filename else \
+        real_load(module, filename)
+    try:
+        check("signed in and switched on: shown", gm.achievements_wanted(
+            "snes", {"RETROACHIEVEMENTS": "on"}), True)
+        check("switched off in Settings: not", gm.achievements_wanted(
+            "snes", {"RETROACHIEVEMENTS": "off"}), False)
+        check("unlocked first, with the count and points",
+              gm.fetch_achievements("snes", "Known", ""),
+              ("1 of 2 unlocked  ·  10 points", [(True, "Second", "b"),
+                                                  (False, "First", "a")]))
+        check("a game RetroAchievements doesn't know: said",
+              gm.fetch_achievements("snes", "Unknown", "").startswith(
+                  "RetroAchievements has no achievements"), True)
+    finally:
+        gm._load = real_load
+
+
 for test in (test_bindings, test_controls, test_controls_presses, test_restart,
-             test_hold_and_nav, test_pause_and_quit, test_screenshot_place, test_wanted):
+             test_hold_and_nav, test_pause_and_quit, test_screenshot_place, test_wanted,
+             test_resume_and_extras):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

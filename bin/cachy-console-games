@@ -1796,14 +1796,72 @@ PANEL_GAMES = 8          # games in Home's achievements panel
 PAGE_TITLES = {"On this PC": "Home"}
 NAV_ICONS = {"On this PC": "🏠", "All games": "📚", "PC Ports": "🖥", "Mods": "🧩",
              "Online": "🌐",
-             "Achievements": "🏆", "Saves": "💾",
+             "Achievements": "🏆", "Screenshots": "📷", "Saves": "💾",
              "Not recognised": "❔", "Check": "🩺"}
-NOT_GAME_TABS = ("Saves", "Not recognised", "Check")
+NOT_GAME_TABS = ("Screenshots", "Saves", "Not recognised", "Check")
 HINT_KEYS = {"Ⓐ": "a", "Ⓑ": "b", "Ⓧ": "x", "Ⓨ": "y", "Ⓛ": "lb", "Ⓡ": "rb", "☰": "start",
              "Ⓥ": "select"}
 ONLINE_FRESH = 30        # seconds a look at the lobbies is shown before looking again
 GRID_FIRST = 48        # cards drawn straight away when a list opens: more than a screen
 GRID_BATCH = 36        # then this many each time GTK is idle
+
+
+SCREENSHOT_TYPES = (".png", ".jpg", ".jpeg", ".webp")
+
+
+def screenshots_dir():
+    """Where the in-game menu keeps screenshots: Pictures/Cachy Console/<game>/."""
+    return os.path.join(os.environ.get("CACHY_PICTURES") or os.path.join(HOME, "Pictures"),
+                        "Cachy Console")
+
+
+def list_screenshots(folder=None):
+    """[{"path", "game", "at"}] newest first, from each game's folder."""
+    folder = folder or screenshots_dir()
+    out = []
+    try:
+        games = sorted(os.listdir(folder))
+    except OSError:
+        return []
+    for game in games:
+        sub = os.path.join(folder, game)
+        if not os.path.isdir(sub) or game.startswith("."):
+            continue
+        for name in os.listdir(sub):
+            path = os.path.join(sub, name)
+            if name.lower().endswith(SCREENSHOT_TYPES) and os.path.isfile(path):
+                try:
+                    out.append({"path": path, "game": game, "at": os.path.getmtime(path)})
+                except OSError:
+                    pass
+    out.sort(key=lambda x: (-x["at"], x["path"]))
+    return out
+
+
+def shot_when(at, now=None):
+    now = time.time() if now is None else now
+    day = time.strftime("%Y-%m-%d", time.localtime(at))
+    if day == time.strftime("%Y-%m-%d", time.localtime(now)):
+        return "Today, " + time.strftime("%H:%M", time.localtime(at))
+    if day == time.strftime("%Y-%m-%d", time.localtime(now - 86400)):
+        return "Yesterday, " + time.strftime("%H:%M", time.localtime(at))
+    return time.strftime("%b %d %Y, %H:%M", time.localtime(at)).replace(" 0", " ")
+
+
+def delete_screenshot(path, folder=None):
+    """Only a picture inside the screenshots folder; its game's folder goes
+    too once empty."""
+    folder = os.path.realpath(folder or screenshots_dir())
+    real = os.path.realpath(path)
+    if not real.startswith(folder + os.sep) or not real.lower().endswith(SCREENSHOT_TYPES):
+        raise OSError("not one of Cachy Console's screenshots")
+    os.remove(real)
+    parent = os.path.dirname(real)
+    if parent != folder:
+        try:
+            os.rmdir(parent)
+        except OSError:
+            pass
 
 
 def card_picture(game, src):
@@ -3084,6 +3142,80 @@ def prune_history(gdir, keep=HISTORY_KEEP):
         else:
             months.add(name[:7])
     return removed
+
+
+# ---- Quick Resume ----------------------------------------------------------------------
+# Quitting from the in-game menu keeps the game's exact spot (an emulator state).
+# It is used next time only while the save files are byte for byte what they
+# were at that quit: a state brings back the game's memory as it was, so with
+# any other save on the card it could write over a newer save. Anything else
+# (played since, here or elsewhere; another save; another copy of the game)
+# and the spot is dropped, and the game starts from the save as always.
+RESUME_DIR = os.path.join(STATE_DIR, "resume")
+PRIMEHACK_APP = "io.github.shiiion.primehack"
+RESUME_EMULATORS = ("dolphin", "primehack")
+
+
+def quick_resume_on(cfg=None):
+    cfg = config() if cfg is None else cfg
+    return is_on(cfg.get("QUICK_RESUME"), True)
+
+
+def resume_paths(player, game):
+    base = os.path.join(RESUME_DIR, safe_name(player), safe_name(game["id"]))
+    return base + ".json", base + ".state"
+
+
+def save_fingerprint(roots, keys):
+    """One hash over the save files' names and contents (a missing file counts)."""
+    h = hashlib.sha256()
+    for key in sorted(keys):
+        h.update(key.encode() + b"\0")
+        path = key_path(key, roots)
+        try:
+            with open(path, "rb") as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            h.update(b"\1")
+        except (OSError, TypeError):
+            h.update(b"\2missing")
+    return h.hexdigest()
+
+
+def drop_resume(player, game):
+    for path in resume_paths(player, game):
+        try:
+            os.remove(path)
+        except OSError:
+            pass
+
+
+def keep_resume(player, game, emu, rom, state, roots, keys):
+    """The spot from the menu's quit, with what the save was at that moment."""
+    meta, dest = resume_paths(player, game)
+    os.makedirs(os.path.dirname(meta), exist_ok=True)
+    shutil.move(state, dest + ".tmp")
+    os.replace(dest + ".tmp", dest)
+    write_json(meta, {"emulator": emu, "rom": rom, "keys": sorted(keys),
+                      "save": save_fingerprint(roots, keys), "at": time.time()})
+
+
+def usable_resume(player, game, emu, rom, roots):
+    """(state file, "") to come back to, or (None, why it can't); a spot that
+    can't be used is dropped."""
+    meta, state = resume_paths(player, game)
+    rec = read_json(meta, None)
+    if not isinstance(rec, dict):
+        return None, ""
+    why = ("it was kept in another emulator" if rec.get("emulator") != emu else
+           "it was kept for another copy of the game" if rec.get("rom") != rom else
+           "the spot's file is missing" if not os.path.isfile(state) else
+           "your save changed since (played since, or another save)"
+           if rec.get("save") != save_fingerprint(roots, rec.get("keys") or []) else "")
+    if why:
+        drop_resume(player, game)
+        return None, f"Quick Resume not used: {why}; starting from your save."
+    return state, ""
 
 
 def collect_after(game, player, emu_key, roots, before, start_files):
@@ -5193,12 +5325,27 @@ class Session:
                 argv = argv[:1] + gamemenu.extra_args(self.emu) + argv[1:]
             except OSError as exc:
                 self.log(f"The in-game menu's keys could not be put in place: {exc}")
+        keep_spot = bool(menu_here) and self.emu in RESUME_EMULATORS and \
+            quick_resume_on(self.cfg) and not getattr(self, "online", False)
+        resumed_from = None
+        if keep_spot or self.emu in RESUME_EMULATORS:
+            resumed_from, why = usable_resume(player, self.game, self.emu, rom, self.roots)
+            if why:
+                self.log(why)
+            if resumed_from and not keep_spot:
+                drop_resume(player, self.game)      # Quick Resume off, or online
+                resumed_from = None
         self.log("Starting: " + " ".join(shlex.quote(a) for a in argv))
         eden_before = eden_launched() if self.emu == "eden" else None
         started = time.time()
         resume_states = []
+        kept_spot = None
+        first_argv = argv
+        if resumed_from:
+            first_argv = argv[:1] + [f"--save_state={resumed_from}"] + argv[1:]
+            self.log("Quick Resume: back to where you quit last time.")
         try:
-            again, run_argv = True, argv
+            again, run_argv = True, first_argv
             while again:
                 again = False
                 proc = subprocess.Popen(run_argv, env={**os.environ, **env})
@@ -5206,10 +5353,14 @@ class Session:
                     ach.start_watch(proc.pid, log=self.log)
                 if menu_here:
                     how = ctl.program(self.emu) if self.emu in ctl.PROGRAMS else None
+                    if self.emu == "primehack" and ctl.flatpak_installed(PRIMEHACK_APP):
+                        how = ("flatpak", PRIMEHACK_APP)    # paused through its sandbox
                     menu = gamemenu.start(proc.pid, self.emu, self.base.get("title", ""),
                                           how[1] if how and how[0] == "flatpak" else None,
                                           log=self.log, system=self.game.get("system", ""),
-                                          rom=local_launch(self.base, self.cfg))
+                                          rom=local_launch(self.base, self.cfg),
+                                          keep_spot=keep_spot,
+                                          resumed=bool(resumed_from) and run_argv is first_argv)
                 code = proc.wait()
                 if menu is not None and gamemenu.restart_pending(proc.pid):
                     # Its controls are being changed: the game comes back after.
@@ -5222,9 +5373,16 @@ class Session:
                         if again_with.get("state"):
                             resume_states.append(again_with["state"])
                         run_argv = argv[:1] + extra + argv[1:]
-                        self.log("Controls " + ("changed" if again_with.get("changed")
-                                                else "kept") + ": the game starts again.")
+                        self.log("Starting from your save instead." if again_with.get("fresh")
+                                 else "Controls " + ("changed" if again_with.get("changed")
+                                                     else "kept") + ": the game starts again.")
                 elif menu is not None:
+                    if keep_spot:
+                        try:
+                            menu.wait(45)       # its quit writes the spot first
+                        except subprocess.TimeoutExpired:
+                            pass
+                        kept_spot = gamemenu.take_quit(proc.pid)
                     menu.terminate()
                     try:
                         menu.wait(5)
@@ -5268,6 +5426,15 @@ class Session:
             if learnt:
                 self.log(f"Eden says its title id is {learnt}: it can take mods now.")
         files = collect_after(self.game, player, self.emu, self.roots, before, start)
+        # The spot from this quit, or none: an older one would no longer fit.
+        drop_resume(player, self.game)
+        if kept_spot:
+            try:
+                keep_resume(player, self.game, self.emu, rom, kept_spot, self.roots, files)
+                self.log("Quick Resume: your spot is kept for next time.")
+            except OSError as exc:
+                self.log(f"Quick Resume: the spot couldn't be kept ({exc}).")
+                _quiet(os.remove, kept_spot)
         return files
 
     def finish(self, player, files):
@@ -12105,7 +12272,7 @@ class PortModSource:
 
     def run(self, *args):
         out = subprocess.run([self.tool, *args], capture_output=True, text=True)
-        lines = (out.stdout + out.stderr).strip().splitlines()
+        lines = tool_lines(out.stdout + out.stderr)
         return out.returncode == 0, (lines[-1] if lines else "").replace(
             "cachy-console-decomps: ", "")
 
@@ -12129,7 +12296,7 @@ class PortModSource:
             out = subprocess.run([self.tool, "mods-find", self.slug, "--json"],
                                  capture_output=True, text=True, timeout=120)
             found = json.loads(out.stdout or "null") or {"error": (
-                out.stderr.strip().splitlines() or ["no answer"])[-1].replace(
+                tool_lines(out.stderr) or ["no answer"])[-1].replace(
                     "cachy-console-decomps: ", "")}
             if isinstance(found, list):
                 found = [{**m, "group": mod_group(m)} for m in found]
@@ -12145,7 +12312,7 @@ class PortModSource:
                                  capture_output=True, text=True, timeout=120)
             rows = json.loads(out.stdout or "null")
             return rows if isinstance(rows, list) else {"error": (
-                out.stderr.strip().splitlines() or ["GameBanana didn't answer"])[-1].replace(
+                tool_lines(out.stderr) or ["GameBanana didn't answer"])[-1].replace(
                     "cachy-console-decomps: ", "")}
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
@@ -12256,6 +12423,22 @@ def count_words(n):
     return f"{n / 1e6:.1f}M" if n >= 1e6 else f"{n / 1e3:.0f}k" if n >= 1e3 else str(n)
 
 
+# Started from Steam, every program gets Steam's 32- and 64-bit overlay in
+# LD_PRELOAD, and each one prints that the other kind "cannot be preloaded":
+# harmless noise, never the message to show.
+LD_NOISE = re.compile(r"^(ERROR: )?ld\.so: object .* (from LD_PRELOAD )?cannot be preloaded")
+
+
+def tool_lines(text):
+    """A program's output as lines, without the loader's LD_PRELOAD noise."""
+    return [ln for ln in (text or "").strip().splitlines() if not LD_NOISE.match(ln.strip())]
+
+
+def tool_env():
+    """For the expansion's own setup work: no Steam overlay preloaded."""
+    return {k: v for k, v in os.environ.items() if k != "LD_PRELOAD"}
+
+
 def decomps_tool():
     """The Decomps & PC ports expansion's program, when it is added."""
     if os.environ.get("CACHY_DECOMPS_TOOL") is not None:
@@ -12277,7 +12460,9 @@ def port_tile_facts(r):
     m = r.get("modes") or []
     if "couch" in m:
         parts.append("Co-op on this PC")
-    if r.get("online"):
+    if port_has(r, "online-coop"):
+        parts.append("Online co-op")
+    elif r.get("online"):
         parts.append("Online play")
     if inst:
         parts.append(f"Version {inst.get('version')} on this PC")
@@ -12288,6 +12473,24 @@ def port_tile_facts(r):
 
 PORT_MODES = (("single", "On my own"), ("couch", "Co-op on this PC"),
               ("online", "Online with friends"))
+
+
+# PC Ports' filter (Ⓨ): every port, or only those you can play together.
+PORT_FILTERS = ((None, "Every port"), ("online-coop", "Online co-op"),
+                ("online", "Any online play"), ("couch", "Co-op on this PC"))
+ONLINE_COOP_TAGS = ("online co-op", "online coop", "online cooperative")
+
+
+def port_has(r, mode):
+    """online-coop: the catalog says online co-op; online: any online play
+    (co-op or versus); couch: co-op or versus on this PC."""
+    if mode == "online-coop":
+        return any(str(t).lower() in ONLINE_COOP_TAGS for t in r.get("tags") or [])
+    return mode in (r.get("modes") or ["single"])
+
+
+def filter_ports(rows, mode):
+    return [r for r in rows if port_has(r, mode)] if mode else list(rows)
 
 
 def best_ports(rows):
@@ -13446,6 +13649,9 @@ def ui_classes():
             out.append(("Online", self.online_count()))
             if achievements_on():
                 out.append(("Achievements", getattr(self, "ach_games", None) or []))
+            shots = list_screenshots()
+            if shots:
+                out.append(("Screenshots", shots))
             systems = {}
             for g in shown:
                 systems.setdefault(g["system"], []).append(g)
@@ -14192,6 +14398,8 @@ def ui_classes():
                    else "Pick a game, add mods, play with them or without" if name == "Mods"
                    else "Open lobbies for your games, by emulator, busiest first" if name == "Online"
                    else "How far you are in each game" if name == "Achievements"
+                   else (f"{len(items)} taken with the in-game menu (hold Select, then "
+                         "Take a screenshot)") if name == "Screenshots"
                    else
                    f"{len(items)} on your NAS" if name not in NOT_GAME_TABS else "")
             self.status_label = self.label(sub, "subtitle", heading)
@@ -14251,6 +14459,11 @@ def ui_classes():
             if name == "Achievements":
                 self.flow = None
                 self.achievements_page(scroll)
+                return False
+            if name == "Screenshots":
+                self.flow = None
+                scroll.destroy()
+                self.screenshots_page(items)
                 return False
             if name == "Not recognised":
                 self.flow = None
@@ -14575,7 +14788,7 @@ def ui_classes():
                                      text=True, timeout=300)
                 data["owned"] = json.loads(out.stdout or "[]")
                 if out.returncode:
-                    data["error"] = out.stderr.strip().splitlines()[-1] if out.stderr else ""
+                    data["error"] = (tool_lines(out.stderr) or [""])[-1]
                 out = subprocess.run([tool, "status", "--json"], capture_output=True,
                                      text=True, timeout=60)
                 data["installed"] = json.loads(out.stdout or "{}").get("installed", [])
@@ -14600,15 +14813,157 @@ def ui_classes():
                                      r["project"] or ""))
             return rows
 
+        # -- screenshots from the in-game menu
+        def screenshots_page(self, shots):
+            """Grouped by game (the newest first), the selected one shown beside."""
+            self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
+                                 b=self.quit, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            body = Gtk.Box(spacing=28)
+            self.box.pack_start(body, True, True, 0)
+            outer_box, self.box = self.box, Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+            body.pack_start(self.box, True, True, 0)
+            self.card_list()
+            self.box = outer_box
+            order = []
+            by_game = {}
+            for i, sh in enumerate(shots):
+                if sh["game"] not in by_game:
+                    order.append(sh["game"])
+                by_game.setdefault(sh["game"], []).append(i)
+            for n, game in enumerate(order):
+                idx = by_game[game]
+                self.card_section(game, f"{len(idx)} screenshot{'s' if len(idx) != 1 else ''}",
+                                  "ports", first=n == 0)
+                for i in idx:
+                    self.card_tile(shot_when(shots[i]["at"]), game, "View", "go",
+                                   lambda i=i: self.screenshot_view(shots, i), "ports"
+                                   ).shot = i
+            self.card_end("ports")
+            preview = Gtk.Image()
+            preview.set_valign(Gtk.Align.START)
+            body.pack_end(preview, False, False, 0)
+            width = int(self.screen_size()[0] * 0.40)
+
+            def show(row):
+                i = getattr(row, "shot", None)
+                if i is None:
+                    return
+                try:
+                    from gi.repository import GdkPixbuf
+                    preview.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                        shots[i]["path"], width, int(width * 9 / 16), True))
+                except Exception:  # noqa: BLE001 -- a picture that won't load: none shown
+                    preview.clear()
+                self.shot_sel = shots[i]["path"]
+            self.list.connect("row-selected", lambda lb, row: row is not None and show(row))
+            self.handlers["y"] = lambda: self.list.get_selected_row() and getattr(
+                self.list.get_selected_row(), "shot", None) is not None and \
+                self.ask_delete_shot(shots, self.list.get_selected_row().shot, self.shots_back)
+            self.label("Ⓐ view    Ⓨ delete    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.win.show_all()
+            rows = [r for r in self.list.get_children() if r.get_selectable()]
+            want = getattr(self, "shot_sel", None)
+            row = next((r for r in rows if getattr(r, "shot", None) is not None
+                        and shots[r.shot]["path"] == want), rows[0] if rows else None)
+            if row:
+                self.list.select_row(row)
+                row.grab_focus()
+
+        def screen_size(self):
+            """The window's size (the TV's, fullscreen), 1920×1080 before it has one."""
+            w, h = self.win.get_size()
+            return (w, h) if w > 200 and h > 200 else (1920, 1080)
+
+        def shots_back(self):
+            self.tab = next((i for i, (t, _) in enumerate(self.tabs()) if t == "Screenshots"),
+                            self.tab)
+            self.show_grid(keep=False)
+
+        def screenshot_view(self, shots, i):
+            """One screenshot over the whole screen: ◀ ▶ the others."""
+            self.clear()
+            for child in self.outer.get_children():
+                self.outer.remove(child)
+            sh = shots[i]
+            self.shot_sel = sh["path"]
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
+            box.set_margin_top(24)
+            box.set_margin_bottom(20)
+            box.set_margin_start(60)
+            box.set_margin_end(60)
+            self.outer.pack_start(box, True, True, 0)
+            self.box = box
+            self.label(f"{sh['game']}  ·  {shot_when(sh['at'])}  ·  {i + 1} of {len(shots)}",
+                       "subtitle", box)
+            w, h = self.screen_size()
+            img = Gtk.Image()
+            try:
+                from gi.repository import GdkPixbuf
+                img.set_from_pixbuf(GdkPixbuf.Pixbuf.new_from_file_at_scale(
+                    sh["path"], int(w * 0.94), int(h * 0.82), True))
+            except Exception:  # noqa: BLE001
+                self.label("This picture can't be shown.", "facts", box)
+            box.pack_start(img, True, True, 0)
+            self.label("◀ ▶ others    Ⓨ delete    Ⓑ back", "hint", box)
+            step = lambda d: self.screenshot_view(shots, (i + d) % len(shots))  # noqa: E731
+            self.handlers.update(left=lambda: step(-1), right=lambda: step(1),
+                                 lb=lambda: step(-1), rb=lambda: step(1),
+                                 b=self.shots_back, a=self.shots_back,
+                                 y=lambda: self.ask_delete_shot(
+                                     shots, i, lambda: self.screenshot_view(shots, i)))
+            self.win.show_all()
+
+        def ask_delete_shot(self, shots, i, back):
+            sh = shots[i]
+
+            def delete():
+                try:
+                    delete_screenshot(sh["path"])
+                except OSError as exc:
+                    return self.message("It wasn't deleted", str(exc), 1, back)
+                rest = list_screenshots()
+                if not rest:
+                    return self.show_grid(keep=False)
+                self.shot_sel = rest[min(i, len(rest) - 1)]["path"]
+                self.shots_back()
+            self.page("Delete this screenshot?", f"{sh['game']}  ·  {shot_when(sh['at'])}. "
+                      "It is deleted from Pictures › Cachy Console on this PC.",
+                      "Ⓐ choose    Ⓑ back")
+            self.choices([("Keep it", None, back), ("Delete it", None, delete)])
+            self.handlers["b"] = back
+            self.finish_page()
+
         def ports_page(self, rows):
             self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
                                  b=self.quit, up=lambda: self.list_move(-1),
                                  down=lambda: self.list_move(1))
+            mode = getattr(self, "ports_filter", None)
+            label = dict(PORT_FILTERS)[mode]
+            nxt = PORT_FILTERS[([m for m, _ in PORT_FILTERS].index(mode) + 1)
+                               % len(PORT_FILTERS)]
+
+            def cycle():
+                self.ports_filter, self.port_sel = nxt[0], None
+                self.show_grid(keep=False)
+            self.handlers["y"] = cycle
+            all_rows, rows = rows, filter_ports(rows, mode)
+            if mode and getattr(self, "ports", None) is not None:
+                more = ""
+                if mode in ("online", "online-coop") and \
+                        getattr(self, "ports_online", None) is not None:
+                    yours = {r["slug"] for r in all_rows}
+                    n = sum(r["slug"] not in yours and not (r.get("build") or {}).get("none")
+                            for r in filter_ports(self.ports_online, mode))
+                    more = f"  ·  {n} more for games not in your library" if n else ""
+                self.label(f"Showing: {label}  ·  {len(rows)} for your games{more}  ·  "
+                           f"Ⓨ {nxt[1].lower()}", "facts")
             if getattr(self, "ports", None) is None:
                 self.label("Looking for ports of the games on your NAS…", "facts")
             elif not rows:
-                self.label(self.ports.get("error") or "None of the games on your NAS has a PC "
-                           "port in the catalog yet.", "facts")
+                self.label(self.ports.get("error") or (
+                    f"None of the ports for your games has {label.lower()}." if mode else
+                    "None of the games on your NAS has a PC port in the catalog yet."), "facts")
             else:
                 self.card_list()
                 groups = port_groups(rows, self.games)
@@ -14624,7 +14979,7 @@ def ui_classes():
                                             "from their tile in Steam"] if part is here else
                                      [f"{len(part)} game{'s' if len(part) != 1 else ''}",
                                       f"{n} port{'s' if n != 1 else ''}"], accent)
-                    if part is rest:
+                    if part is rest and not mode:
                         every = one_port_per_game(rows, self.games)
                         modded = one_port_per_game(rows, self.games, mods_only=True)
                         if modded:
@@ -14654,7 +15009,10 @@ def ui_classes():
                                 else "own", lambda r=r: self.port_page(r), accent, dim=none
                             ).slug = r["slug"]
                     self.card_end(accent)
-            self.label("Ⓐ choose    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            if mode in ("online", "online-coop") and getattr(self, "ports", None) is not None:
+                self.ports_not_yours(mode, {r["slug"] for r in all_rows})
+            self.label(f"Ⓐ choose    Ⓨ show: {nxt[1].lower()}    Ⓛ Ⓡ switch list    Ⓑ close",
+                       "hint")
             self.win.show_all()
             if self.list:
                 want = getattr(self, "port_sel", None)
@@ -14694,7 +15052,7 @@ def ui_classes():
                         out = subprocess.run([tool, "info", r["slug"], "--json"],
                                              capture_output=True, text=True, timeout=600)
                         got = json.loads(out.stdout or "null") or {"error": (
-                            out.stderr.strip().splitlines() or ["no answer"])[-1]}
+                            tool_lines(out.stderr) or ["no answer"])[-1]}
                     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
                         return {"error": str(exc)}
                     if got.get("installed") or r.get("installed"):
@@ -14708,8 +15066,8 @@ def ui_classes():
             def run_tool(verb, title, sub):
                 def work():
                     out = subprocess.run([tool, verb, r["slug"]], capture_output=True,
-                                         text=True)
-                    lines = (out.stdout + out.stderr).strip().splitlines()
+                                         text=True, env=tool_env())
+                    lines = tool_lines(out.stdout + out.stderr)
                     return out.returncode == 0, lines[-1] if lines else ""
 
                 def done(result):
@@ -15659,9 +16017,9 @@ def ui_classes():
                     batch["now"] = name
                     try:
                         out = subprocess.run([tool, "install", r["slug"]], capture_output=True,
-                                             text=True, timeout=3600)
+                                             text=True, timeout=3600, env=tool_env())
                         if out.returncode:
-                            why = ((out.stderr or out.stdout).strip().splitlines() or
+                            why = (tool_lines(out.stderr or out.stdout) or
                                    ["it didn't set up"])[-1].replace("cachy-console-decomps: ",
                                                                      "")
                             batch["skipped"].append(f"{name} ({why})")
@@ -15694,6 +16052,55 @@ def ui_classes():
             if not b:
                 return ""
             return f"Setting up PC ports {b['done'] + 1} of {b['total']}: {b['now']}"
+
+        def ports_not_yours(self, mode, yours):
+            """With an online filter: the catalog's other online ports too, for
+            games not in your library (each needs your own copy on the NAS)."""
+            data = getattr(self, "ports_online", None)
+            if data is None:
+                if not getattr(self, "ports_online_loading", False):
+                    self.ports_online_loading = True
+
+                    def work():
+                        try:
+                            out = subprocess.run([decomps_tool(), "list", "--online", "--json"],
+                                                 capture_output=True, text=True, timeout=300,
+                                                 env=tool_env())
+                            rows = json.loads(out.stdout or "[]")
+                        except (OSError, ValueError, subprocess.TimeoutExpired):
+                            rows = []
+                        self.ports_online = rows if isinstance(rows, list) else []
+                        self.ports_online_loading = False
+                        GLib.idle_add(lambda: self.on_tab_page and self.tabs()[self.tab][0]
+                                      == "PC Ports" and self.show_grid(keep=False) and False)
+                    threading.Thread(target=work, daemon=True).start()
+                self.label("Looking for every online port in the catalog…", "facts")
+                return
+            rest = [r for r in filter_ports(data, mode) if r["slug"] not in yours
+                    and not (r.get("build") or {}).get("none")]
+            if not rest:
+                return
+            if self.list is None:
+                self.card_list()
+            groups = port_groups(rest, [])
+            self.card_header("Not in your library", [
+                f"{len(groups)} game{'s' if len(groups) != 1 else ''}",
+                f"{len(rest)} port{'s' if len(rest) != 1 else ''}",
+                "put your own copy of the game on the NAS to set one up"], "eden")
+            for i, grp in enumerate(groups):
+                self.card_section(grp["title"] or "", DISPLAY.get(grp["rows"][0].get("console"),
+                                                                 grp["rows"][0].get("console")
+                                                                 or ""), "eden", first=i == 0)
+                for r in grp["rows"]:
+                    self.card_tile(r.get("project") or r.get("name"), port_tile_facts(r),
+                                   "No game", "off", lambda r=r: self.message(
+                                       f"{r.get('name')} isn't in your Game Library",
+                                       f"{r.get('project')} is made from your own copy of "
+                                       f"{r.get('name')}. Put it on the NAS (in its console's "
+                                       "folder) and it shows here with Set up, ready to play "
+                                       "online.", 0, self.ports_back), "eden", dim=True
+                                   ).slug = r["slug"]
+            self.card_end("eden")
 
         def ports_back(self):
             self.port_open = None

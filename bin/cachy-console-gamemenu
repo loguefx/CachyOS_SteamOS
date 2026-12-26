@@ -76,7 +76,8 @@ DOLPHIN_HIDDEN_SLOT = 10
 # Azahar: Qt shortcuts. Page Down is its "leave full screen", so load is Scroll
 # Lock there; it has no quit key worth using (Alt+F4), its window is closed.
 AZAHAR_SHORTCUTS = {"save": ("Quick%20Save", "PgUp"), "load": ("Quick%20Load", "ScrollLock")}
-EMU_KEYS = {"dolphin": DOLPHIN_KEYS, "azahar": {"save": "Prior", "load": "Scroll_Lock"}}
+EMU_KEYS = {"dolphin": DOLPHIN_KEYS, "primehack": DOLPHIN_KEYS,
+            "azahar": {"save": "Prior", "load": "Scroll_Lock"}}
 # PCSX2 and DuckStation: "Keyboard/<Qt name>", several bindings per hotkey as
 # repeated lines.
 QT_KEYS = {"Prior": "PageUp", "Next": "PageDown", "Scroll_Lock": "ScrollLock",
@@ -289,10 +290,25 @@ def duckstation_settings():
     return os.path.join(ctl().data_dir("duckstation"), "settings.ini")
 
 
+# PrimeHack is Dolphin with mouse-style aiming: the same hotkeys, states and
+# controls files, in a folder of its own.
+DOLPHINS = ("dolphin", "primehack")
+
+
+def dolphin_dirs(emu):
+    """(settings folder, data folder) of Dolphin or PrimeHack."""
+    c = ctl()
+    if emu == "primehack":
+        app = os.path.join(c.FLATPAK, "io.github.shiiion.primehack")
+        return c.PRIMEHACK, os.path.join(app, "data", "dolphin-emu")
+    return c.conf_dir("dolphin"), c.data_dir("dolphin")
+
+
 def hotkey_files():
     c = ctl()
     return {
         "dolphin": os.path.join(c.conf_dir("dolphin"), "Hotkeys.ini"),
+        "primehack": os.path.join(c.PRIMEHACK, "Hotkeys.ini"),
         "pcsx2": os.path.join(c.conf_dir("pcsx2"), "inis", "PCSX2.ini"),
         "duckstation": duckstation_settings(),
         "ppsspp": os.path.join(c.conf_dir("ppsspp"), "PSP", "SYSTEM", "controls.ini"),
@@ -303,8 +319,8 @@ def hotkey_files():
 def bind(emu, files=None):
     """The menu's keys in the emulator's hotkeys; the actions it then takes."""
     files = files or hotkey_files()
-    if emu == "dolphin":
-        return bind_dolphin(files["dolphin"])
+    if emu in DOLPHINS:
+        return bind_dolphin(files[emu])
     if emu in QT_HOTKEYS:
         return bind_qt(files[emu], QT_HOTKEYS[emu])
     if emu == "ppsspp":
@@ -332,12 +348,17 @@ def items(actions):
         out.append(("save", "Save state"))
     if "load" in actions:
         out.append(("load", "Load state"))
+    if "achievements" in actions:
+        out.append(("achievements", "Achievements"))
     out.append(("screenshot", "Take a screenshot"))
     if "menu" in actions:
         out.append(("menu", "Change controls"))
     elif "controls" in actions:
         out.append(("controls", "Change controls"))
-    out.append(("quit", "Quit to the Library"))
+    if "fresh" in actions:
+        out.append(("fresh", "Start from your save instead"))
+    out.append(("quit", "Quit (your spot is kept)" if "keep" in actions
+                else "Quit to the Library"))
     return out
 
 
@@ -709,8 +730,8 @@ class QtSdlControls(Controls):
 def controls_for(emu, system="", pads=None, files=None):
     """The Controls of player 1 in emu, or OSError saying why not."""
     c = ctl()
-    if emu == "dolphin":
-        return DolphinControls((files or {}).get("dolphin") or c.conf_dir("dolphin"),
+    if emu in DOLPHINS:
+        return DolphinControls((files or {}).get(emu) or dolphin_dirs(emu)[0],
                                wii=system == "wii")
     if emu == "cemu":
         return CemuControls((files or {}).get("cemu") or
@@ -1188,6 +1209,46 @@ CONTROLS_END = [("save", "Done: start the game again with these"),
                 ("cancel", "Back to the game without changes")]
 
 
+# ---- achievements -------------------------------------------------------------------
+
+def achievements_wanted(system, cfg=None):
+    """RetroAchievements on in Settings, signed in, and a console it covers."""
+    try:
+        ach = _load("cc_achievements_gm", f"{NAME}-achievements")
+        if system not in ach.RA_SYSTEMS or not ach.load_account():
+            return False
+        if cfg is None:
+            cfg = _load("cc_emudeck_gm", f"{NAME}-emudeck").read_config()
+        return str(cfg.get("RETROACHIEVEMENTS", "off")).strip().lower() in \
+            ("on", "yes", "1", "true")
+    except Exception:  # noqa: BLE001 -- no achievements, never a broken menu
+        return False
+
+
+def fetch_achievements(system, title, rom):
+    """(heading, [(earned, name, description)]) for this game, or a reason
+    string when there are none."""
+    ach = _load("cc_achievements_gm", f"{NAME}-achievements")
+    acct = ach.load_account()
+    found = ach.library_counts(acct, [{"id": "this", "system": system, "title": title,
+                                      "path": rom}]).get("this")
+    if not found:
+        return "RetroAchievements has no achievements for this game, or knows it by " \
+               "another name."
+    data = ach.game_progress(acct, found["ra"]) or {}
+    rows = []
+    for a in data.get("List") or []:
+        earned = bool(a.get("DateEarned") or a.get("DateEarnedHardcore"))
+        rows.append((earned, str(a.get("Title") or ""), str(a.get("Description") or "")))
+    if not rows:
+        return "RetroAchievements has no achievements for this game yet."
+    got = sum(e for e, _n, _d in rows)
+    points = sum(int(a.get("Points") or 0) for a in data.get("List") or []
+                 if a.get("DateEarned") or a.get("DateEarnedHardcore"))
+    rows.sort(key=lambda r: not r[0])          # unlocked first, the game's order kept
+    return f"{got} of {len(rows)} unlocked  ·  {points} points", rows
+
+
 class Menu:
     """The menu, drawn as a gamescope overlay."""
 
@@ -1417,6 +1478,68 @@ window.gm-solid { background-color: #101318; }
         self._draw_controls()
         return False
 
+    def list_screen(self, title, heading, rows):
+        """A list to read over the paused game (achievements): ↑↓ scroll, Ⓑ back.
+        rows: [(earned, name, description)]; heading a line, or a message."""
+        Gtk = self.Gtk
+        self.hide()
+        win = self._window("gm-overlay")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("gm-card")
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.CENTER)
+        card.set_size_request(760, -1)
+        for words, cls in (("ACHIEVEMENTS", "gm-sub"), (title or "Game", "gm-title"),
+                           (heading, "gm-hint")):
+            lab = Gtk.Label(label=words, xalign=0)
+            lab.set_line_wrap(True)
+            lab.set_max_width_chars(60)
+            lab.get_style_context().add_class(cls)
+            card.pack_start(lab, False, False, 0)
+        self.lst_labels, self.lst_pos, self.lst_scroll = [], 0, None
+        if rows:
+            scroll = Gtk.ScrolledWindow()
+            scroll.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            mon = self.display.get_monitor(0) if self.display.get_n_monitors() else None
+            scroll.set_min_content_height(int((mon.get_geometry().height if mon else 720)
+                                              * 0.55))
+            box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+            scroll.add(box)
+            card.pack_start(scroll, True, True, 6)
+            for earned, name, desc in rows:
+                lab = Gtk.Label(xalign=0)
+                lab.set_line_wrap(True)
+                lab.set_max_width_chars(64)
+                lab.set_markup(f"{'🏆' if earned else '🔒'}  <b>{self._esc(name)}</b>\n"
+                               f"<small>{self._esc(desc)}</small>")
+                lab.get_style_context().add_class("gm-row")
+                box.pack_start(lab, False, False, 0)
+                self.lst_labels.append(lab)
+            self.lst_scroll = scroll
+        hint = Gtk.Label(label="↑↓ scroll    Ⓑ back to the menu", xalign=0)
+        hint.get_style_context().add_class("gm-hint")
+        card.pack_start(hint, False, False, 6)
+        win.add(card)
+        self.win = win
+        self.list_move(0)
+        self._over_game(win)
+
+    def list_move(self, step):
+        if not self.lst_labels:
+            return False
+        self.lst_pos = max(0, min(len(self.lst_labels) - 1, self.lst_pos + step))
+        for i, lab in enumerate(self.lst_labels):
+            ctx = lab.get_style_context()
+            (ctx.add_class if i == self.lst_pos else ctx.remove_class)("gm-on")
+        adj = self.lst_scroll.get_vadjustment()
+        row_h = max(adj.get_upper() / len(self.lst_labels), 1)
+        top = self.lst_pos * row_h
+        if top < adj.get_value():
+            adj.set_value(top)
+        elif top + row_h > adj.get_value() + adj.get_page_size():
+            adj.set_value(top + row_h - adj.get_page_size())
+        return False
+
     def toast(self, text, ms=2500):
         Gtk = self.Gtk
         if self.toast_win is not None:
@@ -1449,6 +1572,7 @@ class GameMenu:
         self.title, self.flatpak = title, flatpak
         self.system, self.rom, self.files = system, rom, files
         self.restarting = self.confirming = False
+        self.sub = None                 # a screen inside the menu (achievements)
         self.actions = set(actions if actions is not None else bind(emu))
         self.pads = pads or Pads()
         self.menu = menu
@@ -1526,7 +1650,19 @@ class GameMenu:
                 screenshot(self.name, self.title)
                 toast = "Screenshot saved in Pictures › Cachy Console"
             elif action == "quit":
+                if "keep" in self.actions:
+                    # Quick Resume: the exact spot first (Dolphin's own state,
+                    # slot 10 put back); the Library keeps it only while the
+                    # save stays exactly as it is now.
+                    try:
+                        state = self.hidden_save(name="quit")
+                        if state:
+                            write_quit(self.pid, state)
+                    except Exception as exc:  # noqa: BLE001 -- the quit still happens
+                        say(f"quick resume: {exc}")
                 self.quit()
+            elif action == "fresh":
+                toast = self.start_fresh()
             elif action == "controls":
                 toast = self.change_controls()
         except Exception as exc:  # noqa: BLE001 -- said on the TV, never a crash
@@ -1550,17 +1686,17 @@ class GameMenu:
         except Exception:  # noqa: BLE001
             return ""
 
-    def hidden_save(self, folder=None, wait=30.0):
+    def hidden_save(self, folder=None, wait=30.0, name="resume"):
         """The game's exact spot in a state file of its own: Dolphin saves to
         slot 10, that file is taken away and slot 10's own state put back.
         Returns the file, or None when it couldn't be made."""
         sid = self.state_id()
         if not sid:
             return None
-        folder = folder or os.path.join(ctl().data_dir("dolphin"), "StateSaves")
+        folder = folder or os.path.join(dolphin_dirs(self.emu)[1], "StateSaves")
         slot = os.path.join(folder, f"{sid}.s{DOLPHIN_HIDDEN_SLOT:02d}")
         kept = slot + ".cachy-console-kept"
-        out = os.path.join(STATE_DIR, f"resume-{sid}.sav")
+        out = os.path.join(STATE_DIR, f"{name}-{sid}.sav")
         os.makedirs(STATE_DIR, exist_ok=True)
         if os.path.exists(kept):                 # left by a run that never finished
             os.replace(kept, slot)
@@ -1611,6 +1747,26 @@ class GameMenu:
             self.pads.grab(False)
             self.menu.GLib.idle_add(lambda: self.menu.hide() and False)
 
+    def start_fresh(self):
+        """Resumed from Quick Resume, but wanted from the save: the game
+        closed (its save written as on any quit) and started again plainly."""
+        write_restart(self.pid, {"pending": True})
+        self.restarting = True
+        try:
+            self.quit()
+            if alive(self.pid):
+                raise OSError("the game didn't close")
+            write_restart(self.pid, {"again": True, "state": None, "changed": False,
+                                     "fresh": True})
+        except BaseException:
+            write_restart(self.pid, {"again": True, "state": None, "changed": False,
+                                     "fresh": True})
+            raise
+        finally:
+            if self.menu:
+                self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
+        return None
+
     def change_controls(self):
         """Close the game (Dolphin: its spot kept), the controls screen, then
         the game started again by cachy-console-games. Returns a message for
@@ -1618,7 +1774,7 @@ class GameMenu:
         pads = sdl_pads()
         controls_for(self.emu, self.system, pads, self.files)     # fails before closing
         state = None
-        if self.emu == "dolphin":
+        if self.emu in DOLPHINS:
             state = self.hidden_save()
             if not state:
                 return "Your spot in the game couldn't be kept, so the controls weren't changed"
@@ -1639,6 +1795,25 @@ class GameMenu:
             if self.menu:
                 self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
         return None
+
+    def show_achievements(self):
+        """Over the paused game: this game's achievements, fetched fresh (what
+        was just unlocked shows)."""
+        self.sub = "achievements"
+        self.menu.GLib.idle_add(lambda: self.menu.list_screen(
+            self.title, "Looking at RetroAchievements…", []) and False)
+
+        def work():
+            try:
+                got = fetch_achievements(self.system, self.title, self.rom)
+            except Exception as exc:  # noqa: BLE001 -- said on the screen
+                got = f"RetroAchievements didn't answer ({exc})."
+            if self.sub != "achievements":
+                return
+            heading, rows = (got, []) if isinstance(got, str) else got
+            self.menu.GLib.idle_add(lambda: self.menu.list_screen(self.title, heading, rows)
+                                    and False)
+        threading.Thread(target=work, daemon=True).start()
 
     # -- the loop --
     def opened(self):
@@ -1678,6 +1853,18 @@ class GameMenu:
                     press = nav.feed(fd, etype, code, value, now)
                     if press is None or self.menu is None:
                         continue
+                    if self.sub:
+                        if press in ("up", "down"):
+                            self.menu.GLib.idle_add(self.menu.list_move,
+                                                    -1 if press == "up" else 1)
+                        elif press in ("a", "b"):
+                            self.sub = None
+                            self.menu.GLib.idle_add(lambda: self.menu.show(
+                                self.title, items(self.actions)) and False)
+                        elif press == "start":
+                            self.sub = None
+                            self.closed("resume")
+                        continue
                     if press in ("up", "down"):
                         self.menu.GLib.idle_add(
                             lambda s=(-1 if press == "up" else 1): self.menu.move(s) and False)
@@ -1688,11 +1875,19 @@ class GameMenu:
                             lambda: (got.update(a=self.menu.chosen()), ev.set()) and False)
                         ev.wait(2)
                         choice = got.get("a", "resume")
-                        if choice == "controls" and self.emu != "dolphin" and \
+                        if choice == "achievements":
+                            self.show_achievements()
+                            continue
+                        if choice == "controls" and self.emu not in DOLPHINS and \
                                 not self.confirming:
                             self.confirming = True
                             self.menu.GLib.idle_add(lambda: self.menu.show(
                                 self.title, CONFIRM_RESTART, RESTART_NOTE) and False)
+                            continue
+                        if choice == "fresh" and not self.confirming:
+                            self.confirming = True
+                            self.menu.GLib.idle_add(lambda: self.menu.show(
+                                self.title, CONFIRM_FRESH, FRESH_NOTE) and False)
                             continue
                         self.confirming = False
                         self.closed(choice)
@@ -1715,6 +1910,40 @@ CONFIRM_RESTART = [("controls", "Close the game and change controls"),
                    ("resume", "Back to the game")]
 RESTART_NOTE = ("The game closes while its controls change and starts again after. "
                 "Anything not saved in the game itself is lost: save first.")
+
+
+CONFIRM_FRESH = [("fresh", "Close the game and start from your save"),
+                 ("resume", "Back to the game")]
+FRESH_NOTE = ("The game came back to where you quit last time. Starting from your save "
+              "instead closes it first: anything not saved in the game itself is lost.")
+
+
+def quit_file(pid):
+    return os.path.join(STATE_DIR, f"quit-{pid}.json")
+
+
+def write_quit(pid, state):
+    """The spot kept when the game was quit from the menu (Quick Resume)."""
+    import json
+    _write(quit_file(pid), json.dumps({"state": state}))
+
+
+def take_quit(pid):
+    """The state file kept at the menu's quit, or None; read once."""
+    import json
+    path = quit_file(pid)
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    finally:
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+    state = data.get("state") if isinstance(data, dict) else None
+    return state if state and os.path.isfile(state) else None
 
 
 def restart_file(pid):
@@ -1751,7 +1980,7 @@ def take_restart(pid):
 def resume_args(emu, data):
     """What the emulator's command line gets to come back to the spot kept."""
     state = (data or {}).get("state")
-    if emu == "dolphin" and state and os.path.isfile(state):
+    if emu in DOLPHINS and state and os.path.isfile(state):
         return [f"--save_state={state}"]
     return []
 
@@ -1773,12 +2002,15 @@ def wanted(cfg=None):
     return console_display()
 
 
-def start(pid, emu, title="", flatpak=None, log=say, system="", rom=""):
-    """The menu for a game that just started, in the background."""
+def start(pid, emu, title="", flatpak=None, log=say, system="", rom="", keep_spot=False,
+          resumed=False):
+    """The menu for a game that just started, in the background. keep_spot:
+    its quit keeps the spot (Quick Resume); resumed: it came back to one."""
     try:
         argv = [sys.executable, os.path.realpath(__file__), "run", "--pid", str(pid),
                 "--emu", emu, "--title", title or "", "--system", system or "",
-                "--rom", rom or ""]
+                "--rom", rom or ""] + (["--keep-spot"] if keep_spot else []) + \
+            (["--resumed"] if resumed else [])
         if flatpak:
             argv += ["--flatpak", flatpak]
         import subprocess
@@ -1796,6 +2028,12 @@ def cmd_run(args):
     menu = Menu(name)
     gm = GameMenu(args.pid, args.emu, name, args.title, args.flatpak, menu=menu,
                   system=args.system, rom=args.rom)
+    if achievements_wanted(args.system):
+        gm.actions.add("achievements")
+    if getattr(args, "keep_spot", False) and args.emu in DOLPHINS:
+        gm.actions.add("keep")
+    if getattr(args, "resumed", False) and args.emu in DOLPHINS:
+        gm.actions.add("fresh")
 
     def stop(*_a):
         gm.stop.set()
@@ -1825,6 +2063,8 @@ def main(argv=None):
     p.add_argument("--flatpak")
     p.add_argument("--system", default="")
     p.add_argument("--rom", default="")
+    p.add_argument("--keep-spot", action="store_true", help="its quit keeps the spot")
+    p.add_argument("--resumed", action="store_true", help="it came back to a kept spot")
     p.set_defaults(func=cmd_run)
     p = sub.add_parser("bind", help="add the menu's keys to an emulator's hotkeys")
     p.add_argument("emu")

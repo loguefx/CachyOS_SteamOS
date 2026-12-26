@@ -72,6 +72,7 @@ def write(path, text="x", mode=None):
         fh.write(text)
     if mode:
         os.chmod(path, mode)
+    return path
 
 
 def read(path):
@@ -430,7 +431,8 @@ def test_game_menu_wiring():
     gm.wanted = lambda cfg=None: ":7"
     gm.bind = lambda emu: calls["bind"].append(emu) or {"save"}
     gm.extra_args = lambda emu: ["--appendconfig=/menu.cfg"] if emu == "retroarch" else []
-    gm.start = lambda pid, emu, title="", flatpak=None, log=None, system="", rom="": (
+    gm.start = lambda pid, emu, title="", flatpak=None, log=None, system="", rom="", **k: (
+        calls.setdefault("keep", []).append(k) or
         calls["start"].append((emu, title, isinstance(pid, int))) or
         calls["rom"].append((system, os.path.basename(rom))) or FakeMenu())
     try:
@@ -442,6 +444,8 @@ def test_game_menu_wiring():
         check("the menu started with the game's pid, emulator and title", calls["start"],
               [("retroarch", game["title"], True)])
         check("and stopped when the game ended", calls["stopped"], 1)
+        check("RetroArch keeps no spot at its quit (Quick Resume is Dolphin's)",
+              calls["keep"][-1], {"keep_spot": False, "resumed": False})
         check("told the game's system and its file", [(sy, r.endswith((".sfc", ".smc", ".zip")))
                                                     for sy, r in calls["rom"]],
               [("snes", True)])
@@ -4316,6 +4320,25 @@ def test_port_mods_and_setup():
         {"slug": "d-other", "owned": ["g4"], "takes_mods": True, "project": "D2",
          "build": {"os": "linux"}}]
     games = [{"id": f"g{n}", "title": f"Game {n}", "system": "n64"} for n in range(1, 5)]
+    tagged = [{"slug": "coop", "tags": ["Online Co-op"], "modes": ["single", "online"]},
+              {"slug": "versus", "tags": ["Online Multiplayer"], "modes": ["single", "online"]},
+              {"slug": "couch", "tags": ["Split-screen co-op"], "modes": ["single", "couch"]},
+              {"slug": "solo", "tags": [], "modes": ["single"]}]
+    check("PC Ports' filter: online co-op, any online play, co-op on this PC",
+          [[r["slug"] for r in g.filter_ports(tagged, m)] for m, _ in g.PORT_FILTERS],
+          [["coop", "versus", "couch", "solo"], ["coop"], ["coop", "versus"], ["couch"]])
+    noise = ("ERROR: ld.so: object '/home/x/.local/share/Steam/ubuntu12_32/"
+             "gameoverlayrenderer.so' from LD_PRELOAD cannot be preloaded (wrong ELF class: "
+             "ELFCLASS32): ignored.")
+    check("Steam's overlay warning is never the message shown",
+          g.tool_lines(f"Unpacking x.zip\nMario Kart 64 is ready to play.\n{noise}\n"),
+          ["Unpacking x.zip", "Mario Kart 64 is ready to play."])
+    os.environ["LD_PRELOAD"] = "/nonexistent/overlay.so"
+    try:
+        check("and setup runs without the overlay preloaded", "LD_PRELOAD" in g.tool_env(),
+              False)
+    finally:
+        del os.environ["LD_PRELOAD"]
     check("one port for each game without one: the catalog's pick, none with no PC build",
           [r["slug"] for r in g.one_port_per_game(rows, games)], ["a-win", "c-win"])
     check("only those that take mods", [r["slug"] for r in g.one_port_per_game(
@@ -4368,6 +4391,126 @@ def test_port_mods_and_setup():
         os.environ.pop("CACHY_EMULATOR_MODS", None)
     else:
         os.environ["CACHY_EMULATOR_MODS"] = real_env
+
+
+def test_quick_resume():
+    print("Quick Resume: the spot from the menu's quit, only while the save is unchanged")
+    roots = {"gc": os.path.join(HOME, "qr", "GC")}
+    write(os.path.join(roots["gc"], "USA", "Card A", "01-GZLE-save.gci"), "save 1")
+    game = {"id": "gc-ww", "title": "Wind Waker"}
+    keys = ["gc/USA/Card A/01-GZLE-save.gci"]
+    state = write(os.path.join(HOME, "qr", "quit-GZLE01.sav"), "the spot")
+    g.keep_resume("Alex", game, "dolphin", "/roms/ww.iso", state, roots, keys)
+    meta, kept = g.resume_paths("Alex", game)
+    check("kept beside the Library's state, the menu's file moved", (os.path.isfile(kept),
+                                                                     os.path.exists(state)),
+          (True, False))
+    check("unchanged save, same emulator and copy: used",
+          g.usable_resume("Alex", game, "dolphin", "/roms/ww.iso", roots), (kept, ""))
+    check("another player's spot isn't theirs",
+          g.usable_resume("Sam", game, "dolphin", "/roms/ww.iso", roots), (None, ""))
+    write(os.path.join(roots["gc"], "USA", "Card A", "01-GZLE-save.gci"), "save 2")
+    got = g.usable_resume("Alex", game, "dolphin", "/roms/ww.iso", roots)
+    check("the save changed since (played elsewhere): not used, and said why",
+          (got[0], "your save changed since" in got[1]), (None, True))
+    check("and dropped", (os.path.exists(meta), os.path.exists(kept)), (False, False))
+    state = write(os.path.join(HOME, "qr", "quit-GZLE01.sav"), "the spot")
+    g.keep_resume("Alex", game, "dolphin", "/roms/ww.iso", state, roots, keys)
+    got = g.usable_resume("Alex", game, "dolphin", "/roms/ww-mods.json", roots)
+    check("another copy of the game (with mods): not used",
+          "another copy" in got[1], True)
+    state = write(os.path.join(HOME, "qr", "quit-GZLE01.sav"), "the spot")
+    g.keep_resume("Alex", game, "dolphin", "/roms/ww.iso", state, roots, keys)
+    os.remove(os.path.join(roots["gc"], "USA", "Card A", "01-GZLE-save.gci"))
+    check("the save gone: not used",
+          g.usable_resume("Alex", game, "dolphin", "/roms/ww.iso", roots)[0], None)
+    check("Quick Resume is on unless switched off", (g.quick_resume_on({}),
+                                                     g.quick_resume_on({"QUICK_RESUME": "off"})),
+          (True, False))
+    src = open(g.__spec__.origin).read()
+    run = src.split("    def run(self, player, choice):", 1)[1].split("    def finish(", 1)[0]
+    check("the session drops any older spot after each game, then keeps this quit's",
+          run.index("drop_resume(player, self.game)\n        if kept_spot:") > 0, True)
+
+
+def test_screenshots():
+    print("Screenshots: grouped by game, newest first, deleted only from their folder")
+    pics = os.path.join(HOME, "Pictures")
+    os.environ["CACHY_PICTURES"] = pics
+    base = g.screenshots_dir()
+    a = write(os.path.join(base, "Wind Waker", "Wind Waker 1.png"), "png")
+    b = write(os.path.join(base, "Wind Waker", "Wind Waker 2.png"), "png")
+    c = write(os.path.join(base, "Mario Kart", "Mario Kart 1.png"), "png")
+    write(os.path.join(base, "Mario Kart", "notes.txt"), "not a picture")
+    for path, at in ((a, 1000), (b, 3000), (c, 2000)):
+        os.utime(path, (at, at))
+    shots = g.list_screenshots()
+    check("newest first, only pictures", [(x["game"], os.path.basename(x["path"]))
+                                         for x in shots],
+          [("Wind Waker", "Wind Waker 2.png"), ("Mario Kart", "Mario Kart 1.png"),
+           ("Wind Waker", "Wind Waker 1.png")])
+    now = time.mktime((2026, 12, 26, 15, 0, 0, 0, 0, -1))
+    check("when, in words", (g.shot_when(now - 3600, now), g.shot_when(now - 86400, now)[:9]),
+          ("Today, 14:00", "Yesterday"))
+    try:
+        g.delete_screenshot(os.path.join(base, "Mario Kart", "notes.txt"))
+        refused = False
+    except OSError:
+        refused = True
+    outside = write(os.path.join(HOME, "elsewhere.png"), "png")
+    try:
+        g.delete_screenshot(outside)
+    except OSError:
+        refused = refused and True
+    else:
+        refused = False
+    check("never anything but a picture in the screenshots folder",
+          (refused, os.path.exists(outside)), (True, True))
+    g.delete_screenshot(c)
+    check("deleted, and the game's empty folder with it",
+          (os.path.exists(c), os.path.isdir(os.path.join(base, "Mario Kart"))), (False, True))
+    os.remove(os.path.join(base, "Mario Kart", "notes.txt"))
+    write(os.path.join(base, "Mario Kart", "x.png"), "png")
+    g.delete_screenshot(os.path.join(base, "Mario Kart", "x.png"))
+    check("emptied: gone", os.path.isdir(os.path.join(base, "Mario Kart")), False)
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c_ in w.get_children():
+                out += texts(c_)
+        return out
+
+    def open_tab():
+        st.tab = [t for t, _ in st.tabs()].index("Screenshots")
+        st.show_grid(keep=False)
+    steps = [open_tab, until(lambda: st.list is not None),
+             lambda: seen.update(rows=[" | ".join(texts(r)) for r in st.list.get_children()]),
+             lambda: st.on_action("a"),
+             until(lambda: "1 of 2" in " ".join(texts(st.win))),
+             lambda: st.on_action("right"),
+             lambda: seen.update(next=" ".join(texts(st.win))),
+             lambda: st.on_action("y"), until(lambda: "Delete it" in " ".join(texts(st.win))),
+             lambda: st.on_action("down"), lambda: st.on_action("a"),
+             until(lambda: st.on_tab_page),
+             lambda: seen.update(after=len(g.list_screenshots()))]
+    run_steps(GLib, st, steps, seen)
+    st.win.destroy()
+    rows = seen.get("rows", [])
+    check("a heading per game (the newest first), then its screenshots to view",
+          (rows[0].split(" | ")[0] if rows else "", sum(r.endswith("View") for r in rows)),
+          ("Wind Waker", 2))
+    check("Ⓐ opens it over the whole screen; ▶ the next", "2 of 2" in seen.get("next", ""), True)
+    check("Ⓨ asks, then deletes", seen.get("after"), 1)
+    check("no screen errors", seen.get("errors"), None)
 
 
 def test_online_screen():
@@ -5573,7 +5716,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_online_screen, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_quick_resume, test_screenshots, test_online_screen, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:
