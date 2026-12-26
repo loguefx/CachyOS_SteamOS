@@ -113,6 +113,7 @@ CFG = {
     "GAMES_CACHE": "",
     "GAMES_AFTER_PLAY": "keep",
     "QUICK_RESUME": "on",
+    "SCREENSHOTS_TO_NAS": "on",
     "GAMES_FOLDERS": "",
     "GAMES_IN_STEAM": "on",
     "GAMES_ART_ONLINE": "on",

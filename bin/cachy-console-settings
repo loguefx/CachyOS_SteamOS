@@ -341,6 +341,11 @@ ALL_SETTINGS = (
                 hint="Once a day, the mods you added to Switch, 3DS, GameCube and Wii games "
                      "get their newest versions on the NAS. Which mods are on stays as you "
                      "set it, and a game with mods keeps its own save."),
+        Setting("SCREENSHOTS_TO_NAS", "bool", "Keep screenshots on the NAS", "on",
+                hint="Screenshots from the in-game menu are copied to Screenshots in your "
+                     "NAS library after each game, so the Game Library on every PC shows "
+                     "them. Each copy is checked before it counts; nothing on the NAS is "
+                     "ever replaced."),
         Setting("QUICK_RESUME", "bool", "Quick Resume", "on",
                 hint="Quit a GameCube or Wii game from the in-game menu (hold Select) and "
                      "its exact spot is kept: the next time you play it, it carries on "

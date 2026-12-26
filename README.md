@@ -66,7 +66,11 @@ change:
 Screenshots go to **Pictures › Cachy Console › the game**, and the Game
 Library's **Screenshots** list shows them by game, newest first, with the
 selected one beside the list: Ⓐ opens it over the whole screen (◀ ▶ the
-others), Ⓨ deletes it after asking. Quit
+others), Ⓨ deletes it after asking. They are copied to `Screenshots/<game>/`
+in the NAS library after each game and when the Library opens
+(`SCREENSHOTS_TO_NAS`, on by default), each copy checked byte for byte before
+it counts, so every PC's Game Library shows every PC's screenshots. Deleting
+one asks first and then removes it from this PC and the NAS. Quit
 closes the emulator its own way, so the save goes to the NAS as usual. A tap of
 Select still reaches the game, and EmuDeck's Select + button hotkeys keep
 working. To do this, Cachy Console adds Page Up, Page Down, Scroll Lock and
@@ -394,7 +398,10 @@ had problems last (still there to try). Lobbies for games you
 don't have are there to look through but can't be joined; joining a game that
 is only on your NAS asks to download it first. Dolphin never lets anyone join
 while the host's game is running: a lobby opens again when the host goes back
-to Dolphin's NetPlay window. Hosting a Dolphin game
+to Dolphin's NetPlay window. Such a lobby says **Wait**: pick it and the
+Library asks who's playing, downloads the game if it isn't here, then looks
+at the lobby every few seconds and joins the moment the match ends (Ⓑ stops
+waiting; it gives up after 45 minutes or if the host stops). Hosting a Dolphin game
 asks who can join: friends with your code (not listed anywhere) or anyone
 (listed in Dolphin's public games under the game's name). The code is shown
 on the TV; a friend with Cachy Console types it in **Join a friend** with the

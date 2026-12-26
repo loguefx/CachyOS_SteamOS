@@ -1815,6 +1815,78 @@ def screenshots_dir():
                         "Cachy Console")
 
 
+SCREENSHOTS_NAS = "Screenshots"
+
+
+def screenshots_nas(cfg=None):
+    """Screenshots/ in the NAS library, where every PC's screenshots meet."""
+    root = library_root(cfg)
+    return os.path.join(root, SCREENSHOTS_NAS) if root and os.path.isdir(root) else ""
+
+
+def screenshots_to_nas_on(cfg=None):
+    cfg = config() if cfg is None else cfg
+    return is_on(cfg.get("SCREENSHOTS_TO_NAS"), True)
+
+
+def _sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _same_file(a, b):
+    try:
+        return os.path.getsize(a) == os.path.getsize(b) and _sha256_file(a) == _sha256_file(b)
+    except OSError:
+        return False
+
+
+def sync_screenshots(local=None, nas=None, cfg=None, log=say):
+    """This PC's screenshots onto the NAS (Screenshots/<game>/), each copied
+    beside its place, checked byte for byte, then put in place; nothing is
+    ever deleted or replaced there. Returns how many went."""
+    local = local or screenshots_dir()
+    nas = nas if nas is not None else screenshots_nas(cfg)
+    if not nas:
+        return 0
+    sent = 0
+    for sh in list_screenshots(local):
+        dest = os.path.join(nas, sh["game"], os.path.basename(sh["path"]))
+        if os.path.exists(dest):
+            continue
+        part = dest + ".part"
+        try:
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            shutil.copyfile(sh["path"], part)
+            if not _same_file(sh["path"], part):
+                raise OSError("the copy on the NAS didn't match")
+            os.utime(part, (sh["at"], sh["at"]))
+            os.replace(part, dest)
+            sent += 1
+        except OSError as exc:
+            _quiet(os.remove, part)
+            log(f"A screenshot didn't reach the NAS yet ({exc}); it goes next time.")
+            break
+    return sent
+
+
+def merge_screenshots(here, nas):
+    """Both lists as one, a picture on both shown once (this PC's copy),
+    newest first; "where": here, nas or both."""
+    out = {}
+    for sh in nas:
+        out[(sh["game"], os.path.basename(sh["path"]))] = {**sh, "where": "nas", "nas": sh["path"]}
+    for sh in here:
+        key = (sh["game"], os.path.basename(sh["path"]))
+        twin = out.get(key)
+        out[key] = {**sh, "where": "both" if twin else "here",
+                    "nas": twin["nas"] if twin else ""}
+    return sorted(out.values(), key=lambda x: (-x["at"], x["path"]))
+
+
 def list_screenshots(folder=None):
     """[{"path", "game", "at"}] newest first, from each game's folder."""
     folder = folder or screenshots_dir()
@@ -1848,12 +1920,15 @@ def shot_when(at, now=None):
     return time.strftime("%b %d %Y, %H:%M", time.localtime(at)).replace(" 0", " ")
 
 
-def delete_screenshot(path, folder=None):
-    """Only a picture inside the screenshots folder; its game's folder goes
-    too once empty."""
-    folder = os.path.realpath(folder or screenshots_dir())
+def delete_screenshot(path, folder=None, nas=None):
+    """Only a picture inside this PC's or the NAS's screenshots folder; its
+    game's folder goes too once empty."""
+    folders = [os.path.realpath(f) for f in (folder or screenshots_dir(),
+                                             nas if nas is not None else screenshots_nas())
+               if f]
     real = os.path.realpath(path)
-    if not real.startswith(folder + os.sep) or not real.lower().endswith(SCREENSHOT_TYPES):
+    folder = next((f for f in folders if real.startswith(f + os.sep)), None)
+    if not folder or not real.lower().endswith(SCREENSHOT_TYPES):
         raise OSError("not one of Cachy Console's screenshots")
     os.remove(real)
     parent = os.path.dirname(real)
@@ -5463,6 +5538,12 @@ class Session:
         state["last_player"] = player
         state["games"].setdefault(base_id(self.game["id"]), {})["played"] = time.time()
         save_state(state)
+        if screenshots_to_nas_on(self.cfg):
+            # Screenshots taken while playing, to the NAS beside the save.
+            try:
+                with_timeout(lambda: sync_screenshots(cfg=self.cfg, log=self.log), timeout=120)
+            except OSError as exc:
+                self.log(f"Screenshots stay on this PC for now ({exc}).")
         if game_mode(self.base, cfg=self.cfg) == "remove":
             if sent:
                 remove_local(self.base, self.cfg)
@@ -9954,6 +10035,18 @@ def dolphin_lobbies():
     return out
 
 
+LOBBY_WAIT_EVERY = 8           # seconds between looks at a lobby being waited for
+LOBBY_WAIT_LIMIT = 45 * 60     # then given up
+
+
+def lobby_now(lobbies, code):
+    """("open"|"playing"|"gone", the lobby) for the host code being waited for."""
+    lob = next((x for x in lobbies or [] if code and x.get("code") == code), None)
+    if lob is None:
+        return "gone", None
+    return ("playing" if lob.get("in_game") else "open"), lob
+
+
 def eden_web_api():
     try:
         text = open(os.path.join(ctl.conf_dir("eden"), "qt-config.ini"), errors="replace").read()
@@ -10117,8 +10210,11 @@ def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=No
                "can't be joined from here (no host code)" if not lob["code"] else
                f"needs Dolphin {lob['version']} (you have {version})"
                if version and lob["version"] and lob["version"] != version else "")
+        # Only the match running in the way: it can be waited for.
+        wait = why == "already playing" and not (
+            version and lob["version"] and lob["version"] != version) and bool(lob["code"])
         groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append(
-            {"kind": "lobby", "lobby": lob, "ok": not why, "why": why})
+            {"kind": "lobby", "lobby": lob, "ok": not why, "why": why, "wait": wait})
     for g in games:
         if g["system"] in ("gc", "wii") and g["id"] in installed:
             groups.setdefault(g["id"], {"game": g, "rows": []})["rows"].append({"kind": "host"})
@@ -13719,7 +13815,9 @@ def ui_classes():
             out.append(("Online", self.online_count()))
             if achievements_on():
                 out.append(("Achievements", getattr(self, "ach_games", None) or []))
-            shots = list_screenshots()
+            if getattr(self, "nas_shots", None) is None:
+                self.load_nas_shots(refresh=False)     # every PC's, once per Library
+            shots = merge_screenshots(list_screenshots(), getattr(self, "nas_shots", None) or [])
             if shots:
                 out.append(("Screenshots", shots))
             systems = {}
@@ -14884,8 +14982,33 @@ def ui_classes():
             return rows
 
         # -- screenshots from the in-game menu
+        def load_nas_shots(self, refresh=True):
+            """This PC's screenshots to the NAS, then the NAS's list (every PC's),
+            in the background: a NAS that is away never holds the screen up."""
+            if getattr(self, "nas_shots_loading", False):
+                return
+            self.nas_shots_loading = True
+
+            def work():
+                try:
+                    if screenshots_to_nas_on():
+                        sync_screenshots(log=lambda m: print(m, flush=True))
+                    nas = screenshots_nas()
+                    self.nas_shots = list_screenshots(nas) if nas else []
+                except OSError:
+                    self.nas_shots = self.nas_shots or []
+                finally:
+                    self.nas_shots_loading = False
+                if refresh:
+                    GLib.idle_add(lambda: getattr(self, "on_tab_page", False) and
+                                  self.tabs()[self.tab][0] == "Screenshots" and
+                                  self.show_grid(keep=False) and False)
+            threading.Thread(target=work, daemon=True).start()
+
         def screenshots_page(self, shots):
             """Grouped by game (the newest first), the selected one shown beside."""
+            if getattr(self, "nas_shots", None) is None:
+                self.load_nas_shots()
             self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
                                  b=self.quit, up=lambda: self.list_move(-1),
                                  down=lambda: self.list_move(1))
@@ -14906,7 +15029,10 @@ def ui_classes():
                 self.card_section(game, f"{len(idx)} screenshot{'s' if len(idx) != 1 else ''}",
                                   "ports", first=n == 0)
                 for i in idx:
-                    self.card_tile(shot_when(shots[i]["at"]), game, "View", "go",
+                    where = {"here": "on this PC (going to the NAS)", "nas": "from the NAS",
+                             "both": "on the NAS"}.get(shots[i].get("where"), "")
+                    self.card_tile(shot_when(shots[i]["at"]),
+                                   "  ·  ".join(x for x in (game, where) if x), "View", "go",
                                    lambda i=i: self.screenshot_view(shots, i), "ports"
                                    ).shot = i
             self.card_end("ports")
@@ -14990,15 +15116,24 @@ def ui_classes():
             def delete():
                 try:
                     delete_screenshot(sh["path"])
+                    if sh.get("nas") and sh["nas"] != sh["path"] and os.path.exists(sh["nas"]):
+                        delete_screenshot(sh["nas"])
                 except OSError as exc:
                     return self.message("It wasn't deleted", str(exc), 1, back)
-                rest = list_screenshots()
+                if getattr(self, "nas_shots", None):
+                    gone = {sh["path"], sh.get("nas")}
+                    self.nas_shots = [x for x in self.nas_shots if x["path"] not in gone]
+                rest = merge_screenshots(list_screenshots(), getattr(self, "nas_shots", None)
+                                         or [])
                 if not rest:
                     return self.show_grid(keep=False)
                 self.shot_sel = rest[min(i, len(rest) - 1)]["path"]
                 self.shots_back()
+            where = ("from this PC and from the NAS (every PC)" if sh.get("where") == "both" else
+                     "from the NAS (every PC)" if sh.get("where") == "nas" else
+                     "from Pictures › Cachy Console on this PC")
             self.page("Delete this screenshot?", f"{sh['game']}  ·  {shot_when(sh['at'])}. "
-                      "It is deleted from Pictures › Cachy Console on this PC.",
+                      f"It is deleted {where}.",
                       "Ⓐ choose    Ⓑ back")
             self.choices([("Keep it", None, back), ("Delete it", None, delete)])
             self.handlers["b"] = back
@@ -15813,7 +15948,10 @@ def ui_classes():
                     facts.append(r["why"])
                 if r["ok"] and not grp.get("installed", True):
                     facts.append("downloads the game first")
+                if r.get("wait"):
+                    facts.append("joins when the match ends")
                 callback = (lambda: self.join_lobby(g, lob)) if r["ok"] else \
+                    (lambda: self.join_lobby(g, lob, wait=True)) if r.get("wait") else \
                     (lambda: self.not_yours(grp["title"], "Dolphin NetPlay")) \
                     if r["why"] == NOT_YOURS else \
                     (lambda: self.message("Can't join this one", f"It {r['why']}.", 0,
@@ -15841,8 +15979,9 @@ def ui_classes():
                 facts = ["Host or join inside the game",
                          "Linux" if p.get("os") != "windows" else "Windows (Proton)"]
                 callback = lambda: self.port_play(port_row(p), self.show_grid)
-            closed = kind in ("lobby", "room") and not r.get("ok", True)
+            closed = kind in ("lobby", "room") and not r.get("ok", True) and not r.get("wait")
             tag = ("No game" if r.get("why") == NOT_YOURS else
+                   "Wait" if r.get("wait") else
                    "Locked" if closed and "password" in r.get("why", "") else
                    "Can't join" if closed else
                    "Join" if kind in ("lobby", "room") else
@@ -15941,9 +16080,10 @@ def ui_classes():
             self.online = None
             self.show_grid(keep=False)
 
-        def join_lobby(self, game, lob):
+        def join_lobby(self, game, lob, wait=False):
             """A lobby picked on the TV: who's playing, the game on this PC, then
-            Dolphin joins with the lobby's host code."""
+            Dolphin joins with the lobby's host code. wait: its match is running
+            (Dolphin lets no one in meanwhile), so it is joined once it opens."""
             try:
                 session = Session(game, log=lambda m: print(m, flush=True))
             except LookupError as exc:
@@ -15952,11 +16092,70 @@ def ui_classes():
             version = (getattr(self, "online", None) or {}).get("version") or dolphin_version()
 
             def chose(player):
-                self.copy(game, session, lambda: self.run_netplay(
-                    game, launcher, player, None, version, code=lob["code"]),
-                    self.show_grid)
+                join = lambda: self.run_netplay(  # noqa: E731
+                    game, launcher, player, None, version, code=lob["code"])
+                self.copy(game, session, (lambda: self.wait_for_lobby(game, lob, join))
+                          if wait else join, self.show_grid)
             self.need_game(game, lambda: self.ask_player(game, chose, self.show_grid),
                            self.show_grid)
+
+        def wait_for_lobby(self, game, lob, join):
+            """The host's match running: a look at the lobby every few seconds,
+            and in as soon as it is open again (between matches). Ⓑ stops."""
+            token = object()
+            self.lobby_wait = token
+            started = time.time()
+            host = lob.get("name") or "The host"
+
+            def stop():
+                self.lobby_wait = None
+                self.show_grid(keep=False)
+            self.page(f"Waiting to join {host}", f"{game['title']}  ·  their match is "
+                      "running; Dolphin lets friends in between matches", "Ⓑ stop waiting")
+            status = self.label("Looking at the lobby…", "facts")
+            self.label("Leave this on: you're in as soon as the lobby opens, and Dolphin "
+                       "starts with the game ready.", "facts")
+            self.handlers["b"] = stop
+            self.finish_page()
+
+            def shown(text):
+                if self.lobby_wait is token:
+                    status.set_text(text)
+                return False
+
+            def work():
+                while self.lobby_wait is token and not self.stop.is_set():
+                    try:
+                        state, now = lobby_now(dolphin_lobbies(), lob.get("code"))
+                    except Exception:  # noqa: BLE001 -- the lobby list didn't answer: again
+                        state, now = "error", None
+                    if self.lobby_wait is not token:
+                        return
+                    waited = int(time.time() - started)
+                    if state == "open":
+                        self.lobby_wait = None
+                        GLib.idle_add(lambda: join() and False)
+                        return
+                    if state == "gone":
+                        self.lobby_wait = None
+                        GLib.idle_add(lambda: self.message(
+                            "The lobby closed", f"{host} stopped hosting before the match "
+                            "ended.", 0, lambda: self.show_grid(keep=False)) and False)
+                        return
+                    if waited > LOBBY_WAIT_LIMIT:
+                        self.lobby_wait = None
+                        GLib.idle_add(lambda: self.message(
+                            "Still playing", f"{host}'s match has run for "
+                            f"{LOBBY_WAIT_LIMIT // 60} minutes; stopped waiting.", 0,
+                            lambda: self.show_grid(keep=False)) and False)
+                        return
+                    players = f"  ·  {now['players']} playing" if now else ""
+                    GLib.idle_add(shown, (
+                        "The lobby list didn't answer; trying again" if state == "error" else
+                        "Their match is still running") +
+                        f"{players}  ·  waiting {waited // 60} min {waited % 60:02d} s")
+                    time.sleep(LOBBY_WAIT_EVERY)
+            threading.Thread(target=work, daemon=True).start()
 
         # -- Mods: every game of yours that takes mods, like a store
         def mod_store_rows(self):

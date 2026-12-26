@@ -4585,6 +4585,101 @@ def test_create_lobby():
         g.online_marks_path = real_path
 
 
+def test_join_when_open_and_nas_shots():
+    print("Join when it opens; screenshots kept on the NAS")
+    lob = {"name": "Kai", "region": "NA", "game": "Kart Club", "id": "GKCE01", "revision": 0,
+           "players": 2, "in_game": True, "password": False, "version": "2609b",
+           "code": "1a2b3c4d"}
+    kart = {"id": "kart-club", "title": "Kart Club", "system": "gc", "stem": "Kart Club",
+            "rel": "gc/k.iso", "size": 1}
+    rows = lambda lobs: g.online_listing([kart], set(), (), lobs, [],  # noqa: E731
+                                         {kart["id"]: "GKCE01"}, "2609b")[0]["groups"][0]["rows"]
+    r = rows([lob])[0]
+    check("a lobby whose match is running can be waited for", (r["ok"], r["wait"]),
+          (False, True))
+    check("not one with a password, another Dolphin or no host code",
+          [rows([{**lob, **x}])[0]["wait"] for x in ({"password": True},
+                                                       {"version": "2512"}, {"code": ""})],
+          [False, False, False])
+    check("the lobby's state by its host code",
+          [g.lobby_now(x, "1a2b3c4d")[0] for x in ([lob], [{**lob, "in_game": False}], [],
+                                                     [{**lob, "code": "other"}])],
+          ["playing", "open", "gone", "gone"])
+
+    here = os.path.join(HOME, "shots-here")
+    nas = os.path.join(HOME, "shots-nas")
+    a = write(os.path.join(here, "Kart Club", "Kart Club 1.png"), "picture one")
+    b = write(os.path.join(here, "Kart Club", "Kart Club 2.png"), "picture two")
+    write(os.path.join(nas, "Kart Club", "Kart Club 2.png"), "already there, kept")
+    other = write(os.path.join(nas, "Zelda", "Zelda 1.png"), "from another PC")
+    for path, at in ((a, 1000), (b, 2000), (other, 3000)):
+        os.utime(path, (at, at))
+    sent = g.sync_screenshots(here, nas, log=lambda m: None)
+    check("copied to the NAS, checked; nothing there replaced",
+          (sent, read(os.path.join(nas, "Kart Club", "Kart Club 1.png")),
+           read(os.path.join(nas, "Kart Club", "Kart Club 2.png"))),
+          (1, "picture one", "already there, kept"))
+    check("no half-copied files left", [f for r_, d_, fs in os.walk(nas) for f in fs
+                                        if f.endswith(".part")], [])
+    check("the copy keeps when it was taken",
+          int(os.path.getmtime(os.path.join(nas, "Kart Club", "Kart Club 1.png"))), 1000)
+    check("again: nothing more to send", g.sync_screenshots(here, nas, log=lambda m: None), 0)
+    merged = g.merge_screenshots(g.list_screenshots(here), g.list_screenshots(nas))
+    check("every PC's in one list, each once, newest first",
+          [(x["game"], os.path.basename(x["path"]), x["where"]) for x in merged],
+          [("Zelda", "Zelda 1.png", "nas"), ("Kart Club", "Kart Club 2.png", "both"),
+           ("Kart Club", "Kart Club 1.png", "both")])
+    check("this PC's copy is the one shown", merged[1]["path"], b)
+    g.delete_screenshot(merged[0]["path"], here, nas)
+    check("one only on the NAS can be deleted there", os.path.exists(other), False)
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    looks = [[lob], [{**lob, "players": 3}], [{**lob, "in_game": False}]]
+    real = (g.dolphin_lobbies, g.LOBBY_WAIT_EVERY)
+    g.dolphin_lobbies = lambda: looks.pop(0) if len(looks) > 1 else looks[0]
+    g.LOBBY_WAIT_EVERY = 0.3
+    joined, seen = [], {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+    steps = [lambda: st.wait_for_lobby(kart, lob, lambda: joined.append("in")),
+             until(lambda: "still running" in " ".join(texts(st.win))),
+             lambda: seen.update(page=" ".join(texts(st.win))),
+             until(lambda: joined)]
+    try:
+        run_steps(GLib, st, steps, seen)
+        check("waits, saying so, then joins once the lobby opens",
+              ("Waiting to join Kai" in seen.get("page", ""), joined), (True, ["in"]))
+        looks[:] = [[lob]]
+        steps = [lambda: st.wait_for_lobby(kart, lob, lambda: joined.append("again")),
+                 until(lambda: "still running" in " ".join(texts(st.win))),
+                 lambda: st.on_action("b"), lambda: seen.update(stopped=st.lobby_wait)]
+        run_steps(GLib, st, steps, seen)
+        time.sleep(0.8)
+        check("Ⓑ stops waiting: never joined after", (seen.get("stopped"), joined),
+              (None, ["in"]))
+        looks[:] = [[]]
+        steps = [lambda: st.wait_for_lobby(kart, lob, lambda: joined.append("gone")),
+                 until(lambda: "The lobby closed" in " ".join(texts(st.win)))]
+        run_steps(GLib, st, steps, seen)
+        check("the host stopped: said, not joined", ("The lobby closed" in " ".join(
+            texts(st.win)), joined), (True, ["in"]))
+        check("no screen errors", seen.get("errors"), None)
+    finally:
+        g.dolphin_lobbies, g.LOBBY_WAIT_EVERY = real
+        st.lobby_wait = None
+        st.win.destroy()
+
+
 def test_online_screen():
     print("Online on the TV: every lobby to scroll through, yours first")
     if not broadway():
@@ -5790,7 +5885,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_quick_resume, test_screenshots, test_create_lobby, test_online_screen, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_quick_resume, test_screenshots, test_create_lobby, test_join_when_open_and_nas_shots, test_online_screen, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:
