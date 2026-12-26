@@ -11090,12 +11090,15 @@ def update_all_game_mods(cfg=None, log=say):
 
 
 class PortModSource:
-    """A PC port's mods, through the Decomps expansion (Thunderstore)."""
-    store, has_files = "Thunderstore", False
+    """A PC port's mods, through the Decomps expansion (Thunderstore, GameBanana,
+    and the port's NAS folder)."""
+    has_files = True
+    order = "Most popular first."
 
     def __init__(self, tool, r):
         self.tool, self.slug = tool, r["slug"]
         self.title = r.get("project") or r.get("name") or r["slug"]
+        self.store = " and ".join(r.get("stores") or []) or "Thunderstore"
 
     def run(self, *args):
         out = subprocess.run([self.tool, *args], capture_output=True, text=True)
@@ -11104,7 +11107,10 @@ class PortModSource:
             "cachy-console-decomps: ", "")
 
     def summary(self):
-        return port_mods(self.tool, self.slug) or {"error": "the expansion didn't answer"}
+        out = port_mods(self.tool, self.slug) or {"error": "the expansion didn't answer"}
+        if out.get("stores"):
+            self.store = " and ".join(out["stores"])
+        return out
 
     def toggle(self, mid, on):
         return self.run("mods-on" if on else "mods-off", self.slug, mid)
@@ -11125,8 +11131,21 @@ class PortModSource:
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
 
+    def files(self, m):
+        if m.get("source") != "gamebanana":
+            return []
+        try:
+            out = subprocess.run([self.tool, "mods-files", self.slug, m["id"], "--json"],
+                                 capture_output=True, text=True, timeout=120)
+            rows = json.loads(out.stdout or "null")
+            return rows if isinstance(rows, list) else {"error": (
+                out.stderr.strip().splitlines() or ["GameBanana didn't answer"])[-1].replace(
+                    "cachy-console-decomps: ", "")}
+        except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
+            return {"error": str(exc)}
+
     def add(self, m, file_id=None):
-        return self.run("mods-add", self.slug, m["id"])
+        return self.run("mods-add", self.slug, m["id"], *([str(file_id)] if file_id else []))
 
 
 class GameModSource:
@@ -13988,14 +14007,17 @@ def ui_classes():
                     if isinstance(files, dict):
                         return self.message("Not added", files["error"], 1, again)
                     if len(files) <= 1:
-                        return add(m, files[0]["id"] if files else None)
+                        sized = {**m, "size": files[0]["size"]} if files and \
+                            files[0].get("size") else m
+                        return ask_big(sized, lambda: add(m, files[0]["id"] if files else None))
                     self.page(m["name"], files[0].get("prompt") or "It comes in more than "
                               "one file (often one per version of the game, or options). "
                               "Which one?", "Ⓐ choose    Ⓑ back")
                     self.choices([(f["file"], "  ·  ".join(x for x in (
                         human(f["size"]) if f.get("size") else "",
                         re.sub(r"\s+", " ", f.get("description") or "")[:80]) if x),
-                        lambda f=f: add(m, f["id"])) for f in files] +
+                        lambda f=f: ask_big({**m, "size": f.get("size") or 0},
+                                            lambda: add(m, f["id"]))) for f in files] +
                         [("Back", None, again)])
                     self.handlers["b"] = again
                     self.finish_page()

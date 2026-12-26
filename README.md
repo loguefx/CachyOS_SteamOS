@@ -223,8 +223,11 @@ later in **Cachy Console → Expansions**:
   its own tile in Steam, and its saves sync to the NAS per player like every
   other game's. **PC Ports** in the sidebar lists them all, by game.
 - **Mods for PC ports**: **Mods** in the sidebar works like a store. Pick a
-  game, browse its port's mods on Thunderstore (most popular first) and add
-  one with Ⓐ: it and every mod it needs go to `Mods/<console>/<port>/` on
+  game, browse its port's mods on Thunderstore and GameBanana (whichever the
+  port's catalog entry names, most popular first; GameBanana files are
+  checked against its checksum and virus check, and a mod with several files
+  asks which) and add one with Ⓐ: it and every mod it needs go to
+  `Mods/<console>/<port>/` on
   the NAS, so every PC has them. A port's page then offers **Play with mods**
   and **Play without mods**, and its Steam tile plays the way you last
   chose. Mods are only put in the port for a game with mods and taken out

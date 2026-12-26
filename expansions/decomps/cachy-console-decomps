@@ -15,8 +15,9 @@
                                               start it (Windows builds run in Proton), the
                                               player's save from the NAS, back there after
   cachy-console-decomps mods SLUG [--json]    its mods, which are on, how it is played
-  cachy-console-decomps mods-find SLUG [--refresh] [--json]   mods from Thunderstore
-  cachy-console-decomps mods-add SLUG MOD     onto the NAS (and what it needs), switched on
+  cachy-console-decomps mods-find SLUG [--refresh] [--json]   mods from Thunderstore and GameBanana
+  cachy-console-decomps mods-files SLUG gb-ID [--json]  a GameBanana mod's files
+  cachy-console-decomps mods-add SLUG MOD [FILE]  onto the NAS (and what it needs), switched on
   cachy-console-decomps mods-on|mods-off|mods-remove SLUG MOD
   cachy-console-decomps mods-play SLUG on|off play it with mods or as it came
   cachy-console-decomps mods-store [--json]   every port here that takes mods
@@ -1553,6 +1554,8 @@ MOD_META = ("manifest.json", "icon.png", "README.md", "CHANGELOG.md", "LICENSE",
 PLACED = ".cachy-console-mods.json"   # in the port's mods folder, while a game is on
 STORE_AGE = 6 * 3600
 THUNDERSTORE = os.environ.get("CACHY_THUNDERSTORE") or "https://thunderstore.io"
+GAMEBANANA = os.environ.get("CACHY_GAMEBANANA") or "https://gamebanana.com"
+DOC_EXT = (".txt", ".md", ".pdf", ".url", ".html", ".htm", ".nfo", ".rtf")
 
 
 def mods_of(rec):
@@ -1573,6 +1576,188 @@ def thunderstore_community(rec):
         if provider == "thunderstore" and m:
             return m.group(1)
     return ""
+
+
+def gamebanana_game(rec):
+    """The port's game page on GameBanana, from the catalog (0: none)."""
+    for provider, url in mods_of(rec)[1]:
+        m = re.match(r"https://gamebanana\.com/(?:mods/)?games/(\d+)", url or "")
+        if provider == "gamebanana" and m:
+            return int(m.group(1))
+    return 0
+
+
+def store_names(rec):
+    return [n for n, ok in (("Thunderstore", thunderstore_community(rec)),
+                            ("GameBanana", gamebanana_game(rec))) if ok]
+
+
+def gb_get(path, timeout=30):
+    req = urllib.request.Request(f"{GAMEBANANA}/apiv11/{path}", headers={"User-Agent": NAME})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        return json.load(resp)
+
+
+def gb_listing(gb, refresh=False):
+    """GameBanana's mods for the game page, most downloaded first (kept 6 hours)."""
+    path = os.path.join(CACHE, "mods", f"gb-{gb}.json")
+    data = read_json(path) or {}
+    if not refresh and time.time() - data.get("at", 0) < STORE_AGE and "items" in data:
+        return data["items"]
+    items = []
+    try:
+        for page in range(1, 5):
+            got = gb_get(f"Mod/Index?_nPerpage=50&_nPage={page}&_sSort=Generic_MostDownloaded"
+                         f"&_aFilters%5BGeneric_Game%5D={gb}") or {}
+            recs = got.get("_aRecords") or []
+            for r in recs:
+                if r.get("_bIsObsolete") or r.get("_bHasContentRatings") or \
+                        not r.get("_bHasFiles"):
+                    continue
+                items.append({"id": f"gb-{r['_idRow']}", "gb": r["_idRow"],
+                              "name": r.get("_sName", ""), "source": "gamebanana",
+                              "owner": (r.get("_aSubmitter") or {}).get("_sName", ""),
+                              "kind": (r.get("_aRootCategory") or {}).get("_sName", ""),
+                              "version": r.get("_sVersion") or "",
+                              "updated": int(r.get("_tsDateUpdated") or r.get("_tsDateAdded")
+                                             or 0),
+                              "likes": int(r.get("_nLikeCount") or 0), "deps": []})
+            if (got.get("_aMetadata") or {}).get("_bIsComplete", True) or not recs:
+                break
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        if "items" in data:
+            return data["items"]
+        raise OSError(f"GameBanana didn't answer ({getattr(e, 'reason', e)})") from e
+    write_json(path, {"at": time.time(), "items": items})
+    return items
+
+
+def gb_files(gb_mod):
+    """A mod's files that GameBanana's virus check passed, newest first."""
+    got = gb_get(f"Mod/{int(gb_mod)}?_csvProperties=_aFiles,_sName,_sDescription,_sVersion,"
+                 "_tsDateUpdated,_aSubmitter") or {}
+    files = [f for f in got.get("_aFiles") or []
+             if (f.get("_sAvResult") or "clean") == "clean" and f.get("_sDownloadUrl")]
+    files.sort(key=lambda f: -int(f.get("_tsDateAdded") or 0))
+    return got, files
+
+
+def mod_files(gb_mod):
+    _meta, files = gb_files(gb_mod)
+    return [{"id": f["_idRow"], "file": f.get("_sFile", ""),
+             "size": int(f.get("_nFilesize") or 0), "description": f.get("_sDescription") or "",
+             "added": int(f.get("_tsDateAdded") or 0)} for f in files]
+
+
+def unpack_mod(path, into):
+    """A mod's archive (zip, 7z, rar) into its folder: nothing outside it, no
+    links, and a lone wrapper folder taken away. Archives inside (a .o2r is a
+    zip) stay as they are."""
+    kind = sniff(path)
+    os.makedirs(into, exist_ok=True)
+    if kind == "zip":
+        _safe_unzip(path, into)
+    elif kind in ("7z", "rar"):
+        _seven(path, into)
+    else:
+        raise OSError("it isn't an archive a mod comes in (zip, 7z or rar)")
+    for root, dirs, files in os.walk(into):
+        for n in dirs + files:
+            full = os.path.join(root, n)
+            if os.path.islink(full) or not _within(into, full):
+                raise OSError("the mod has a file outside its folder")
+    entries = [e for e in os.listdir(into) if not e.startswith(".")]
+    if len(entries) == 1 and os.path.isdir(os.path.join(into, entries[0])) and \
+            not os.path.isfile(os.path.join(into, "mod.toml")):
+        inner = os.path.join(into, entries[0])
+        if not os.path.isfile(os.path.join(inner, "mod.toml")):
+            for e in os.listdir(inner):
+                os.replace(os.path.join(inner, e), os.path.join(into, e))
+            os.rmdir(inner)
+    useful = [r for r in file_list(into) if not r.lower().endswith(DOC_EXT)
+              and os.path.basename(r) not in MOD_META]
+    if not useful:
+        raise OSError("there is nothing in it but notes")
+
+
+def add_gb_mod(rec, gb_mod, file_id=None, log=say, cfg=None, switch_on=True):
+    """A GameBanana mod onto the NAS and this PC, checked against GameBanana's
+    checksum and virus check."""
+    cfg = cfg or config()
+    if not gamebanana_game(rec):
+        raise OSError("this port's mods aren't on GameBanana")
+    nas = mods_nas_dir(rec, cfg)
+    if not nas:
+        raise OSError("no NAS library folder is reachable: mods are kept there, so every "
+                      "PC has them")
+    try:
+        meta, files = gb_files(gb_mod)
+    except (urllib.error.URLError, OSError, ValueError) as e:
+        raise OSError(f"GameBanana didn't answer ({getattr(e, 'reason', e)})") from e
+    if not files:
+        raise OSError("it has no file to download that passed GameBanana's virus check")
+    f = next((x for x in files if str(x["_idRow"]) == str(file_id)), None) if file_id \
+        else files[0]
+    if f is None:
+        raise OSError("that file is no longer on GameBanana")
+    mid = f"gb-{int(gb_mod)}"
+    data = mod_list(rec, cfg)
+    have = data.get(mid) or {}
+    if have.get("file_id") == f["_idRow"] and have.get("sha256"):
+        if switch_on and not have.get("on"):
+            have["on"] = True
+            write_mod_list(rec, data, cfg)
+        return data
+    folder = os.path.join(nas, mid)
+    os.makedirs(folder, exist_ok=True)
+    fname = re.sub(r"[^A-Za-z0-9._ -]+", "_", f.get("_sFile") or f"{mid}.zip").strip() or \
+        f"{mid}.zip"
+    part = os.path.join(folder, fname + ".part")
+    log(f"Downloading {meta.get('_sName')} ({max(1, int(f.get('_nFilesize') or 0) >> 20)} MB)")
+    md5, sha, size = hashlib.md5(), hashlib.sha256(), 0
+    req = urllib.request.Request(f["_sDownloadUrl"], headers={"User-Agent": NAME})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp, open(part, "wb") as out:
+            for chunk in iter(lambda: resp.read(1 << 20), b""):
+                md5.update(chunk)
+                sha.update(chunk)
+                size += len(chunk)
+                out.write(chunk)
+    except (urllib.error.URLError, OSError) as e:
+        _unlink(part)
+        raise OSError(f"the download failed: {getattr(e, 'reason', e)}") from e
+    want = (f.get("_sMd5Checksum") or "").lower()
+    if (want and md5.hexdigest() != want) or (f.get("_nFilesize") and
+                                              size != int(f["_nFilesize"])):
+        _unlink(part)
+        raise OSError("the download is not the file GameBanana lists; it was thrown away")
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
+    work = tempfile.mkdtemp(prefix=f".{mid}-", dir=local_mods_dir(rec))
+    try:
+        unpack_mod(part, work)
+    except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
+        shutil.rmtree(work, ignore_errors=True)
+        _unlink(part)
+        raise OSError(f"it isn't a mod this port can use ({e})") from e
+    shutil.rmtree(work, ignore_errors=True)
+    os.replace(part, os.path.join(folder, fname))
+    for old in os.listdir(folder):
+        if old != fname:
+            _unlink(os.path.join(folder, old))
+    data = mod_list(rec, cfg)
+    data[mid] = {"id": mid, "gb": int(gb_mod), "name": meta.get("_sName", mid),
+                 "owner": (meta.get("_aSubmitter") or {}).get("_sName", ""),
+                 "version": str(f["_idRow"]), "shown_version": meta.get("_sVersion") or "",
+                 "description": re.sub(r"<[^>]+>", " ", meta.get("_sDescription") or "")[:300],
+                 "file": fname, "file_id": f["_idRow"], "sha256": sha.hexdigest(),
+                 "size": size, "deps": [], "source": "gamebanana",
+                 "updated": int(meta.get("_tsDateUpdated") or 0),
+                 "on": switch_on or bool(have.get("on")), "added": int(time.time())}
+    unpacked(rec, data[mid], cfg)
+    write_mod_list(rec, data, cfg)
+    log(f"{data[mid]['name']} is added and switched on." if switch_on else
+        f"{data[mid]['name']} is up to date.")
+    return data
 
 
 def store_listing(community, refresh=False):
@@ -1709,12 +1894,16 @@ def unpacked(rec, mod, cfg=None):
     if _sha256(zpath) != mod.get("sha256"):
         raise OSError(f"{mod['name']}: the file on the NAS changed since it was added; "
                       "add the mod again")
+    os.makedirs(local_mods_dir(rec), exist_ok=True)
     work = tempfile.mkdtemp(prefix=f".{mod['id']}-", dir=local_mods_dir(rec))
     try:
-        _safe_unzip(zpath, work)
+        if mod.get("source") == "gamebanana":
+            unpack_mod(zpath, work)
+        else:
+            _safe_unzip(zpath, work)
         with open(os.path.join(work, ".cachy-console-version"), "w") as fh:
             fh.write(f"{mod.get('version')} {mod.get('sha256')}\n")
-    except (OSError, zipfile.BadZipFile) as e:
+    except (OSError, zipfile.BadZipFile, subprocess.CalledProcessError) as e:
         shutil.rmtree(work, ignore_errors=True)
         raise OSError(f"{mod['name']} could not be unpacked ({e})") from e
     shutil.rmtree(dest, ignore_errors=True)
@@ -1796,13 +1985,20 @@ def add_mod(rec, mod_id, log=say, cfg=None, switch_on=True):
 def mod_updates(rec, cfg=None, refresh=False):
     """{mod id: newer version} for the Thunderstore mods added to this port."""
     community = thunderstore_community(rec)
+    gb = gamebanana_game(rec)
     data = mod_list(rec, cfg)
-    if not community or not any(m.get("source") == "thunderstore" for m in data.values()):
-        return {}
-    listing = {m["id"]: m for m in store_listing(community, refresh=refresh)}
-    return {mid: listing[mid]["version"] for mid, m in data.items()
-            if m.get("source") == "thunderstore" and mid in listing
-            and listing[mid]["version"] != m.get("version")}
+    out = {}
+    if community and any(m.get("source") == "thunderstore" for m in data.values()):
+        listing = {m["id"]: m for m in store_listing(community, refresh=refresh)}
+        out.update({mid: listing[mid]["version"] for mid, m in data.items()
+                    if m.get("source") == "thunderstore" and mid in listing
+                    and listing[mid]["version"] != m.get("version")})
+    if gb and any(m.get("source") == "gamebanana" for m in data.values()):
+        listing = {m["id"]: m for m in gb_listing(gb, refresh=refresh)}
+        out.update({mid: listing[mid]["version"] or "newer" for mid, m in data.items()
+                    if m.get("source") == "gamebanana" and mid in listing
+                    and listing[mid]["updated"] > m.get("updated", 0)})
+    return out
 
 
 def update_mods(rec, log=say, cfg=None):
@@ -1810,8 +2006,19 @@ def update_mods(rec, log=say, cfg=None):
     which are on stays as it was. Returns how many were updated."""
     cfg = cfg or config()
     news = mod_updates(rec, cfg, refresh=True)
+    data = mod_list(rec, cfg)
     for mid in sorted(news):
-        add_mod(rec, mid, log, cfg, switch_on=False)
+        if data.get(mid, {}).get("source") != "gamebanana":
+            add_mod(rec, mid, log, cfg, switch_on=False)
+            continue
+        old = os.path.splitext(data[mid].get("file", ""))[0].lower()
+        files = mod_files(data[mid]["gb"])
+        if not files:
+            continue
+        # The file like the one added before, when the mod offers several.
+        pick = max(files, key=lambda f: (len(os.path.commonprefix(
+            [old, os.path.splitext(f["file"])[0].lower()])), f["added"]))
+        add_gb_mod(rec, data[mid]["gb"], pick["id"], log, cfg, switch_on=False)
     return len(news)
 
 
@@ -1831,7 +2038,8 @@ def mods_store(cfg=None):
         rows.append({"slug": slug, "name": rec.get("name"), "project": rec.get("project"),
                      "console": rec.get("console"), "games": rec.get("games") or [],
                      "added": len(data), "on": len(mods_needed(data)),
-                     "updates": len(news), "store": bool(thunderstore_community(rec)),
+                     "updates": len(news), "store": bool(store_names(rec)),
+                     "stores": store_names(rec),
                      "sources": [p for p, _u in sources],
                      "play_with": bool(rec.get("play_mods"))})
     return rows
@@ -1924,11 +2132,12 @@ def mods_summary(rec, cfg=None):
     for mid, m in sorted(data.items(), key=lambda x: x[1].get("name", "").lower()):
         by = sorted(data[o]["name"] for o in needed if mid in (data[o].get("deps") or [])
                     and o != mid)
-        rows.append({**m, "needed": mid in needed, "needed_by": by,
+        rows.append({**m, "version": m.get("shown_version", m.get("version", "")),
+                     "needed": mid in needed, "needed_by": by,
                      "newer": updates.get(mid, "")})
     path, sources = mods_of(rec)
     return {"mods": rows, "on": len(needed), "folder": path,
-            "store": bool(thunderstore_community(rec)),
+            "store": bool(store_names(rec)), "stores": store_names(rec),
             "sources": [p for p, _u in sources], "play_with": bool(rec.get("play_mods"))
             and bool(needed), "nas": mods_nas_dir(rec, cfg), "updates": updates}
 
@@ -2014,7 +2223,7 @@ def place_mods(rec, cfg=None, log=say):
         folder_mod = os.path.isfile(os.path.join(src, "mod.toml")) or \
             any(os.sep in r for r in files if not r.startswith(MOD_META))
         for rel in files:
-            if not folder_mod and rel in MOD_META:
+            if not folder_mod and (rel in MOD_META or rel.lower().endswith(DOC_EXT)):
                 continue
             dest = os.path.join(safe_mod_name(mid), rel) if folder_mod else rel
             plan.append((os.path.join(src, rel), dest))
@@ -2323,22 +2532,44 @@ def main(argv):
             return 0
         if cmd == "mods-find" and pos:
             rec = installed(pos[0])
-            community = thunderstore_community(rec)
-            if not community:
-                raise OSError("this port's mods aren't on Thunderstore")
-            items = store_listing(community, refresh="--refresh" in args)
+            community, gb = thunderstore_community(rec), gamebanana_game(rec)
+            if not community and not gb:
+                raise OSError("this port's mods aren't on Thunderstore or GameBanana")
+            items, errors = [], []
+            for ok, listing in ((community, lambda: store_listing(
+                    community, refresh="--refresh" in args)),
+                    (gb, lambda: gb_listing(gb, refresh="--refresh" in args))):
+                if ok:
+                    try:
+                        items += listing()
+                    except OSError as e:
+                        errors.append(str(e))
+            if errors and not items:
+                raise OSError(errors[0])
             have = mod_list(rec)
             rows = [{**m, "added": m["id"] in have} for m in items]
             if as_json:
                 print(json.dumps(rows))
             else:
                 for m in rows[:50]:
-                    say(f"{m['id']:50} {m['downloads']:>8}  {m['size'] >> 20:>5} MB"
-                        + ("  added" if m["added"] else ""))
+                    say(f"{m['id']:50} {m.get('downloads', 0):>8}  "
+                        f"{m.get('size', 0) >> 20:>5} MB" + ("  added" if m["added"] else ""))
+            return 0
+        if cmd == "mods-files" and len(pos) > 1:
+            rows = mod_files(pos[1].removeprefix("gb-")) if pos[1].startswith("gb-") else []
+            if as_json:
+                print(json.dumps(rows))
+            else:
+                for f in rows:
+                    say(f"{f['id']:>9}  {f['file']}  {f['size'] >> 20} MB")
             return 0
         if cmd == "mods-add" and len(pos) > 1:
             with lock():
-                add_mod(installed(pos[0]), pos[1])
+                if pos[1].startswith("gb-"):
+                    add_gb_mod(installed(pos[0]), pos[1].removeprefix("gb-"),
+                               pos[2] if len(pos) > 2 else None)
+                else:
+                    add_mod(installed(pos[0]), pos[1])
             return 0
         if cmd in ("mods-on", "mods-off", "mods-remove") and len(pos) > 1:
             with lock():

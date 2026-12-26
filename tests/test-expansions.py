@@ -403,6 +403,7 @@ SAVE_PROGRAM = (b"#!/bin/sh\nmkdir -p \"$XDG_DATA_HOME/SaveKart\" saves\n"
 def real(*args):
     """The expansion with the real Game Library, in the throwaway home."""
     return run([DECOMPS, *args], CACHY_DECOMPS_API=URL, CACHY_THUNDERSTORE=URL,
+               CACHY_GAMEBANANA=URL,
                CACHY_GAMES_TOOL=os.path.join(REPO, "bin", "cachy-console-games"),
                CACHY_EMULATOR_PATH="", CACHY_FLATPAK_APPS="", CACHY_DECOMPS_TOOL="")
 
@@ -554,7 +555,8 @@ def test_port_mods():
                                                   "download_url": "", "file_size": 1}]}]
     kart = port("mod-kart", "Fake Kart", hashlib.sha1(ROM).hexdigest(), "ModKart")
     kart["launcher"]["mods"] = {"path": "mods", "sources": [
-        {"provider": "thunderstore", "sourceUrl": "https://thunderstore.io/c/mod-kart/"}]}
+        {"provider": "thunderstore", "sourceUrl": "https://thunderstore.io/c/mod-kart/"},
+        {"provider": "gamebanana", "sourceUrl": "https://gamebanana.com/games/555"}]}
     items = ROUTES["/apps"]["items"]
     ROUTES["/apps"] = {"items": [*items, kart], "isDone": True, "nextCursor": None}
     release("mod-kart", "v1", MOD_PROGRAM)
@@ -694,6 +696,76 @@ def test_port_mods():
           "Every mod is up to date.")
 
 
+def test_port_gamebanana():
+    print("mods for a port from GameBanana too: checked, unwrapped, updated")
+    folder = os.path.join(ROOT, "data", "cachy-console", "ports", "ModKart")
+    seen = os.path.join(ROOT, "data", "modkart-seen.txt")
+    nas_mod_dir = os.path.join(GAMES, "Mods", "n64", "ModKart")
+    v1 = mod_zip({"Retro Karts/retro.nrm": "RETRO1", "Retro Karts/readme.txt": "hi"})
+    hd1 = mod_zip({"Retro Karts HD/retro.nrm": "HD1"})
+    notes = mod_zip({"readme.txt": "only words"})
+    files = {1: ("retro-v1.zip", v1), 2: ("retro-hd-v1.zip", hd1), 9: ("notes.zip", notes)}
+    when = {"updated": 100}
+
+    def file_rec(fid):
+        name, data = files[fid]
+        ROUTES[f"/dl/{fid}"] = data
+        return {"_idRow": fid, "_sFile": name, "_nFilesize": len(data),
+                "_sDownloadUrl": f"{URL}/dl/{fid}", "_tsDateAdded": fid,
+                "_sMd5Checksum": hashlib.md5(data).hexdigest(), "_sAvResult": "clean"}
+    ROUTES["/apiv11/Mod/Index"] = lambda: {"_aMetadata": {"_bIsComplete": True}, "_aRecords": [
+        {"_idRow": 901, "_sName": "Retro Karts", "_bHasFiles": True, "_sVersion": "1.0",
+         "_tsDateUpdated": when["updated"], "_aSubmitter": {"_sName": "Bo"},
+         "_aRootCategory": {"_sName": "Skins"}},
+        {"_idRow": 902, "_sName": "Notes Only", "_bHasFiles": True, "_tsDateUpdated": 1},
+        {"_idRow": 903, "_sName": "Rated", "_bHasFiles": True, "_bHasContentRatings": True}]}
+    ROUTES["/apiv11/Mod/901"] = lambda: {
+        "_sName": "Retro Karts", "_sVersion": "1.0", "_tsDateUpdated": when["updated"],
+        "_aSubmitter": {"_sName": "Bo"},
+        "_aFiles": [file_rec(f) for f in sorted(files) if f != 9 and f in when.get(
+            "files", (1, 2))]}
+    ROUTES["/apiv11/Mod/902"] = lambda: {"_sName": "Notes Only", "_aFiles": [file_rec(9)]}
+
+    found = json.loads(real("mods-find", "mod-kart", "--refresh", "--json").stdout or "[]")
+    check("Thunderstore's and GameBanana's mods together, none with content ratings",
+          sorted(m["id"] for m in found), ["Ann-Lib", "Ann-Speed", "gb-901", "gb-902"])
+    rows = json.loads(real("mods-files", "mod-kart", "gb-901", "--json").stdout or "[]")
+    check("a mod with several files lists them", [f["file"] for f in rows],
+          ["retro-hd-v1.zip", "retro-v1.zip"])
+    r = real("mods-add", "mod-kart", "gb-901", "1")
+    check("the file picked is added", r.returncode, 0)
+    if r.returncode:
+        print(r.stdout, r.stderr)
+    check("kept on the NAS", os.path.isfile(os.path.join(nas_mod_dir, "gb-901", "retro-v1.zip")),
+          True)
+    r = real("mods-add", "mod-kart", "gb-902")
+    check("one with nothing but notes is refused, nothing kept",
+          (r.returncode != 0, os.path.exists(os.path.join(nas_mod_dir, "gb-902",
+                                                          "notes.zip"))), (True, False))
+    real("mods-off", "mod-kart", "Ann-Speed")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    check("played with it: its wrapper folder taken away, as the port loads mods",
+          open(seen).read(), "retro.nrm ")
+    check("the mods folder is empty again", sorted(os.listdir(os.path.join(folder, "mods"))),
+          [])
+    when.update(updated=200, files=(3, 4))
+    files[3] = ("retro-v2.zip", mod_zip({"Retro Karts/retro.nrm": "RETRO2"}))
+    files[4] = ("retro-hd-v2.zip", mod_zip({"Retro Karts HD/retro.nrm": "HD2"}))
+    store = json.loads(real("mods-store", "--json").stdout or "[]")
+    real("mods-find", "mod-kart", "--refresh")
+    store = json.loads(real("mods-store", "--json").stdout or "[]")
+    row = next((x for x in store if x["slug"] == "mod-kart"), {})
+    check("an update on GameBanana is found", (row.get("updates"), row.get("stores")),
+          (1, ["Thunderstore", "GameBanana"]))
+    real("mods-update", "mod-kart")
+    real("play", "mod-kart", "--player", "Alex", "--mods")
+    local = os.path.join(ROOT, "data", "cachy-console", "mods", "mod-kart", "gb-901",
+                         "retro.nrm")
+    check("updated to the new version of the same file (not the HD one), still on",
+          (open(local).read() if os.path.isfile(local) else None,
+           os.listdir(os.path.join(nas_mod_dir, "gb-901"))), ("RETRO2", ["retro-v2.zip"]))
+
+
 def run_port(folder):
     subprocess.run(["sh", os.path.join(folder, "game")], cwd=folder, check=True,
                    env={**os.environ, "HOME": ROOT, "XDG_DATA_HOME": os.path.join(ROOT, "data")},
@@ -745,7 +817,8 @@ def games_hooks(what, between=None):
 
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
-             test_builds_and_unpacking, test_port_saves, test_port_mods):
+             test_builds_and_unpacking, test_port_saves, test_port_mods,
+             test_port_gamebanana):
     try:
         test()
     except Exception as exc:  # noqa: BLE001
