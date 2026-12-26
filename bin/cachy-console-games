@@ -9397,10 +9397,40 @@ def gamepad_nodes(sys_input="/sys/class/input", dev_root="/dev/input"):
     return nodes
 
 
+HOLD_DELAY, HOLD_EVERY, HOLD_FAST = 0.40, 0.11, 0.055   # a held direction repeats
+DIRECTIONS = ("up", "down", "left", "right")
+
+
+class HeldDirection:
+    """A direction kept held (D-pad or stick) repeats, faster after a while,
+    so a long list can be scrolled through without a press per row."""
+
+    def __init__(self):
+        self.name, self.next, self.since = None, 0.0, 0.0
+
+    def press(self, name, now):
+        if name in DIRECTIONS:
+            self.name, self.next, self.since = name, now + HOLD_DELAY, now
+
+    def release(self, names):
+        if self.name in names:
+            self.name = None
+
+    def wait(self, now, longest=0.2):
+        return longest if self.name is None else max(0.0, min(longest, self.next - now))
+
+    def due(self, now):
+        """The direction to repeat now, or None."""
+        if self.name is None or now < self.next:
+            return None
+        self.next = now + (HOLD_FAST if now - self.since > 1.5 else HOLD_EVERY)
+        return self.name
+
+
 def gamepad_actions(nodes, emit, stop, source=None):
     """Turn presses on any controller into "a", "b", "y", "up", "down"...
     The same press often arrives twice (the pad itself and Steam's virtual
-    one), so a repeat within 150 ms is dropped."""
+    one), so a repeat within 150 ms is dropped. A direction held repeats."""
     import fcntl
     import select
     import struct
@@ -9424,6 +9454,7 @@ def gamepad_actions(nodes, emit, stop, source=None):
                 pass
     last = {"name": None, "at": 0.0}
     stick = {}
+    held = HeldDirection()
 
     def fire(name, fd=None):
         now = time.monotonic()
@@ -9432,11 +9463,12 @@ def gamepad_actions(nodes, emit, stop, source=None):
         if name == last["name"] and now - last["at"] < 0.15:
             return
         last.update(name=name, at=now)
+        held.press(name, now)
         emit(name)
 
     try:
         while not stop.is_set() and fds:
-            ready, _, _ = select.select(list(fds), [], [], 0.2)
+            ready, _, _ = select.select(list(fds), [], [], held.wait(time.monotonic()))
             for fd in ready:
                 try:
                     data = os.read(fd, size * 32)
@@ -9450,10 +9482,18 @@ def gamepad_actions(nodes, emit, stop, source=None):
                     _, _, etype, code, value = struct.unpack(fmt, data[i:i + size])
                     if etype == EV_KEY and value == 1 and code in BUTTONS:
                         fire(BUTTONS[code], fd)
-                    elif etype == EV_ABS and code == ABS_HAT0Y and value:
-                        fire("up" if value < 0 else "down")
-                    elif etype == EV_ABS and code == ABS_HAT0X and value:
-                        fire("left" if value < 0 else "right")
+                    elif etype == EV_KEY and value == 0 and code in BUTTONS:
+                        held.release((BUTTONS[code],))
+                    elif etype == EV_ABS and code == ABS_HAT0Y:
+                        if value:
+                            fire("up" if value < 0 else "down")
+                        else:
+                            held.release(("up", "down"))
+                    elif etype == EV_ABS and code == ABS_HAT0X:
+                        if value:
+                            fire("left" if value < 0 else "right")
+                        else:
+                            held.release(("left", "right"))
                     elif etype == EV_ABS and (fd, code) in centre:
                         mid, half = centre[fd, code]
                         pos = (value - mid) / half
@@ -9462,6 +9502,11 @@ def gamepad_actions(nodes, emit, stop, source=None):
                         if now and now != was:
                             fire(STICK[code][0] if now < 0 else STICK[code][1])
                         stick[fd, code] = now if abs(pos) > 0.3 else 0
+                        if abs(pos) <= 0.3:
+                            held.release(STICK[code])
+            again = held.due(time.monotonic())
+            if again:
+                emit(again)
     finally:
         for fd in fds:
             os.close(fd)
@@ -12190,9 +12235,26 @@ def ui_classes():
             self.box = None
             self.win.fullscreen()
             self.press = {"at": 0.0, "nodes": set()}
+            self.moves_waiting = 0
+            self.pending_mods = {}                 # game id -> mods added once it's here
             threading.Thread(target=gamepad_actions,
-                             args=(gamepad_nodes(), lambda a: GLib.idle_add(self.on_action, a),
+                             args=(gamepad_nodes(), self.queue_action,
                                    self.stop, self.note_press), daemon=True).start()
+
+        def queue_action(self, a):
+            """From the controller thread. A direction waits for the one before
+            it to be drawn, so holding it never runs past where it's let go."""
+            if a in DIRECTIONS:
+                if self.moves_waiting:
+                    return
+                self.moves_waiting += 1
+
+            def run():
+                if a in DIRECTIONS:
+                    self.moves_waiting = 0
+                self.on_action(a)
+                return False
+            GLib.idle_add(run)
 
         # -- pages
         def clear(self, wide=False):
@@ -14437,6 +14499,27 @@ def ui_classes():
                     nxt.grab_focus()
                     return
 
+        def list_jump(self, step):
+            """To the first row of the next (or this/previous) section: a long
+            card list crossed a heading at a time."""
+            if not self.list:
+                return
+            rows = self.list.get_children()
+            row = self.list.get_selected_row()
+            i = row.get_index() if row else 0
+            starts = [n for n, r in enumerate(rows) if r.get_selectable() and
+                      (n == 0 or not rows[n - 1].get_selectable())]
+            if not starts:
+                return
+            if step > 0:
+                target = next((n for n in starts if n > i), None)
+            else:
+                before = [n for n in starts if n < i]
+                target = before[-1] if before else None
+            if target is not None:
+                self.list.select_row(rows[target])
+                rows[target].grab_focus()
+
         def port_page(self, r, info=None, back_to=None):
             """A port: your game's cover, what the port is, the build it gets,
             your game file checked against what it needs, then Play / Install."""
@@ -14808,6 +14891,35 @@ def ui_classes():
             self.handlers.update(b=back, x=remove)
             self.finish_page()
 
+        def ask_game_first(self, game, m, add_mod, back):
+            """A mod for a game that isn't on this PC: the game downloads first
+            (asked), and the mod is added once it's here."""
+            size = f" ({human(game['size'])})" if game.get("size") else ""
+            self.page(f"Download {game['title']} first?",
+                      f"{m['name']} needs the game on this PC. Download {game['title']}"
+                      f"{size} from your NAS, and {m['name']} is added as soon as it's here. "
+                      "Your game itself never changes; playing without mods stays the same.",
+                      "Ⓐ choose    Ⓑ back")
+
+            def yes():
+                self.pending_mods.setdefault(game["id"], []).append((m["name"], add_mod))
+                self.install(game)
+            self.choices([("Download the game, then add the mod", None, yes),
+                          ("Not now", None, back)])
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def add_pending_mods(self, game):
+            """In the download thread, once the game is on this PC."""
+            notes = []
+            for name, add_mod in self.pending_mods.pop(game["id"], []):
+                try:
+                    ok, text = add_mod()
+                except Exception as exc:  # noqa: BLE001 -- said, never a crash
+                    ok, text = False, str(exc)
+                notes.append(f"{name} is on" if ok else f"{name} wasn't added: {text}")
+            return notes
+
         def mods_find(self, src, back, found=None):
             """The game's mods on Thunderstore or GameBanana, most popular first:
             Ⓐ adds one (and, for a mod with several files, asks which)."""
@@ -14834,7 +14946,11 @@ def ui_classes():
                              "It loads when you play with mods." if ok else text,
                              0 if ok else 1, back)
 
+            game = getattr(src, "game", None)
+
             def add(m, file_id=None):
+                if game is not None and not is_installed(game):
+                    return self.ask_game_first(game, m, lambda: src.add(m, file_id), again)
                 self.busy(m["name"], "Downloading it to your NAS…",
                           lambda: src.add(m, file_id), lambda res: added(m, *res))
 
@@ -14871,7 +14987,10 @@ def ui_classes():
                 self.handlers["b"] = again
                 self.finish_page()
 
-            for m in found[:200]:
+            if game is not None and not is_installed(game):
+                self.label(f"{game['title']} isn't on this PC yet: every mod is shown, and "
+                           "adding one downloads the game first.", "facts")
+            for m in found:
                 facts = "  ·  ".join(x for x in (
                     f"by {m['owner']}" if m.get("owner") else "", m.get("kind") or "",
                     f"{count_words(m['downloads'])} downloads" if m.get("downloads") else "",
@@ -15169,7 +15288,9 @@ def ui_classes():
             tool = decomps_tool()
             self.handlers.update(lb=lambda: self.switch(-1), rb=lambda: self.switch(1),
                                  b=self.quit, up=lambda: self.list_move(-1),
-                                 down=lambda: self.list_move(1))
+                                 down=lambda: self.list_move(1),
+                                 left=lambda: self.list_jump(-1),
+                                 right=lambda: self.list_jump(1))
             data = getattr(self, "mod_store", None)
             if data is None:
                 self.label("Looking at your games' mods…", "facts")
@@ -15287,7 +15408,7 @@ def ui_classes():
                                    lambda r=r: self.port_page(r, back_to=self.mods_back),
                                    "dolphin")
                 self.card_end("dolphin")
-            self.label("Ⓐ open    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
+            self.label("Ⓐ open    ◀ ▶ jump a section    Ⓛ Ⓡ switch list    Ⓑ close", "hint")
             self.win.show_all()
             first = next((x for x in self.list.get_children() if x.get_selectable()), None)
             if first:
@@ -16102,6 +16223,7 @@ def ui_classes():
                     GLib.idle_add(self.ask_room, item)
                     room.wait()
                     if item["cancel"].is_set():
+                        self.pending_mods.pop(game["id"], None)
                         continue
 
                 def progress(done, total, item=item):
@@ -16114,15 +16236,17 @@ def ui_classes():
                     state["last_player"] = item["player"]
                     save_state(state)
                     live_add_tile(game, self.games)
+                    item["mod_notes"] = self.add_pending_mods(game)
                 except Cancelled:
-                    pass
+                    self.pending_mods.pop(game["id"], None)   # no game: no mod
                 except OSError as exc:
+                    self.pending_mods.pop(game["id"], None)
                     item["error"] = str(exc)
                     GLib.idle_add(lambda e=str(exc), t=game["title"]: self.flow is not None and
                                   self.status_label is not None and
                                   self.status_label.set_text(f"{t} could not be copied: {e}")
                                   and False)
-                GLib.idle_add(self.download_done, game)
+                GLib.idle_add(self.download_done, game, item.get("mod_notes"))
 
         def enqueue_after_room(self, game, session, then):
             item = {"game": game, "session": session, "cancel": threading.Event(),
@@ -16136,9 +16260,12 @@ def ui_classes():
             threading.Thread(target=wait, daemon=True).start()
             self.ask_room(item)
 
-        def download_done(self, game):
+        def download_done(self, game, mod_notes=None):
             if is_installed(game):
-                self.ready_note = f"{game['title']} is ready to play"
+                self.ready_note = f"{game['title']} is ready to play" + "".join(
+                    f"  ·  {n}" for n in mod_notes or [])
+                if mod_notes:
+                    self.mod_store = None          # the Mods page reads it again
             if self.flow is not None:
                 self.show_grid(keep=self.current_id())
             return False
@@ -16171,6 +16298,7 @@ def ui_classes():
             return bool(self.downloading or self.queue)
 
         def cancel_download(self, game):
+            self.pending_mods.pop(game["id"], None)    # no game: no mod
             with self.dl_lock:
                 for q in list(self.queue):
                     if q["game"]["id"] == game["id"]:

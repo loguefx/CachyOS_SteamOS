@@ -4015,6 +4015,40 @@ exit 0"""), 0o755)
         os.environ["FAKE_PLAY"] = ""
 
 
+AGAIN = object()
+
+
+def until(cond, limit=60):
+    """A screen-test step that waits (up to limit tries) until cond() holds."""
+    tries = [0]
+
+    def step():
+        tries[0] += 1
+        return None if cond() or tries[0] >= limit else AGAIN
+    return step
+
+
+def run_steps(GLib, st, steps, seen, guard_ms=60000):
+    """Each step in turn, 150 ms apart; a step returning AGAIN is tried again."""
+    loop = GLib.MainLoop()
+    steps.append(lambda: loop.quit())
+
+    def step():
+        try:
+            if steps[0]() is not AGAIN:
+                steps.pop(0)
+        except Exception as exc:  # noqa: BLE001
+            seen.setdefault("errors", []).append(repr(exc))
+            steps.pop(0)
+        return bool(steps)
+    GLib.idle_add(lambda: (st.win.show_all(), GLib.timeout_add(150, step)) and False)
+    guard = GLib.timeout_add(guard_ms, loop.quit)
+    loop.run()
+    if not steps:
+        GLib.source_remove(guard)
+    return not steps
+
+
 def test_game_mods_screens():
     print("mods on the TV, with the controller: the game's page, Mods, Find, files")
     if not broadway():
@@ -4079,33 +4113,23 @@ def test_game_mods_screens():
         return " ".join(texts(st.win))
     back = lambda: seen.setdefault("back", 0)  # noqa: E731
     a, down = (lambda: st.on_action("a")), (lambda: st.on_action("down"))
-    wait = lambda: None  # noqa: E731
-    steps = [lambda: st.open_game(hb), lambda: seen.update(game=rows()),
-             lambda: st.mods_page(src, back), lambda: seen.update(mods=rows(),
-                                                                  mtext=all_text()),
-             down, a, wait, wait, lambda: seen.update(after_toggle=list(toggled)),
-             lambda: st.mods_find(src, back, found), lambda: seen.update(find=rows()),
-             a, wait, wait, lambda: seen.update(files=rows(), ftext=all_text()),
-             a, wait, wait, lambda: seen.update(add1=list(added)),
-             lambda: st.mods_find(src, back, found), down, a, wait, wait,
-             lambda: seen.update(big=rows(), btext=all_text()), a, wait, wait,
-             lambda: seen.update(add2=list(added)),
-             lambda: st.mods_find(src, back, found), down, down, a, wait, wait,
-             lambda: seen.update(add3=list(added)), lambda: loop.quit()]
+    shows = lambda text: until(lambda: text in rows())  # noqa: E731
+    steps = [lambda: st.open_game(hb), shows("Mods"), lambda: seen.update(game=rows()),
+             lambda: st.mods_page(src, back), shows("Find mods"),
+             lambda: seen.update(mods=rows(), mtext=all_text()),
+             down, a, until(lambda: toggled), shows("Find mods"),
+             lambda: seen.update(after_toggle=list(toggled)),
+             lambda: st.mods_find(src, back, found), shows("Two Files"),
+             lambda: seen.update(find=rows()),
+             a, shows("kart-a.zip"), lambda: seen.update(files=rows(), ftext=all_text()),
+             a, until(lambda: len(added) >= 1), lambda: seen.update(add1=list(added)),
+             lambda: st.mods_find(src, back, found), shows("Huge"), down, a,
+             shows("Download it"), lambda: seen.update(big=rows(), btext=all_text()), a,
+             until(lambda: len(added) >= 2), lambda: seen.update(add2=list(added)),
+             lambda: st.mods_find(src, back, found), shows("One File"), down, down, a,
+             until(lambda: len(added) >= 3), lambda: seen.update(add3=list(added))]
     # Its own loop: a quit left over from an earlier screen test can't end it.
-    loop = GLib.MainLoop()
-
-    def step():
-        try:
-            steps.pop(0)()
-        except Exception as exc:  # noqa: BLE001
-            seen.setdefault("errors", []).append(repr(exc))
-        return bool(steps)
-    GLib.idle_add(lambda: (st.win.show_all(), GLib.timeout_add(250, step)) and False)
-    guard = GLib.timeout_add(40000, loop.quit)
-    loop.run()
-    if not steps:
-        GLib.source_remove(guard)
+    run_steps(GLib, st, steps, seen)
     st.win.destroy()
     check("the game's page: both ways to play, and Mods",
           [r for r in seen.get("game", []) if "mods" in r.lower()][:3],
@@ -4125,6 +4149,115 @@ def test_game_mods_screens():
     check("and is added once you say so", seen.get("add2", [])[-1:], [("gb-2", 21)])
     check("a mod with one small file is added straight away", seen.get("add3", [])[-1:],
           [("gb-3", 31)])
+    check("nothing went wrong on the screens", seen.get("errors"), None)
+
+
+def test_mods_need_the_game():
+    print("mods for a game not on this PC: every mod shown, the game downloaded first")
+    held = g.HeldDirection()
+    held.press("down", 10.0)
+    got = [held.due(t) for t in (10.2, 10.41, 10.45, 10.53, 11.6, 11.66)]
+    check("a held direction repeats after a moment, then faster",
+          got, [None, "down", None, "down", "down", "down"])
+    held.release(("up", "down"))
+    check("and stops when let go", (held.due(20.0), held.wait(20.0)), (None, 0.2))
+    held.press("a", 30.0)
+    check("buttons never repeat", held.due(31.0), None)
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+        return
+    GLib, Gdk, Gtk, _ = g._gtk()
+    _, Store, _ = g.ui_classes()
+    write(os.path.join(NAS, "Nintendo", "SNES", "Mod Wanted (USA).sfc"), "rom-mw\n")
+    quiet(g.cmd_scan, None)
+    hb = snes("Mod Wanted")
+    added, installs = [], []
+
+    class Src:
+        store, has_files, order, title = "GameBanana", True, "Most popular first.", "Mod Wanted"
+        game = hb
+
+        def files(self, m):
+            return [{"id": 31, "file": "one.zip", "size": 10}]
+
+        def add(self, m, file_id=None):
+            added.append((m["id"], file_id))
+            return True, "It loads when you play with mods."
+    found = [{"id": f"gb-{n}", "gb": n, "name": f"Mod {n}", "owner": "Ann"} for n in range(250)]
+    st = Store()
+    st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+    st.install = lambda game: installs.append(game["id"])
+    seen = {}
+
+    def texts(w):
+        out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+        if isinstance(w, Gtk.Container):
+            for c in w.get_children():
+                out += texts(c)
+        return out
+
+    def rows():
+        return [(texts(x) or [""])[0] for x in st.list.get_children()] if st.list else []
+    back = lambda: seen.setdefault("back", 0)  # noqa: E731
+    a, down = (lambda: st.on_action("a")), (lambda: st.on_action("down"))
+
+    def jumps():
+        st.clear(wide=True)
+        st.card_list()
+        st.card_header("H", [], "eden")
+        for sec in ("One", "Two"):
+            st.card_section(sec, "2 games", "eden")
+            for n in (1, 2):
+                st.card_tile(f"{sec} {n}", "", "Get mods", "own", lambda: None, "eden")
+        st.card_end("eden")
+        st.win.show_all()
+        first = next(r for r in st.list.get_children() if r.get_selectable())
+        st.list.select_row(first)
+        sel = lambda: (texts(st.list.get_selected_row()) or [""])[0]  # noqa: E731
+        st.list_jump(1)
+        seen["j1"] = sel()
+        st.list_jump(1)
+        seen["j2"] = sel()
+        st.list_move(1)
+        st.list_jump(-1)
+        seen["j3"] = sel()
+        st.list_jump(-1)
+        seen["j4"] = sel()
+    shows = lambda text: until(lambda: text in rows())  # noqa: E731
+    steps = [lambda: st.mods_find(Src(), back, found), shows("Mod 0"),
+             lambda: seen.update(find=rows(), ftext=" ".join(texts(st.win))),
+             a, shows("Not now"), lambda: seen.update(ask=rows(),
+                                                      atext=" ".join(texts(st.win))),
+             down, a, shows("Mod 0"),
+             lambda: seen.update(not_now=(rows()[:2], dict(st.pending_mods))),
+             lambda: st.mods_find(Src(), back, found), shows("Mod 0"), a, shows("Not now"), a,
+             until(lambda: installs),
+             lambda: seen.update(installs=list(installs), pending=list(st.pending_mods),
+                                 added_before=list(added)),
+             lambda: seen.update(notes=st.add_pending_mods(hb), added=list(added),
+                                 left=dict(st.pending_mods)),
+             lambda: st.download_done(hb, ["Mod 0 is on"]), jumps]
+    run_steps(GLib, st, steps, seen)
+    st.win.destroy()
+    check("the game isn't on this PC", g.is_installed(hb), False)
+    check("every mod is listed (not just the first 200)", len(seen.get("find", [])), 250 + 2)
+    check("and the page says adding one downloads the game first",
+          "adding one downloads the game first" in seen.get("ftext", ""), True)
+    check("adding asks first", seen.get("ask", [])[:2],
+          ["Download the game, then add the mod", "Not now"])
+    check("naming the game and the mod", ("Mod Wanted" in seen.get("atext", ""),
+                                          "Mod 0" in seen.get("atext", "")), (True, True))
+    check("Not now: back to the mods, nothing waiting", seen.get("not_now"),
+          (["GameBanana", "Mod 0"], {}))
+    check("yes: the game's download starts, the mod waits for it",
+          (seen.get("installs"), seen.get("pending"), seen.get("added_before")),
+          ([hb["id"]], [hb["id"]], []))
+    check("once the game is here the mod is added, and said",
+          (seen.get("added"), seen.get("notes"), seen.get("left")),
+          ([("gb-0", 31)], ["Mod 0 is on"], {}))
+    check("◀ ▶ jump a section at a time", (seen.get("j1"), seen.get("j2"), seen.get("j3"),
+                                           seen.get("j4")),
+          ("Two 1", "Two 1", "Two 1", "One 1"))
     check("nothing went wrong on the screens", seen.get("errors"), None)
 
 
@@ -5239,7 +5372,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:
