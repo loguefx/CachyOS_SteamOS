@@ -381,7 +381,16 @@ The Game Library's sidebar is split into **Games**, **Online** and
 puts the cursor on the sidebar (↑ ↓ to pick, ▶ or Ⓐ back into the page).
 Holding a direction scrolls. Online lists every open public lobby, grouped by
 emulator (Dolphin NetPlay, Eden rooms, PC ports with online play) and then by
-game, yours first: join one with Ⓐ, or host your own. Lobbies for games you
+game, yours first: join one with Ⓐ, or host your own. **Create a lobby** at the
+top lists every game of yours that plays online (GameCube and Wii through
+Dolphin NetPlay, Switch through Eden rooms, PC ports with online play); pick
+one to host it, and a game only on your NAS downloads first. Not every game
+plays well online (a NetPlay game can drift apart; a Switch game needs local
+wireless play), so after an online game the Library asks **How did it go?**:
+**It worked** or **Had problems** is kept per game in the NAS library
+(`.cachy-console-online.json`), so every PC knows. Create a lobby lists the
+games that worked first (✓), then the ones not tried yet, and the ones that
+had problems last (still there to try). Lobbies for games you
 don't have are there to look through but can't be joined; joining a game that
 is only on your NAS asks to download it first. Dolphin never lets anyone join
 while the host's game is running: a lobby opens again when the host goes back

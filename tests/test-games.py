@@ -4513,6 +4513,78 @@ def test_screenshots():
     check("no screen errors", seen.get("errors"), None)
 
 
+def test_create_lobby():
+    print("Create a lobby: every game that plays online, the ones that worked first")
+    real_path = g.online_marks_path
+    marks_file = os.path.join(HOME, "marks", "online.json")
+    g.online_marks_path = lambda cfg=None: marks_file
+    try:
+        check("nothing asked yet: no mark", g.online_mark("gc-a"), {})
+        g.mark_online("gc-a", "worked", "dolphin")
+        g.mark_online("gc-b", "problems", "dolphin")
+        g.mark_online("gc-b", "worked", "dolphin")
+        g.mark_online("gc-c", "problems", "dolphin")
+        g.mark_online("gc-x", "maybe")
+        m = g.online_mark("gc-b")
+        check("counted, the latest kept", (m["worked"], m["problems"], m["last"]),
+              (1, 1, "worked"))
+        check("only worked or problems are kept", "gc-x" in g.online_marks(), False)
+        check("said in words", (g.online_mark_text(m)[:16],
+                                g.online_mark_text(g.online_mark("gc-c"))[:12]),
+              ("✓ Worked online ", "Had problems"))
+        games = [{"id": i, "title": t, "system": sy, "stem": t, "rel": f"{sy}/{t}.iso",
+                  "size": 1 << 20} for i, t, sy in (
+            ("gc-c", "Crash", "gc"), ("gc-z", "Zelda", "gc"), ("gc-a", "Animal", "wii"),
+            ("gc-b", "Bomber", "gc"), ("sw-1", "Kart", "switch"), ("sn-1", "Snes", "snes"))]
+        got = g.lobby_games(games, set(), g.online_marks())
+        check("Dolphin's games (worked, not tried, problems), then Switch; others left out",
+              [(e, [x["id"] for x, _m in rows]) for e, _t, rows in got],
+              [("dolphin", ["gc-a", "gc-b", "gc-z", "gc-c"]), ("eden", ["sw-1"])])
+        check("in each, the games on this PC first",
+              [x["id"] for x, _m in g.lobby_games(games, {"gc-z"}, {})[0][2]],
+              ["gc-z", "gc-a", "gc-b", "gc-c"])
+        if not broadway():
+            print("  (skipped: no broadwayd)")
+            return
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        st.games = games
+        hosted = []
+        st.play_online = lambda game: hosted.append(game["id"])
+        st.eden_online = lambda game: hosted.append(game["id"])
+        st.need_game = lambda game, then, back: then()
+        seen = {}
+
+        def texts(w):
+            out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    out += texts(c)
+            return out
+        steps = [st.create_lobby, until(lambda: st.list is not None),
+                 lambda: seen.update(rows=[" | ".join(texts(r)) for r in st.list.get_children()
+                                           if r.get_selectable()]),
+                 lambda: st.on_action("a"), until(lambda: hosted),
+                 lambda: st.ask_how_online(games[2], "dolphin", lambda: hosted.append("then")),
+                 until(lambda: "It worked" in " ".join(texts(st.win))),
+                 lambda: st.on_action("down"), lambda: st.on_action("a"),
+                 until(lambda: "then" in hosted)]
+        run_steps(GLib, st, steps, seen)
+        st.win.destroy()
+        rows = seen.get("rows", [])
+        check("worked first, tagged ✓ Host; problems last, Try it",
+              (rows[0].split(" | ")[0], rows[0].endswith("✓ Host"),
+               rows[3].split(" | ")[0], rows[3].endswith("Try it")) if len(rows) > 3 else rows,
+              ("Animal", True, "Crash", True))
+        check("Ⓐ hosts it", hosted[0], "gc-a")
+        check("\"Had problems\" is remembered", g.online_mark("gc-a")["problems"], 1)
+        check("no screen errors", seen.get("errors"), None)
+    finally:
+        g.online_marks_path = real_path
+
+
 def test_online_screen():
     print("Online on the TV: every lobby to scroll through, yours first")
     if not broadway():
@@ -4561,7 +4633,8 @@ def test_online_screen():
     shows = lambda text: until(lambda: any(text in r for r in rows()))  # noqa: E731
     steps = [open_tab, shows("Other Game 29"), lambda: seen.update(tab=rows()),
              lambda: seen.update(count=len(st.online_count())),
-             a, shows("Download it, then join"), lambda: seen.update(ask=rows()),
+             lambda: seen.update(first=" | ".join(texts(st.list.get_selected_row()))),
+             lambda: st.on_action("down"), a, shows("Download it, then join"), lambda: seen.update(ask=rows()),
              a, until(lambda: asked), open_tab, shows("Other Game 0"),
              lambda: [st.on_action("down") for _ in range(3)],
              lambda: seen.update(sel=" | ".join(texts(st.list.get_selected_row()))),
@@ -4590,6 +4663,7 @@ def test_online_screen():
           ("downloads the game first" in tab[kart_row] if kart_row < 99 else False,
            all(r.endswith("No game") for r in tab if r.startswith("Host "))), (True, True))
     check("the sidebar counts only lobbies you can join", seen.get("count"), 1)
+    check("Create a lobby comes first", seen.get("first", "").startswith("Create a lobby"), True)
     check("joining a game that's only on the NAS asks first", seen.get("ask", [])[:2],
           ["Download it, then join", "Not now"])
     check("then the usual who's playing", asked, [kart["id"]])
@@ -5716,7 +5790,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_quick_resume, test_screenshots, test_online_screen, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_quick_resume, test_screenshots, test_create_lobby, test_online_screen, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:

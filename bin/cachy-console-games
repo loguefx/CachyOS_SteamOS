@@ -10020,6 +10020,76 @@ def by_players(groups, kind):
 NOT_YOURS = "not in your Game Library"
 
 
+# ---- how online play went, per game --------------------------------------------------
+# Not every game plays well online (a Dolphin NetPlay game can drift apart, a
+# Switch game may have no local wireless play). Rather than guess, the Library
+# asks after each online game and remembers: on the NAS, so every PC knows.
+ONLINE_MARKS = ".cachy-console-online.json"
+
+
+def online_marks_path(cfg=None):
+    root = library_root(cfg)
+    if root and os.path.isdir(root):
+        return os.path.join(root, ONLINE_MARKS)
+    return os.path.join(STATE_DIR, "online-marks.json")
+
+
+def online_marks(cfg=None):
+    data = read_json(online_marks_path(cfg), {})
+    return data if isinstance(data, dict) else {}
+
+
+def online_mark(game_id, cfg=None):
+    """{"last": "worked"|"problems", "worked": n, "problems": n, "at"} or {}."""
+    m = online_marks(cfg).get(game_id)
+    return m if isinstance(m, dict) else {}
+
+
+def mark_online(game_id, how, emu="", cfg=None):
+    """how: "worked" or "problems". Counted, the latest kept as last."""
+    if how not in ("worked", "problems"):
+        return
+    path = online_marks_path(cfg)
+    data = read_json(path, {})
+    data = data if isinstance(data, dict) else {}
+    m = data.get(game_id) if isinstance(data.get(game_id), dict) else {}
+    m[how] = int(m.get(how) or 0) + 1
+    m.update(last=how, at=int(time.time()), emu=emu or m.get("emu", ""))
+    data[game_id] = m
+    write_json(path, data)
+
+
+def online_mark_text(m):
+    if not m:
+        return ""
+    when = time.strftime("%b %d", time.localtime(m.get("at") or 0)).replace(" 0", " ")
+    return (f"✓ Worked online ({when})" if m.get("last") == "worked" else
+            f"Had problems online ({when})")
+
+
+def lobby_games(games, installed, marks, ports=()):
+    """Create a lobby: [(emu, title, [(game, mark)])] for every game of yours
+    that can be played online. Worked first, then not tried yet, then those
+    that had problems; inside each, the ones on this PC first, then by title."""
+    order = {"worked": 0, None: 1, "problems": 2}
+
+    def rows(gs):
+        out = [(g, marks.get(g["id"]) or {}) for g in gs]
+        out.sort(key=lambda x: (order.get((x[1] or {}).get("last"), 1),
+                                x[0]["id"] not in installed, fold(x[0]["title"])))
+        return out
+    out = []
+    gcwii = [g for g in games if g["system"] in ("gc", "wii")]
+    if gcwii:
+        out.append(("dolphin", "Dolphin NetPlay  ·  GameCube and Wii", rows(gcwii)))
+    switch = [g for g in games if g["system"] == "switch"]
+    if switch:
+        out.append(("eden", "Eden rooms  ·  Switch (local wireless games)", rows(switch)))
+    if ports:
+        out.append(("ports", "PC ports with online play", [(p, {}) for p in ports]))
+    return out
+
+
 def online_listing(games, installed, ports=(), dolphin=None, eden=None, codes=None,
                    version=""):
     """[{"emu", "title", "groups": [{"game", "title", "rows": [...]}]}], each
@@ -15605,6 +15675,15 @@ def ui_classes():
                            "NetPlay), Switch games (Eden rooms) and PC ports with online "
                            "play show up here.", "facts")
             self.card_list()
+            n_games = sum(len(rs) for _e, _t, rs in lobby_games(
+                one_per_game(self.games, load_state())[0], set(), {}))
+            if n_games:
+                self.card_header("Create a lobby", ["Host one of your games",
+                                                     "friends join with your code"], "ports")
+                self.card_tile("Create a lobby", f"Pick from {n_games} of your games that play "
+                               "online; ✓ marks those that worked before", "Create", "go",
+                               self.create_lobby, "ports")
+                self.card_end("ports")
             for emu in data["listing"]:
                 self.online_emu_header(emu)
                 for n, grp in enumerate(emu["groups"]):
@@ -15771,6 +15850,73 @@ def ui_classes():
             self.card_tile(title.replace("🔒 ", ""), "  ·  ".join(x for x in facts if x), tag,
                            "off" if closed else "go" if tag == "Join" else "own", callback,
                            emu["emu"], dim=closed)
+
+        def create_lobby(self):
+            """Every game of yours that plays online, by how it's played: the
+            ones that worked before first. Picking one hosts it (a game not on
+            this PC downloads first)."""
+            state = load_state()
+            shown = one_per_game(self.games, state)[0]
+            installed = {g["id"] for g in shown if is_installed(g, state)}
+            marks = online_marks()
+            ports = [r for r in self.port_rows() if r.get("installed") and r.get("online")]
+            back = lambda: self.show_grid(keep=False)  # noqa: E731
+            self.clear(wide=True)
+            self.label("Create a lobby", "title")
+            self.label("Pick a game to host. Friends join with the code you get. A game not on "
+                       "this PC downloads from your NAS first.", "subtitle")
+            self.card_list()
+            accents = {"dolphin": "dolphin", "eden": "eden", "ports": "ports"}
+            for emu, title, rows in lobby_games(shown, installed, marks, ports):
+                acc = accents[emu]
+                worked = sum((m or {}).get("last") == "worked" for _g, m in rows)
+                self.card_header(title, [f"{len(rows)} game{'s' if len(rows) != 1 else ''}"] +
+                                 ([f"{worked} worked online before"] if worked else []), acc)
+                for item, m in rows:
+                    if emu == "ports":
+                        self.card_tile(port_tile_name(item["installed"]),
+                                       "Host or join inside the game", "Play", "own",
+                                       lambda p=item: self.port_play(p, back), acc)
+                        continue
+                    g = item
+                    facts = [DISPLAY.get(g["system"], g["system"]),
+                             "On this PC" if g["id"] in installed else "downloads first"]
+                    if m:
+                        facts.insert(0, online_mark_text(m))
+                    go = (lambda g=g: self.play_online(g)) if emu == "dolphin" else \
+                        (lambda g=g: self.eden_online(g))
+                    self.card_tile(g["title"], "  ·  ".join(facts),
+                                   "✓ Host" if m.get("last") == "worked" else
+                                   "Try it" if m.get("last") == "problems" else "Host",
+                                   "go" if m.get("last") != "problems" else "own",
+                                   lambda g=g, go=go: self.need_game(g, go, self.create_lobby),
+                                   acc)
+                self.card_end(acc)
+            self.label("Ⓐ host    Ⓑ back", "hint")
+            self.handlers.update(b=back, up=lambda: self.list_move(-1),
+                                 down=lambda: self.list_move(1))
+            self.win.show_all()
+            first = next((r for r in self.list.get_children() if r.get_selectable()), None)
+            if first:
+                self.list.select_row(first)
+                first.grab_focus()
+
+        def ask_how_online(self, game, emu, then):
+            """After an online game: did it work? Remembered for every PC."""
+            def answer(how):
+                if how:
+                    _quiet(mark_online, game["id"], how, emu)
+                then()
+            self.page(f"How did {game['title']} go online?",
+                      "Your answer is kept for this game, so Create a lobby shows which games "
+                      "work well online.", "Ⓐ choose    Ⓑ skip")
+            self.choices([("It worked", "Played together without trouble",
+                           lambda: answer("worked")),
+                          ("Had problems", "Couldn't connect, froze, or players drifted apart",
+                           lambda: answer("problems")),
+                          ("Skip", None, lambda: answer(None))])
+            self.handlers["b"] = lambda: answer(None)
+            self.finish_page()
 
         def not_yours(self, title, how):
             self.message(f"{title} isn't in your Game Library",
@@ -16449,7 +16595,10 @@ def ui_classes():
                     need.append(f"{game['title']} ({head['id']}, revision {head['revision']})")
                 self.page(f"Play {game['title']} online", f"{player}  ·  Dolphin's NetPlay",
                           "Ⓐ choose    Ⓑ back")
-                lines = ["Everyone needs " + " and ".join(need) + ".",
+                mark = online_mark_text(online_mark(game["id"]))
+                lines = ([f"{mark}. Most games play well over NetPlay; one that drifts apart "
+                          "(a desync) usually needs everyone on the same settings."]
+                         if mark else []) + ["Everyone needs " + " and ".join(need) + ".",
                          f"Friends on Windows: Dolphin {version or ''} from {DOLPHIN_DOWNLOAD} "
                          "→ Tools → Start NetPlay → Connection Type: Traversal Server → "
                          "Connect, with your code.",
@@ -16582,6 +16731,8 @@ def ui_classes():
                     self.win.fullscreen()
                     if problem:
                         self.message("NetPlay didn't work", problem, 1, back)
+                    elif state["started"]:
+                        self.ask_how_online(game, "dolphin", lambda: self.open_game(game))
                     else:
                         self.open_game(game)
                     return False
@@ -16685,7 +16836,9 @@ def ui_classes():
                        "  •  in the game, pick its local wireless (LAN) play\n"
                        "Everyone needs the same game version (updates). Games that need "
                        "Nintendo's own servers can't be played online. Your save is fetched "
-                       "first and sent to the NAS after, as always.", "facts")
+                       "first and sent to the NAS after, as always." +
+                       (f"\n{online_mark_text(online_mark(game['id']))}."
+                        if online_mark(game["id"]) else ""), "facts")
             self.choices([("Open Eden", "With your save", lambda: self.play(game, online=True)),
                           ("Back", None, self.back_to(game))])
             self.handlers["b"] = self.back_to(game)
@@ -16904,9 +17057,12 @@ def ui_classes():
                 return self.message("This game can't start", str(exc), 1, self.back_to(game))
             session.online = online
 
+            after = (lambda: self.ask_how_online(game, session.emu, self.back_to(game))) \
+                if online else self.back_to(game)
+
             def go(p, c):
                 self.ask_buttons(game, session.emu, lambda: self.copy(
-                    game, session, lambda: self.play_now(game, session, p, c, self.back_to(game)),
+                    game, session, lambda: self.play_now(game, session, p, c, after),
                     self.back_to(game)), self.back_to(game))
             if player and choice:
                 return go(player, choice)
