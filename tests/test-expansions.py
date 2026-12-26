@@ -333,6 +333,102 @@ def load_decomps():
     return mod
 
 
+def test_port_wrong_version():
+    print("A game file that isn't the one a port needs: said what it is, and what takes it")
+    d = load_decomps()
+    work = os.path.join(ROOT, "wrong-version")
+    os.makedirs(work, exist_ok=True)
+    d.CATALOG = os.path.join(work, "catalog.json")
+    d.HASHES = os.path.join(work, "hashes.json")
+
+    def rom(region, rev=0):
+        head = bytearray(b"\x80\x37\x12\x40" + b"\0" * 0x3C)
+        head[0x20:0x2B] = b"FAKE KART  "
+        head[0x3E], head[0x3F] = ord(region), rev
+        return bytes(head) + bytes(range(256)) * 16
+
+    us, eu, jp = rom("E"), rom("P", 1), rom("J")
+    sha = lambda b: hashlib.sha1(b).hexdigest()  # noqa: E731
+
+    def entry(slug, name, accepted):
+        return {"slug": slug, "projectName": name, "launcher": {"setupFiles": [{
+            "id": "rom", "label": "ROM", "extensions": ["z64", "v64", "n64"],
+            "destination": "baserom.z64",
+            "accepted": [{"algo": "sha1", "value": v, "label": lab} for v, lab in accepted]}]}}
+    kart = entry("kart", "Kart PC", [(sha(us), "USA 1.0")])
+    other = entry("kart-recomp", "Kart Recompiled", [(sha(us), "USA 1.0"), (sha(eu), "Europe 1.1")])
+    d.write_json(d.CATALOG, {"at": 0, "items": [kart, other]})
+
+    def check_with(name, data):
+        path = os.path.join(work, name)
+        with open(path, "wb") as fh:
+            fh.write(data)
+        return d.check_setup(kart, [{"root": work, "rel": name, "folder": False}])[0]
+
+    r = check_with("Kart (Europe).z64", eu)
+    check("a version another port lists: named, with the port that takes it",
+          (r["ok"], r["why"]),
+          (False, "the Europe 1.1 version; it needs USA 1.0. Kart Recompiled takes your copy"))
+    r = check_with("Kart (Japan).z64", jp)
+    check("a version no port lists: told from the ROM's own header",
+          (r["ok"], r["why"]), (False, "the Japan version; it needs USA 1.0"))
+    r = check_with("Kart (Europe) (Rev 1) [h].z64", rom("P", 1)[:-1] + b"\x01")
+    check("its revision too", r["why"], "the Europe version (revision 1); it needs USA 1.0")
+    r = check_with("Odd.z64", b"not a rom at all")
+    check("a file with nothing to tell it by: as before", r["why"],
+          "a different version; it needs USA 1.0")
+    with open(os.path.join(work, "x.iso"), "wb") as fh:
+        fh.write(b"GKTP01" + b"\0" * 64)
+    check("a GameCube disc: told by its game id", d.header_version(os.path.join(work, "x.iso")),
+          "the Europe version")
+
+    with open(os.path.join(work, "x.rvz"), "wb") as fh:
+        fh.write(b"RVZ\x01" + b"\0" * 64)
+    check("a compressed disc: said so", d.header_version(os.path.join(work, "x.rvz")),
+          "a compressed disc image (RVZ, WIA or GCZ), not the whole disc")
+    gba = bytearray(0xC0)
+    gba[0xAC:0xB0], gba[0xB2], gba[0xBC] = b"AXVP", 0x96, 2
+    with open(os.path.join(work, "x.gba"), "wb") as fh:
+        fh.write(bytes(gba))
+    check("a GBA ROM: region and revision from its header",
+          d.header_version(os.path.join(work, "x.gba")), "the Europe version (revision 2)")
+
+    def cart(flag):
+        b = bytearray(0x400)
+        b[0x100:0x104] = b"NCSD"
+        b[0x120:0x124] = (1).to_bytes(4, "little")          # partition 0 at 0x200
+        b[0x300:0x304] = b"NCCH"
+        b[0x200 + 0x188 + 7] = flag
+        return bytes(b)
+    for name, flag, want in (("enc.3ds", 0x0, "an encrypted copy"), ("dec.3ds", 0x4, "")):
+        with open(os.path.join(work, name), "wb") as fh:
+            fh.write(cart(flag))
+        check(f"a 3DS cartridge {'still encrypted' if want else 'decrypted'}",
+              d.header_version(os.path.join(work, name)), want)
+
+    # the right game in another byte order: taken, and the port gets it in order
+    v64 = bytearray(us)
+    v64[0::2], v64[1::2] = us[1::2], us[0::2]
+    n64 = bytearray(us)
+    n64[0::4], n64[1::4], n64[2::4], n64[3::4] = us[3::4], us[2::4], us[1::4], us[0::4]
+    for name, data, order in (("Kart (USA).v64", bytes(v64), "v64"),
+                              ("Kart (USA).n64", bytes(n64), "n64")):
+        r = check_with(name, data)
+        check(f"the right game as .{order}: taken", (r["ok"], r["label"], r.get("order")),
+              (True, "USA 1.0", order))
+        folder = os.path.join(work, "port-" + order)
+        os.makedirs(folder, exist_ok=True)
+        d.place_setup_files(kart, None, folder, [r])
+        check(f"the port's copy is in .z64 order; the .{order} on the NAS untouched",
+              (open(os.path.join(folder, "baserom.z64"), "rb").read() == us,
+               open(os.path.join(work, name), "rb").read() == data), (True, True))
+    swapped_eu = bytearray(eu)
+    swapped_eu[0::2], swapped_eu[1::2] = eu[1::2], eu[0::2]
+    r = check_with("Kart (Europe).v64", bytes(swapped_eu))
+    check("another version as .v64: not taken, and named", (r["ok"], r["why"].split(";")[0]),
+          (False, "the Europe 1.1 version"))
+
+
 def test_builds_and_unpacking():
     print("Builds: the one this PC runs, unpacked by what it is")
     d = load_decomps()
@@ -930,7 +1026,7 @@ def games_hooks(what, between=None):
 
 for test in (test_add_from_checkout, test_add_from_github, test_decomps,
              test_builds_and_unpacking, test_port_saves, test_port_mods,
-             test_port_gamebanana, test_port_mods_safety):
+             test_port_gamebanana, test_port_mods_safety, test_port_wrong_version):
     try:
         test()
     except Exception as exc:  # noqa: BLE001

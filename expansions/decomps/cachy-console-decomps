@@ -363,25 +363,155 @@ def owned_ports(items=None, games=None):
 # ---- your game files against what a port accepts --------------------------
 
 
-def file_hashes(path):
-    """{"sha1": .., "sha256": ..}, remembered by path, size and time."""
+# N64 ROMs come in three byte orders; the ports' lists name the "big-endian"
+# one (.z64). The same game in another order is still the right game: the
+# port gets a copy put in order, and the file on the NAS stays as it is.
+N64_ORDER = {b"\x80\x37\x12\x40": "z64", b"\x37\x80\x40\x12": "v64",
+             b"\x40\x12\x37\x80": "n64"}
+
+
+def n64_order(path):
+    try:
+        with open(path, "rb") as fh:
+            return N64_ORDER.get(fh.read(4))
+    except OSError:
+        return None
+
+
+def n64_fixed(chunk, order):
+    """A chunk (a multiple of 4 bytes) of a .v64/.n64 ROM in .z64 order."""
+    if order == "z64":
+        return chunk
+    b = bytearray(chunk)
+    if order == "v64":                      # every two bytes swapped
+        b[0::2], b[1::2] = b[1::2], b[0::2]
+    else:                                   # every four bytes reversed
+        b[0::4], b[1::4], b[2::4], b[3::4] = b[3::4], b[2::4], b[1::4], b[0::4]
+    return bytes(b)
+
+
+def file_hashes(path, order=None):
+    """{"sha1": .., "sha256": ..}, remembered by path, size and time. With
+    order (an N64 ROM's), of the ROM put in .z64 order."""
     try:
         st = os.stat(path)
     except OSError:
         return {}
     memo = read_json(HASHES, {})
-    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}"
+    key = f"{path}\0{st.st_size}\0{int(st.st_mtime)}" + (f"\0{order}" if order else "")
     if key in memo:
         return memo[key]
     sha1, sha256 = hashlib.sha1(), hashlib.sha256()
     with open(path, "rb") as fh:
         for chunk in iter(lambda: fh.read(1 << 20), b""):
+            if order:
+                chunk = n64_fixed(chunk, order)
             sha1.update(chunk)
             sha256.update(chunk)
     memo = read_json(HASHES, {})
     memo[key] = {"sha1": sha1.hexdigest(), "sha256": sha256.hexdigest()}
     write_json(HASHES, memo)
     return memo[key]
+
+
+# What a game file is, to say so when it's not the one a port needs.
+N64_REGIONS = {"E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France",
+               "I": "Italy", "S": "Spain", "U": "Australia", "X": "Europe", "Y": "Europe",
+               "A": "Asia", "B": "Brazil", "C": "China", "K": "Korea", "H": "Netherlands",
+               "W": "Scandinavia"}
+DISC_REGIONS = {"E": "USA", "J": "Japan", "P": "Europe", "D": "Germany", "F": "France",
+                "I": "Italy", "S": "Spain", "U": "Australia", "K": "Korea", "X": "Europe",
+                "Y": "Europe", "H": "Netherlands", "R": "Russia", "W": "Taiwan"}
+
+
+def known_dump(hashes, slug):
+    """(the version's name, [other ports that take it]) from the catalog's
+    lists of accepted files, or ("", [])."""
+    label, others = "", []
+    if not hashes:
+        return label, others
+    have = {(k, v.lower()) for k, v in hashes.items()}
+    for entry in (read_json(CATALOG) or {}).get("items") or []:
+        for slot in launcher_of(entry).get("setupFiles") or []:
+            for a in slot.get("accepted") or []:
+                if (a.get("algo"), (a.get("value") or "").lower()) in have:
+                    label = label or (a.get("label") or "")
+                    if entry.get("slug") != slug:
+                        name = entry.get("projectName") or entry.get("name") or entry.get("slug")
+                        if name and name not in others:
+                            others.append(name)
+    return label, others
+
+
+def header_version(path):
+    """"the Europe version" and the like, from the file's own header (N64
+    ROMs, GameCube and Wii discs), or ""."""
+    order = n64_order(path)
+    try:
+        with open(path, "rb") as fh:
+            head = fh.read(0x40)
+    except OSError:
+        return ""
+    if order and len(head) == 0x40:
+        head = n64_fixed(head, order)
+        region = N64_REGIONS.get(chr(head[0x3E]))
+        rev = head[0x3F]
+        if region:
+            return f"the {region} version" + (f" (revision {rev})" if rev else "")
+        return ""
+    if head[:4] in (b"RVZ\x01", b"WIA\x01") or head[:4] == b"\x01\xc0\x0b\xb1":
+        return "a compressed disc image (RVZ, WIA or GCZ), not the whole disc"
+    if path.lower().endswith(".gba"):
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(0xAC)
+                code = fh.read(0x11)
+        except OSError:
+            return ""
+        if len(code) == 0x11 and code[6] == 0x96:      # the GBA header's fixed byte
+            region = DISC_REGIONS.get(chr(code[3]))
+            rev = code[0x10]
+            if region:
+                return f"the {region} version" + (f" (revision {rev})" if rev else "")
+        return ""
+    if path.lower().endswith((".3ds", ".cci")) and ncsd_encrypted(path):
+        return "an encrypted copy"
+    if len(head) >= 6 and re.fullmatch(rb"[A-Z0-9]{6}", head[:6]):
+        region = DISC_REGIONS.get(chr(head[3]))
+        if region:
+            return f"the {region} version"
+    return ""
+
+
+def ncsd_encrypted(path):
+    """A 3DS cartridge image whose game is still encrypted (most ports need
+    one decrypted)."""
+    try:
+        with open(path, "rb") as fh:
+            fh.seek(0x100)
+            if fh.read(4) != b"NCSD":
+                return False
+            fh.seek(0x120)
+            start = int.from_bytes(fh.read(4), "little") * 0x200
+            fh.seek(start + 0x100)
+            if fh.read(4) != b"NCCH":
+                return False
+            fh.seek(start + 0x188 + 7)
+            flags = fh.read(1)
+    except OSError:
+        return False
+    return bool(flags) and not flags[0] & 0x4             # NoCrypto not set
+
+
+def wrong_version(path, slug, hashes, labels):
+    """Why a file is not the one a port needs, said with what it is instead
+    and which other port takes it."""
+    label, others = known_dump(hashes, slug)
+    what = f"the {label} version" if label else header_version(path) or "a different version"
+    why = f"{what}; it needs {labels}"
+    if others:
+        why += f". {' or '.join(others[:2])} takes your copy"
+    return why
 
 
 def game_files(g):
@@ -425,13 +555,20 @@ def check_setup(entry, games=None, release=None):
                     result.update(file=path, ok=True, why="")
                     break
                 h = file_hashes(path)
+                order = n64_order(path)
+                fixed = file_hashes(path, order) if order not in (None, "z64") else {}
                 for (algo, value), label in accepted.items():
                     if h.get(algo) == value:
                         result.update(file=path, ok=True, why="", label=label)
                         break
+                    if fixed.get(algo) == value:
+                        # the right game in another byte order: the port's copy is put in order
+                        result.update(file=path, ok=True, why="", label=label, order=order)
+                        break
                 else:
                     labels = ", ".join(sorted({v for v in accepted.values() if v})) or "another dump"
-                    result.update(file=path, why=f"a different version; it needs {labels}")
+                    result.update(file=path, why=wrong_version(path, entry.get("slug"),
+                                                               fixed or h, labels))
                 if result["ok"]:
                     break
             if result["ok"]:
@@ -794,6 +931,13 @@ def place_setup_files(entry, release, folder, checks):
         os.makedirs(os.path.dirname(dest), exist_ok=True)
         if os.path.isdir(src):
             shutil.copytree(src, dest, dirs_exist_ok=True)
+        elif c.get("order"):
+            if not slot.get("destination"):
+                dest = os.path.splitext(dest)[0] + ".z64"
+            with open(src, "rb") as fin, open(dest + ".part", "wb") as fout:
+                for chunk in iter(lambda: fin.read(1 << 20), b""):
+                    fout.write(n64_fixed(chunk, c["order"]))
+            os.replace(dest + ".part", dest)
         elif not (os.path.exists(dest) and os.path.getsize(dest) == os.path.getsize(src)):
             shutil.copy2(src, dest + ".part")
             os.replace(dest + ".part", dest)

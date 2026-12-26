@@ -12764,6 +12764,7 @@ def ui_classes():
             self.finish_page()
 
             def work():
+                ctl.add_ports()         # ports installed or removed since this opened
                 try:
                     sync_controllers()
                 except OSError:
@@ -12795,7 +12796,7 @@ def ui_classes():
                 n = len(ctl.layouts(emu.key))
                 current = ctl.in_use(emu)
                 detail = f"{emu.plays}  ·  " + (
-                    f"every game: {current}" if current else
+                    (f"in use: {current}" if emu.port else f"every game: {current}") if current else
                     ("buttons not saved yet" if not n else "buttons changed since saved"))
                 if n:
                     detail += f"  ·  {n} layout{'s' if n != 1 else ''}"
@@ -12899,6 +12900,10 @@ def ui_classes():
             saved = ctl.layouts(emu.key)
             note = (f"Change buttons in {emu.name} itself (its Controllers settings; the right "
                     "trackpad is a mouse), then save them here.")
+            if emu.port:
+                note = (f"Change the controls in {emu.name}'s own settings menu, then save them "
+                        "here: they go to the NAS for your other PCs, and you can switch between "
+                        "layouts.")
             if ctl.automap(emu):
                 note += (" EmuDeck's AutoMap puts its own buttons back each time "
                          f"{emu.name} starts, until a layout is saved here.")
@@ -12913,7 +12918,7 @@ def ui_classes():
                 games = sum(1 for g in uses.values() if g.get(emu.key) == item["name"])
                 detail = []
                 if item["name"] == current:
-                    detail.append("every game uses it")
+                    detail.append("in use" if emu.port else "every game uses it")
                 if games:
                     detail.append(f"{games} game{'s' if games != 1 else ''} of their own")
                 items.append((item["name"], "  ·  ".join(detail) or None,
@@ -12941,15 +12946,16 @@ def ui_classes():
                     ctl.use_for_every_game(emu, name)
                 except (ctl.LayoutError, OSError) as exc:
                     return self.message("Not changed", str(exc), 1, again)
-                self.message("Done", f"Every {emu.name} game uses “{name}” now, except games "
+                self.message("Done", f"{emu.name} plays with “{name}” now." if emu.port else
+                             f"Every {emu.name} game uses “{name}” now, except games "
                              "with a layout of their own.", 0, self.synced(again))
 
             def delete():
                 ctl.remove_layout(emu.key, name)
                 self.synced(again)()
-            self.choices([("Use for every game", None, use),
-                          ("Delete", "Games that used it go back to the buttons every game "
-                           "uses", delete),
+            self.choices([("Use it" if emu.port else "Use for every game", None, use),
+                          ("Delete", None if emu.port else "Games that used it go back to "
+                           "the buttons every game uses", delete),
                           ("Back", None, again)])
             self.handlers["b"] = again
             self.finish_page()

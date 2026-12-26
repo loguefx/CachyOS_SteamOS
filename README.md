@@ -222,6 +222,14 @@ later in **Cachy Console → Expansions**:
   checksum, and no game files are ever downloaded. Each port you set up gets
   its own tile in Steam, and its saves sync to the NAS per player like every
   other game's. **PC Ports** in the sidebar lists them all, by game.
+  When your copy isn't the version a port needs, its page says what yours
+  is (the Europe version, revision 1, an encrypted 3DS copy, a compressed
+  RVZ disc…) and which other port takes it. An N64 ROM in another byte order
+  (.v64, .n64) is still the right game: the port gets a copy put in order,
+  and the file on your NAS stays as it is. In **Controllers**, the Recompiled
+  N64 ports and 2 Ship 2 Harkinian are listed with the emulators: set the
+  controls in the game's own menu, save them as a layout there, and switch
+  between layouts or use them on your other PCs (through the NAS).
 - **Mods for PC ports**: **Mods** in the sidebar works like a store. Pick a
   game, browse its port's mods on Thunderstore and GameBanana (whichever the
   port's catalog entry names, most popular first; GameBanana files are

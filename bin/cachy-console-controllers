@@ -160,11 +160,13 @@ def warn(msg):
 # ("json", path, [keys]): those keys of a JSON settings file.
 
 class Emu:
-    def __init__(self, key, name, plays, parts, automap=None, styles=None, process=None):
+    def __init__(self, key, name, plays, parts, automap=None, styles=None, process=None,
+                 port=False):
         self.key, self.name, self.plays, self.parts = key, name, plays, parts
         self.automap = automap          # EmuDeck's AutoMap: (settings.sh key, settings.json key)
         self.styles = styles            # EmuDeck's ready-made positions: its function prefix
         self.process = process or key   # the running emulator, by /proc comm
+        self.port = port                # a PC port: one game, its controls in its own folder
 
 
 EMULATORS = {e.key: e for e in (
@@ -207,6 +209,56 @@ EMULATORS = {e.key: e for e in (
           r"input\.bindings")], process="xemu"),
 )}
 
+# ---- PC ports (the Decomps & PC ports expansion) -----------------------------------------
+# A port is one game, so its layouts are that game's. Each family keeps its
+# controls in its own place in the port's folder; a port of a family not
+# listed here has no layouts (its own settings menu still works).
+PORTS_INSTALLED = os.path.join(os.path.dirname(STATE_DIR), "decomps", "installed.json")
+PORT_KEY = "port-"
+# 2 Ship 2 Harkinian (Harbour Masters' engine): every control, the
+# keyboard's too, is under this key of its settings file.
+HARBOUR = {"2ship.appimage": ("2ship2harkinian.json", "2s2h.elf")}
+HARBOUR_CONTROLS = ["CVars", "gSettings", "Controllers"]
+
+
+def port_emulator(slug, rec):
+    folder, program = rec.get("folder") or "", rec.get("program") or ""
+    if not folder or not program or rec.get("os") == "windows":
+        return None
+    name = rec.get("name") or slug
+    plays = rec.get("project") or "PC port"
+    stem = os.path.basename(program)
+    if stem.endswith("Recompiled") and os.path.isfile(os.path.join(folder, "portable.txt")):
+        # The N64 Recompiled family: the whole file is controls (portable.txt
+        # keeps it beside the program, not in ~/.config).
+        return Emu(PORT_KEY + slug, name, plays, [("file", os.path.join(folder, "controls.json"))],
+                   process=stem, port=True)
+    if stem.lower() in HARBOUR:
+        conf, proc = HARBOUR[stem.lower()]
+        return Emu(PORT_KEY + slug, name, plays,
+                   [("json", os.path.join(folder, conf), [HARBOUR_CONTROLS])],
+                   process=proc, port=True)
+    return None
+
+
+def add_ports():
+    """EMULATORS with the ports on this PC now (installed or removed since)."""
+    for key in [k for k in EMULATORS if k.startswith(PORT_KEY)]:
+        del EMULATORS[key]
+    try:
+        with open(PORTS_INSTALLED) as fh:
+            recs = json.load(fh)
+    except (OSError, ValueError):
+        return
+    if not isinstance(recs, dict):
+        return
+    for slug, rec in sorted(recs.items()):
+        if isinstance(rec, dict) and safe(slug) == slug:
+            emu = port_emulator(slug, rec)
+            if emu:
+                EMULATORS[emu.key] = emu
+
+
 # RetroArch saves buttons per game itself: Quick Menu > Controls > Manage Remap
 # Files > Save Game Remap File (or Core Remap File for every game of a console).
 RETROARCH_NOTE = ("RetroArch keeps its own layouts per game: in a game, open the Quick Menu "
@@ -214,6 +266,8 @@ RETROARCH_NOTE = ("RetroArch keeps its own layouts per game: in a game, open the
 
 
 def installed(emu):
+    if emu.port:            # its controls file comes once a control is changed in it
+        return os.path.isdir(os.path.dirname(emu.parts[0][1]))
     for part in emu.parts:
         if part[0] == "files":
             if os.path.isdir(part[1]):
@@ -302,10 +356,38 @@ def capture(emu):
             elif kind == "json":
                 data = json.loads(_read(part[1]))
                 # In the file's own order, so putting it back changes nothing.
-                out[f"{i}"] = json.dumps({k: data.get(k) for k in part[2]}, indent=2)
+                got = {_jkey(k): _jget(data, k) for k in part[2]}
+                if all(v is None for v in got.values()):
+                    continue        # not in the file yet: nothing to save
+                out[f"{i}"] = json.dumps(got, indent=2)
         except (OSError, ValueError):
             continue
     return out
+
+
+# A JSON part's key is a top-level name, or a list of names down to a nested
+# one (kept in a layout as "a/b/c").
+def _jkey(k):
+    return "/".join(k) if isinstance(k, (list, tuple)) else k
+
+
+def _jget(data, k):
+    for name in (k if isinstance(k, (list, tuple)) else [k]):
+        if not isinstance(data, dict):
+            return None
+        data = data.get(name)
+    return data
+
+
+def _jset(data, path, value):
+    for name in path[:-1]:
+        if not isinstance(data.get(name), dict):
+            data[name] = {}
+        data = data[name]
+    if value is None:
+        data.pop(path[-1], None)
+    else:
+        data[path[-1]] = value
 
 
 def apply(emu, parts):
@@ -325,8 +407,12 @@ def apply(emu, parts):
                 live = ""
             _write(part[1], ini_put(live, part[2], text))
         elif kind == "json":
-            data = json.loads(_read(part[1]))
-            data.update(json.loads(text))
+            try:
+                data = json.loads(_read(part[1]))
+            except FileNotFoundError:
+                data = {}
+            for k, v in json.loads(text).items():
+                _jset(data, k.split("/"), v)
             _write(part[1], json.dumps(data, indent=2) + "\n")
 
 
@@ -641,6 +727,9 @@ def save_current(emu, name):
     if not name:
         raise LayoutError("a layout needs a name")
     parts = capture(emu)
+    if not parts and emu.port:
+        raise LayoutError(f"{emu.name} hasn't saved any controls yet: change one in the "
+                          "game's own settings menu first, then save them here")
     if not parts:
         raise LayoutError(f"{emu.name}'s controller settings were not found; "
                           f"open {emu.name} once first")
@@ -836,6 +925,9 @@ def cmd_game(args):
     _sync_quietly()
     return 0
 
+
+
+add_ports()
 
 if __name__ == "__main__":
     sys.exit(main())
