@@ -249,6 +249,13 @@ later in **Cachy Console → Expansions**:
   checksum, and no game files are ever downloaded. Each port you set up gets
   its own tile in Steam, and its saves sync to the NAS per player like every
   other game's. **PC Ports** in the sidebar lists them all, by game.
+  Once a game's port is set up, **Play as a PC port** on the game's page goes
+  straight to it, and the port keeps its own saves (`PC Ports` saves, apart
+  from the emulator game's). **Set up a port for every game** (in PC Ports)
+  and **Set up every port that takes mods** (in PC Ports and Mods) ask once,
+  then set up one port for each of your games that has none yet, the best for
+  this PC, one at a time in the background while you keep browsing; a game
+  file a port can't use is skipped and said.
   When your copy isn't the version a port needs, its page says what yours
   is (the Europe version, revision 1, an encrypted 3DS copy…) and which
   other port takes it. An N64 ROM in another byte order (.v64, .n64) is
@@ -263,7 +270,9 @@ later in **Cachy Console → Expansions**:
   between layouts or use them on your other PCs (through the NAS).
 - **Mods for PC ports**: **Mods** in the sidebar works like a store. Pick a
   game, browse its port's mods on Thunderstore and GameBanana (whichever the
-  port's catalog entry names, most popular first; GameBanana files are
+  port's catalog entry names, most popular first, grouped: randomizers, new
+  modes and co-op first, then fixes and improvements, looks, characters, and
+  last the helper mods other mods need; GameBanana files are
   checked against its checksum and virus check, and a mod with several files
   asks which) and add one with Ⓐ: it and every mod it needs go to
   `Mods/<console>/<port>/` on
@@ -276,7 +285,10 @@ later in **Cachy Console → Expansions**:
   updated once a day (or with **Update all**), keeping which ones are on.
   Your own mods dropped into that NAS folder show up too. Mods come from
   their authors, not checked by Cachy Console.
-- **Mods for emulator games**: the same for Switch games in Eden, 3DS games
+- **Mods for emulator games** (off unless **Mods for emulator games**,
+  `EMULATOR_MODS`, is switched on in Settings: PC ports take mods most
+  reliably; mods already added stay on the NAS and a modded save is kept
+  either way): the same for Switch games in Eden, 3DS games
   in Azahar, and GameCube/Wii texture packs in Dolphin. **Mods** on a game's
   page (or **Find mods for a game** in the Mods tab) browses GameBanana for
   it, grouped so the mods that change how the game plays come first

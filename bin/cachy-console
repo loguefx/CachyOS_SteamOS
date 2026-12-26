@@ -121,6 +121,7 @@ CFG = {
     "POCKET_SYNC": "on",
     "DEVICE_PLAYER": "",
     "GAMES_FETCH_AHEAD": "on",
+    "EMULATOR_MODS": "off",
     "GAMES_MODS_UPDATE": "on",
     "GAMES_SAVE_WATCH": "on",
     "RETROACHIEVEMENTS": "off",

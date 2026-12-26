@@ -5036,8 +5036,11 @@ class Session:
                               " -- install one (EmuDeck has them all)")
         self.emu = emulator_key(launcher_path(self.parser["exe"]))
         self.roots = save_roots(self.emu)
-        if self.modded and self.emu not in MOD_SYSTEMS.get(game["system"], ()):
-            self.modded, self.game = False, game    # this emulator's mods aren't followed
+        if self.modded and (self.emu not in MOD_SYSTEMS.get(game["system"], ())
+                            or not mods_supported(game)):
+            # This emulator's mods aren't followed, or emulator mods are off in
+            # Settings: the game as it came, with its normal save.
+            self.modded, self.game = False, game
         if self.modded and EMULATORS.get(self.emu) and EMULATORS[self.emu].tree:
             self.modded, self.game = False, game
 
@@ -10203,8 +10206,27 @@ def learn_eden_id(game, before):
     return grew[0]
 
 
+_EMU_MODS = {"at": -1e9, "on": False}
+
+
+def emulator_mods_on():
+    """Mods for emulator games (Settings → EMULATOR_MODS, off unless switched on):
+    with it off, Mods is for PC ports only. Read at most every 5 seconds."""
+    env = os.environ.get("CACHY_EMULATOR_MODS")
+    if env:
+        return is_on(env, False)
+    now = time.monotonic()
+    if now - _EMU_MODS["at"] > 5:
+        try:
+            _EMU_MODS["on"] = is_on(config().get("EMULATOR_MODS"), False)
+        except OSError:
+            _EMU_MODS["on"] = False
+        _EMU_MODS["at"] = now
+    return _EMU_MODS["on"]
+
+
 def mods_supported(game):
-    return game.get("system") in MOD_SYSTEMS and not game.get("port")
+    return game.get("system") in MOD_SYSTEMS and not game.get("port") and emulator_mods_on()
 
 
 def game_mods_nas(game, cfg=None):
@@ -10387,9 +10409,11 @@ def gb_listing(game, refresh=False):
 MOD_GROUPS = (
     ("play", "Play it differently", "randomizers, co-op and online, new levels and quests, "
      "challenges"),
+    ("fixes", "Fixes and improvements", "camera, controls, faster and smoother play"),
     ("looks", "Looks and performance", "60 FPS, widescreen, resolution, HD textures"),
     ("characters", "Characters and skins", ""),
-    ("other", "Everything else", ""),
+    ("other", "More mods", ""),
+    ("needed", "Needed by other mods", "added by themselves when a mod needs them"),
     ("menus", "Button icons and menus", "other controllers' buttons, HUD and menu swaps"),
     ("saves", "Save files", "not mods: your saves stay your own"),
 )
@@ -10401,10 +10425,15 @@ MOD_WORDS = {
     "play": r"randomi[sz]|\brando\b|archipelago|multiworld|co-?op|\bmultiplayer\b|"
             r"\bonline\b|netplay|\bquest\b|challenge|hard ?mode|hardcore|difficulty|"
             r"rebalanc|\bboss|\benem(y|ies)\b|unbreakable|durability|infinite|\bmode\b|"
-            r"expansion|new game|levels?\b|courses?\b|tracks?\b|story|campaign|"
+            r"expansion|new game|levels?\b|courses?\b|race ?tracks?|new tracks?|"
+            r"custom tracks?|story|campaign|"
             r"\bmoveset|\bmechanic",
+    "fixes": r"\bfix(es|ed)?\b|\bbetter\b|improv|\bcamera\b|quality of life|\bqol\b|"
+             r"\bfaster\b|\bskip|\bquick|\bauto|\btweak|restor|\bbug|smooth|\bcontrols?\b|"
+             r"\baim(ing)?\b|reticle|draw distance|\boverhaul\b|\bno [a-z]",
     "looks": r"\b\d+ ?fps\b|frame ?rate|widescreen|ultrawide|aspect ratio|resolution|\b4k\b|"
-             r"\bhd (textures?|pack)|upscal|defog|bloom|reshade|graphics|visual fix|texture pack",
+             r"\bhd (textures?|pack)|n64hd|\bhd\b.*\btextures?|upscal|defog|bloom|reshade|"
+             r"graphics|visual fix|texture pack|remaster(ed)? (textures|graphics)",
 }
 MOD_KINDS = {
     "play": {"gameplay", "levels", "courses", "modpacks", "mechanics", "ai & events", "map",
@@ -10415,18 +10444,44 @@ MOD_KINDS = {
     "menus": {"ui", "user interface", "hud", "gui"},
     "saves": {"preset saves", "saves"},
 }
+# Thunderstore's categories (several per mod) where they say more than the name.
+TS_KINDS = {"play": {"gameplay", "game modes", "randomizers", "randomizer", "multiplayer",
+                     "modpacks", "complete overhaul", "overhaul", "new areas", "story",
+                     "challenges", "difficulty", "enhancements", "quality of life", "qol",
+                     "levels", "maps", "custom content", "new content"},
+            "looks": {"graphics", "textures", "hd textures", "visual", "visuals", "widescreen",
+                      "texture packs", "hd",
+                      "shaders", "lighting"},
+            "characters": {"skins", "models", "characters", "cosmetic", "cosmetics",
+                           "player models"},
+            "menus": {"ui", "hud", "interface"}}
 
 
 def mod_group(m):
     """Which Find-mods group a store's mod goes in: its name first (a co-op
     mod filed under Skins is still co-op), then the store's category."""
-    name = (m.get("name") or "").lower()
-    for group in ("saves", "menus", "play", "looks"):
+    # "MMRecompRando" reads as "MM Recomp Rando".
+    name = re.sub(r"(?<=[a-z])(?=[A-Z])", " ", m.get("name") or "").lower()
+    for group in ("saves", "menus", "play", "looks", "fixes"):
         if re.search(MOD_WORDS[group], name):
             return group
     kind = (m.get("kind") or "").lower()
     for group, kinds in MOD_KINDS.items():
         if kind in kinds:
+            return group
+    cats = {str(c).lower() for c in m.get("categories") or []}
+    if not cats & {"libraries", "library", "api", "apis", "dependencies", "tools",
+                   "modding tools"}:
+        # Thunderstore files most mods under just "Mods": its description says more.
+        desc = (m.get("description") or "").lower()
+        for group in ("play", "looks", "fixes"):
+            if desc and re.search(MOD_WORDS[group], desc):
+                return group
+    if cats & {"libraries", "library", "api", "apis", "dependencies", "tools", "modding tools"} \
+            and not cats & TS_KINDS["play"]:
+        return "needed"
+    for group in ("play", "looks", "characters", "menus"):
+        if cats & TS_KINDS[group]:
             return group
     if m.get("pack"):
         return "looks"                    # Cemu's graphic packs
@@ -12073,9 +12128,12 @@ class PortModSource:
         try:
             out = subprocess.run([self.tool, "mods-find", self.slug, "--json"],
                                  capture_output=True, text=True, timeout=120)
-            return json.loads(out.stdout or "null") or {"error": (
+            found = json.loads(out.stdout or "null") or {"error": (
                 out.stderr.strip().splitlines() or ["no answer"])[-1].replace(
                     "cachy-console-decomps: ", "")}
+            if isinstance(found, list):
+                found = [{**m, "group": mod_group(m)} for m in found]
+            return found
         except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
             return {"error": str(exc)}
 
@@ -12239,6 +12297,21 @@ def best_ports(rows):
         not r.get("installed"), not r.get("recommended"),
         (r.get("build") or {}).get("os", "linux" if r.get("linux") else "windows") != "linux",
         (r.get("project") or "").lower()))
+
+
+def one_port_per_game(rows, games, mods_only=False):
+    """For "set up all": a game of yours with no port set up yet gets one, the
+    best for this PC (Linux build first, the catalog's pick), and with
+    mods_only one that takes mods. Ports with no PC build are left out."""
+    out = []
+    for grp in port_groups(rows, games):
+        if any(r.get("installed") for r in grp["rows"]):
+            continue
+        pick = [r for r in best_ports(grp["rows"]) if not (r.get("build") or {}).get("none")
+                and (r.get("takes_mods") or not mods_only)]
+        if pick:
+            out.append(pick[0])
+    return out
 
 
 def port_groups(rows, games):
@@ -14551,6 +14624,21 @@ def ui_classes():
                                             "from their tile in Steam"] if part is here else
                                      [f"{len(part)} game{'s' if len(part) != 1 else ''}",
                                       f"{n} port{'s' if n != 1 else ''}"], accent)
+                    if part is rest:
+                        every = one_port_per_game(rows, self.games)
+                        modded = one_port_per_game(rows, self.games, mods_only=True)
+                        if modded:
+                            self.card_tile(
+                                f"Set up every port that takes mods ({len(modded)})",
+                                "One for each of your games that has one: play them as they "
+                                "came or with mods", "Set up all", "go",
+                                lambda: self.setup_many(modded, "that take mods"), accent)
+                        if every:
+                            self.card_tile(
+                                f"Set up a port for every game ({len(every)})",
+                                "The best one for this PC for each of your games, each made "
+                                "from your own copy", "Set up all", "own",
+                                lambda: self.setup_many(every, ""), accent)
                     for i, grp in enumerate(part):
                         g = grp["game"]
                         system = DISPLAY.get(g["system"], g["system"]) if g else ""
@@ -15413,7 +15501,8 @@ def ui_classes():
                 self.win.show_all()
                 return
             rows = data["rows"]
-            grows = data.get("games") or []
+            # Emulator games only with "Mods for emulator games" on in Settings.
+            grows = (data.get("games") or []) if emulator_mods_on() else []
             ports = {r["slug"]: r for r in self.port_rows()} if tool else {}
             more = [r for r in ports.values() if r.get("takes_mods") and not r.get("installed")
                     and not (r.get("build") or {}).get("none")]
@@ -15515,6 +15604,13 @@ def ui_classes():
                 self.card_header("Set up a port to mod it", [
                     f"{len(more)} more of your games take mods once their PC port is set "
                     "up"], "dolphin")
+                batch = one_port_per_game(list(ports.values()), self.games, mods_only=True)
+                if batch:
+                    self.card_tile(f"Set up all of them ({len(batch)})",
+                                   "One port for each game, made from your own copy; then "
+                                   "pick its mods here", "Set up all", "go",
+                                   lambda: self.setup_many(batch, "that take mods",
+                                                           back=self.mods_back), "dolphin")
                 for r in best_ports(more):
                     g = game_of(r)
                     self.card_tile(g["title"] if g else r.get("name"),
@@ -15529,6 +15625,75 @@ def ui_classes():
             if first:
                 self.list.select_row(first)
                 first.grab_focus()
+
+        def setup_many(self, rows, what, back=None):
+            """Several ports set up, asked once: one at a time in the background
+            (download to the NAS, then set up here), the Library usable meanwhile."""
+            back = back or self.ports_back
+            if getattr(self, "port_batch", None):
+                return self.message("Ports are being set up", self.port_batch_text(), 0, back)
+            names = ", ".join(r.get("project") or r.get("name") or r["slug"] for r in rows[:6])
+            more = f" and {len(rows) - 6} more" if len(rows) > 6 else ""
+            self.page(f"Set up {len(rows)} PC port{'s' if len(rows) != 1 else ''}"
+                      f"{' ' + what if what else ''}?",
+                      f"{names}{more}. Each is made from your own copy of the game on your "
+                      "NAS: its build downloads to the NAS (so every PC has it), then it's set "
+                      "up here with its own tile and its own saves. One at a time in the "
+                      "background; keep browsing meanwhile. A port whose game file isn't the "
+                      "one it needs is skipped and said.", "Ⓐ choose    Ⓑ back")
+            self.choices([("Set them all up", None, lambda: self.start_port_batch(rows, back)),
+                          ("Not now", None, back)])
+            self.handlers["b"] = back
+            self.finish_page()
+
+        def start_port_batch(self, rows, back):
+            tool = decomps_tool()
+            batch = self.port_batch = {"total": len(rows), "done": 0, "now": "", "ok": [],
+                                       "skipped": []}
+
+            def work():
+                for r in rows:
+                    if self.stop.is_set():
+                        break
+                    name = r.get("project") or r.get("name") or r["slug"]
+                    batch["now"] = name
+                    try:
+                        out = subprocess.run([tool, "install", r["slug"]], capture_output=True,
+                                             text=True, timeout=3600)
+                        if out.returncode:
+                            why = ((out.stderr or out.stdout).strip().splitlines() or
+                                   ["it didn't set up"])[-1].replace("cachy-console-decomps: ",
+                                                                     "")
+                            batch["skipped"].append(f"{name} ({why})")
+                        else:
+                            batch["ok"].append(name)
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        batch["skipped"].append(f"{name} ({exc})")
+                    batch["done"] += 1
+                GLib.idle_add(done)
+
+            def done():
+                self.port_batch = None
+                ok, bad = batch["ok"], batch["skipped"]
+                self.ready_note = f"{len(ok)} PC port{'s' if len(ok) != 1 else ''} set up" + (
+                    f"  ·  {len(bad)} skipped: " + "; ".join(bad)[:200] if bad else "")
+                self.ports = self.mod_store = None      # read again with the new ones
+                if self.flow is not None or getattr(self, "on_tab_page", False):
+                    self.show_grid(keep=False)
+                return False
+            ticking = bool(self.downloading or self.queue)
+            threading.Thread(target=work, daemon=True).start()
+            if not ticking:
+                GLib.timeout_add(1000, self.tick)
+            self.message(f"Setting up {len(rows)} PC ports", "One at a time, in the "
+                         "background: the line under each list's title says how far it is.",
+                         0, back)
+
+        def port_batch_text(self):
+            b = getattr(self, "port_batch", None)
+            if not b:
+                return ""
+            return f"Setting up PC ports {b['done'] + 1} of {b['total']}: {b['now']}"
 
         def ports_back(self):
             self.port_open = None
@@ -16222,10 +16387,22 @@ def ui_classes():
             ports = self.game_ports(game)
             if ports:
                 here_p = [r for r in ports if r.get("installed")]
-                items.append(("Play as a PC port", (
-                    f"{port_tile_name(here_p[0]['installed'])} is set up" if here_p else
-                    f"{len(ports)} made from this game: on your own, co-op or online"),
-                    lambda: self.port_modes(game)))
+                if here_p:
+                    # Set up: straight to it (play, with mods or not, its mods),
+                    # its saves its own; the other ports from there.
+                    items.append(("Play as a PC port", (
+                        f"{port_tile_name(here_p[0]['installed'])}  ·  its own saves" +
+                        (f"  ·  {len(ports) - 1} other port{'s' if len(ports) > 2 else ''}"
+                         if len(ports) > 1 else "")),
+                        lambda: self.port_page(here_p[0], back_to=lambda: self.open_game(
+                            game, focus="Play as a PC port"))))
+                    if len(ports) > 1:
+                        items.append(("Other PC ports", "On your own, co-op or online",
+                                      lambda: self.port_modes(game)))
+                else:
+                    items.append(("Play as a PC port",
+                                  f"{len(ports)} made from this game: on your own, co-op or "
+                                  "online", lambda: self.port_modes(game)))
             items.append(("Saves", "Older saves, and which to keep after playing in two places",
                           lambda: self.saves_for(game)))
             if game["system"] in ach.RA_SYSTEMS and achievements_on():
@@ -16422,7 +16599,7 @@ def ui_classes():
         def dl_text(self):
             d = self.downloading
             if not d:
-                return ""
+                return self.port_batch_text()
             pct = int(100 * d.get("done", 0) / max(d.get("total", 1), 1))
             text = f"Downloading {d['game']['title']} {pct}%"
             if self.queue:
@@ -16444,7 +16621,7 @@ def ui_classes():
                         lab.set_text(f"Downloading {int(100 * d['done'] / d['total'])}%")
                     elif gid in waiting:
                         lab.set_text("Waiting to download")
-            return bool(self.downloading or self.queue)
+            return bool(self.downloading or self.queue or getattr(self, "port_batch", None))
 
         def cancel_download(self, game):
             self.pending_mods.pop(game["id"], None)    # no game: no mod

@@ -31,6 +31,7 @@ os.environ["HOME"] = HOME
 os.environ["CACHY_DECOMPS_TOOL"] = ""    # never the expansion added on this PC
 os.environ["CACHY_DOLPHIN_TOOL"] = ""    # never this PC's Dolphin: a test brings its own
 os.environ["CACHY_GAME_MENU"] = "off"      # never a menu over a real game
+os.environ["CACHY_EMULATOR_MODS"] = "on"   # emulator-game mods tested (off by default)
 os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
 os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
 os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
@@ -4258,7 +4259,7 @@ def test_mods_need_the_game():
     check("every mod is listed (not just the first 200), under its group's heading",
           (len(find), [r for r in find if not r.startswith("Mod ")][:4]),
           (250 + 2 + 3, ["GameBanana", "Play it differently  ·  randomizers, co-op and "
-                         "online, new levels and quests, challenges", "Everything else",
+                         "online, new levels and quests, challenges", "More mods",
                          "Button icons and menus  ·  other controllers' buttons, HUD and "
                          "menu swaps"]))
     check("and the page says adding one downloads the game first",
@@ -4277,6 +4278,96 @@ def test_mods_need_the_game():
           (seen.get("added"), seen.get("notes"), seen.get("left")),
           ([("gb-0", 31)], ["Mod 0 is on"], {}))
     check("nothing went wrong on the screens", seen.get("errors"), None)
+
+
+def test_port_mods_and_setup():
+    print("PC ports: mods grouped, emulator mods off by default, every port set up at once")
+    real_env = os.environ.pop("CACHY_EMULATOR_MODS", None)
+    g._EMU_MODS["at"] = -1e9
+    gc = {"id": "gc-x", "system": "gc", "title": "X"}
+    check("emulator games take no mods unless switched on in Settings",
+          g.mods_supported(gc), False)
+    os.environ["CACHY_EMULATOR_MODS"] = "on"
+    check("switched on, they do", g.mods_supported(gc), True)
+    check("a PC port is never an emulator game", g.mods_supported({**gc, "port": True}), False)
+    ts = [{"name": "MMRecompRando", "categories": ["Mods"], "description": ""},
+          {"name": "Camera Fixes", "categories": ["Mods"]},
+          {"name": "Hero Mode", "categories": ["Mods"], "description": "Double damage"},
+          {"name": "EZ Text Replacer API", "categories": ["Libraries"]},
+          {"name": "MMN64HD", "categories": ["Textures"]},
+          {"name": "Owls Never Quit", "categories": ["Mods"],
+           "description": "Adds a new game mode with harder enemies"},
+          {"name": "Link Model", "categories": ["Models"]},
+          {"name": "Cool Pack", "categories": ["Modpacks"]}]
+    check("Thunderstore mods: randomizers and new modes first, helper mods apart",
+          [g.mod_group(m) for m in ts],
+          ["play", "fixes", "play", "needed", "looks", "play", "characters", "play"])
+    rows = [
+        {"slug": "a-linux", "owned": ["g1"], "takes_mods": True, "linux": True,
+         "project": "A Linux", "build": {"os": "linux"}},
+        {"slug": "a-win", "owned": ["g1"], "takes_mods": False, "recommended": True,
+         "project": "A Win", "build": {"os": "windows"}},
+        {"slug": "b-none", "owned": ["g2"], "takes_mods": True, "project": "B",
+         "build": {"none": True}},
+        {"slug": "c-win", "owned": ["g3"], "takes_mods": False, "project": "C",
+         "build": {"os": "windows"}},
+        {"slug": "d-here", "owned": ["g4"], "takes_mods": True, "project": "D",
+         "installed": {"version": "1"}, "build": {"os": "linux"}},
+        {"slug": "d-other", "owned": ["g4"], "takes_mods": True, "project": "D2",
+         "build": {"os": "linux"}}]
+    games = [{"id": f"g{n}", "title": f"Game {n}", "system": "n64"} for n in range(1, 5)]
+    check("one port for each game without one: the catalog's pick, none with no PC build",
+          [r["slug"] for r in g.one_port_per_game(rows, games)], ["a-win", "c-win"])
+    check("only those that take mods", [r["slug"] for r in g.one_port_per_game(
+        rows, games, mods_only=True)], ["a-linux"])
+    if not broadway():
+        print("  (skipped: no broadwayd)")
+    else:
+        GLib, Gdk, Gtk, _ = g._gtk()
+        _, Store, _ = g.ui_classes()
+        log = os.path.join(HOME, "decomps-calls.log")
+        tool = os.path.join(HOME, "fake-decomps")
+        write(tool, "#!/bin/sh\necho \"$@\" >> '%s'\nsleep 1\n[ \"$2\" = c-win ] && "
+                    "{ echo 'cachy-console-decomps: your file is the wrong version' >&2; "
+                    "exit 1; }\nexit 0\n" % log)
+        os.chmod(tool, 0o755)
+        os.environ["CACHY_DECOMPS_TOOL"] = tool
+        st = Store()
+        st.refresh = st.tidy_tiles = st.read_saves = st.art_worker = lambda: None
+        st.games = games
+        seen = {}
+
+        def texts(w):
+            out = [w.get_text()] if isinstance(w, Gtk.Label) and w.get_text() else []
+            if isinstance(w, Gtk.Container):
+                for c in w.get_children():
+                    out += texts(c)
+            return out
+        steps = [lambda: st.setup_many(g.one_port_per_game(rows, games), ""),
+                 until(lambda: "Set them all up" in " ".join(texts(st.win))),
+                 lambda: seen.update(ask=" ".join(texts(st.win))),
+                 lambda: st.on_action("a"),
+                 lambda: seen.update(busy=st.port_batch_text()),
+                 until(lambda: getattr(st, "port_batch", 1) is None, 200),
+                 lambda: seen.update(note=st.ready_note)]
+        try:
+            run_steps(GLib, st, steps, seen)
+        finally:
+            os.environ["CACHY_DECOMPS_TOOL"] = ""
+        st.win.destroy()
+        check("asked once, naming the ports", ("Set up 2 PC ports" in seen.get("ask", ""),
+                                               "A Win, C" in seen.get("ask", "")), (True, True))
+        check("set up one at a time in the background", seen.get("busy", "")[:30],
+              "Setting up PC ports 1 of 2: A ")
+        check("each through the expansion's install", read(log).split("\n")[:2],
+              ["install a-win", "install c-win"])
+        check("then what was set up and what was skipped, and why", seen.get("note"),
+              "1 PC port set up  ·  1 skipped: C (your file is the wrong version)")
+        check("no screen errors", seen.get("errors"), None)
+    if real_env is None:
+        os.environ.pop("CACHY_EMULATOR_MODS", None)
+    else:
+        os.environ["CACHY_EMULATOR_MODS"] = real_env
 
 
 def test_online_screen():
@@ -5482,7 +5573,7 @@ for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_
              test_device_player_and_fetch_ahead, test_save_watcher,
              test_on_this_pc_sections_and_search, test_emulator_mods,
              test_mod_folders_dolphin_azahar, test_mods_cemu_playstation_patches, test_emulator_mods_safety,
-             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_online_screen, test_mod_ids_hard_cases,
+             test_mod_sessions, test_game_mods_screens, test_mods_need_the_game, test_port_mods_and_setup, test_online_screen, test_mod_ids_hard_cases,
              test_mods_each_console, test_gamecube_file_mods, test_mod_review_cases,
              test_wii_file_mods):
     try:
