@@ -92,6 +92,7 @@ emudeck = _load("cc_emudeck", f"{NAME}-emudeck")
 shortcut = _load("cc_shortcut", f"{NAME}-shortcut")
 ctl = _load("cc_controllers", f"{NAME}-controllers")
 ach = _load("cc_achievements", f"{NAME}-achievements")
+gamemenu = _load("cc_gamemenu", f"{NAME}-gamemenu")
 
 HOME = os.path.expanduser("~")
 STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or os.path.join(HOME, ".local", "state"),
@@ -5180,6 +5181,15 @@ class Session:
                 except OSError as exc:
                     self.log(f"The mods could not be taken out yet: {exc}")
             raise
+        # The menu over the game (hold Select), in console mode only.
+        menu = None
+        menu_here = gamemenu.wanted(self.cfg)
+        if menu_here:
+            try:
+                gamemenu.bind(self.emu)
+                argv = argv[:1] + gamemenu.extra_args(self.emu) + argv[1:]
+            except OSError as exc:
+                self.log(f"The in-game menu's keys could not be put in place: {exc}")
         self.log("Starting: " + " ".join(shlex.quote(a) for a in argv))
         eden_before = eden_launched() if self.emu == "eden" else None
         started = time.time()
@@ -5187,8 +5197,19 @@ class Session:
             proc = subprocess.Popen(argv, env={**os.environ, **env})
             if popups:
                 ach.start_watch(proc.pid, log=self.log)
+            if menu_here:
+                how = ctl.program(self.emu) if self.emu in ctl.PROGRAMS else None
+                menu = gamemenu.start(proc.pid, self.emu, self.base.get("title", ""),
+                                      how[1] if how and how[0] == "flatpak" else None,
+                                      log=self.log)
             code = proc.wait()
         finally:
+            if menu is not None:
+                menu.terminate()
+                try:
+                    menu.wait(5)
+                except subprocess.TimeoutExpired:
+                    menu.kill()
             if self.emu == "cemu":
                 try:
                     put_back_cemu_players(cemu_folder, log=self.log)

@@ -30,6 +30,7 @@ HOME = tempfile.mkdtemp(prefix="cc-games-")
 os.environ["HOME"] = HOME
 os.environ["CACHY_DECOMPS_TOOL"] = ""    # never the expansion added on this PC
 os.environ["CACHY_DOLPHIN_TOOL"] = ""    # never this PC's Dolphin: a test brings its own
+os.environ["CACHY_GAME_MENU"] = "off"      # never a menu over a real game
 os.environ["XDG_CONFIG_HOME"] = os.path.join(HOME, ".config")
 os.environ["XDG_STATE_HOME"] = os.path.join(HOME, ".local", "state")
 os.environ["CACHY_EMULATOR_PATH"] = os.environ["CACHY_FLATPAK_APPS"] = ""   # not this PC's own
@@ -410,6 +411,43 @@ def test_remove_mode():
     check("continued", read(sav), "som\nsom-2\n")
     quiet(g.cmd_mode, argparse.Namespace(id=game["id"], mode="default"))
     check("back to the default", g.game_mode(game), "keep")
+
+
+def test_game_menu_wiring():
+    print("The in-game menu: started beside the emulator in console mode only")
+    game = snes("Secret of Mana (USA)")
+    gm = g.gamemenu
+    real = (gm.wanted, gm.bind, gm.extra_args, gm.start)
+    calls = {"bind": [], "start": [], "stopped": 0}
+
+    class FakeMenu:
+        def terminate(self):
+            calls["stopped"] += 1
+
+        def wait(self, timeout=None):
+            return 0
+    gm.wanted = lambda cfg=None: ":7"
+    gm.bind = lambda emu: calls["bind"].append(emu) or {"save"}
+    gm.extra_args = lambda emu: ["--appendconfig=/menu.cfg"] if emu == "retroarch" else []
+    gm.start = lambda pid, emu, title="", flatpak=None, log=None: (
+        calls["start"].append((emu, title, isinstance(pid, int))) or FakeMenu())
+    try:
+        code, out = play(game, "Alex", save="continue", fake="menu")
+        check("played", code, 0)
+        check("the emulator's keys put in place first", calls["bind"], ["retroarch"])
+        check("RetroArch got the menu's settings file", "--appendconfig=/menu.cfg" in read(LOG),
+              True)
+        check("the menu started with the game's pid, emulator and title", calls["start"],
+              [("retroarch", game["title"], True)])
+        check("and stopped when the game ended", calls["stopped"], 1)
+        gm.wanted = lambda cfg=None: None
+        calls.update(bind=[], start=[])
+        open(LOG, "w").close()
+        code, out = play(game, "Alex", save="continue", fake="menu-2")
+        check("on the desktop: no keys, no args, no menu",
+              (calls["bind"], calls["start"], "--appendconfig" in read(LOG)), ([], [], False))
+    finally:
+        gm.wanted, gm.bind, gm.extra_args, gm.start = real
 
 
 def test_nas_offline():
@@ -5161,7 +5199,7 @@ def test_without_emudeck():
 
 
 for test in (test_titles, test_without_emudeck, test_parsers_and_commands, test_eden_first_and_online, test_controller_settings, test_scan, test_keep_mode_and_saves,
-             test_remove_mode, test_nas_offline, test_whole_folder_emulator, test_folder_game,
+             test_remove_mode, test_game_menu_wiring, test_nas_offline, test_whole_folder_emulator, test_folder_game,
              test_copy_safety, test_steam, test_live_tiles, test_standard_and_rules,
              test_gamepad, test_players, test_nas_shares, test_several_folders,
              test_esde, test_pocket, test_save_forms,

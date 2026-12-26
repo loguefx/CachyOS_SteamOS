@@ -1,0 +1,1043 @@
+#!/usr/bin/env python3
+"""The menu over a game in console mode: hold Select for a second.
+
+    Resume · Save state · Load state · Take a screenshot · Change controls ·
+    Quit to the Library
+
+cachy-console-games starts this beside the emulator (`run --pid PID --emu KEY`)
+when a game is played in console mode, and only then: everything here goes to
+gamescope's own X display, where the game has the focus, never to the desktop,
+where someone at the desk could be typing.
+
+Select (View, Back, Minus) held on its own for a second opens it. A tap still
+reaches the game, and Select pressed with another button is one of EmuDeck's
+hotkeys (Select + R1 saves a state...), so that never opens it.
+
+While it is open the game is paused: its processes are stopped (SIGSTOP) and
+the controllers are grabbed (EVIOCGRAB), so neither the game nor Steam's
+virtual pad passes on the presses that work the menu. They are let go only
+once every button is up again.
+
+Each item reaches the emulator the way its own hotkeys do. Before the game
+starts, bind() adds keys to the emulator's hotkeys, beside EmuDeck's Select
+combos (which keep working): Dolphin, PCSX2, DuckStation and PPSSPP. Those
+keys are then pressed on gamescope's display with XTEST. Modifier keys don't
+carry over XTEST there (Shift+F1 arrives as F1), so the keys are plain ones
+nothing else uses: Page Up, Page Down, Scroll Lock and Pause. RetroArch takes its
+network commands instead (turned on for this game only, with
+--appendconfig), because with EmuDeck's hotkey-enable button no keyboard
+hotkey works without Select held down. The screenshot is gamescope's own, so
+it works over every emulator.
+
+usage: cachy-console-gamemenu run --pid PID --emu dolphin [--flatpak ID] [--title T]
+       cachy-console-gamemenu bind EMU
+"""
+
+import argparse
+import glob
+import os
+import re
+import shutil
+import signal
+import socket
+import struct
+import sys
+import threading
+import time
+
+NAME = "cachy-console"
+HOME = os.path.expanduser("~")
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE_DIR = os.path.join(os.environ.get("XDG_STATE_HOME") or
+                         os.path.join(HOME, ".local", "state"), NAME, "gamemenu")
+PICTURES = os.environ.get("CACHY_PICTURES") or os.path.join(HOME, "Pictures")
+
+HOLD = 1.0                      # seconds Select is held on its own
+QUIT_WAIT = 20.0                # the emulator's own quit, before SIGTERM
+TERM_WAIT = 10.0
+
+# The keys pressed for each action (X keysym names): Page Up, Page Down,
+# Scroll Lock, Pause. Keypad keys reach Dolphin but not DuckStation over
+# XTEST (measured), and these four are bound to nothing by EmuDeck.
+KEYS = {"save": "Prior", "load": "Next", "menu": "Scroll_Lock", "quit": "Pause"}
+
+# Dolphin names keys by X keysym, on its X keyboard device (measured: neither
+# a bare key nor "Virtual core keyboard" works in an expression whose device
+# is the controller).
+DOLPHIN_KEYBOARD = "XInput2/0/Virtual core pointer"
+DOLPHIN_HOTKEYS = {"save": "Save State/Save to Selected Slot",
+                   "load": "Load State/Load from Selected Slot",
+                   "quit": "General/Stop"}
+# PCSX2 and DuckStation: "Keyboard/<Qt name>", several bindings per hotkey as
+# repeated lines.
+QT_KEYS = {"Prior": "PageUp", "Next": "PageDown", "Scroll_Lock": "ScrollLock",
+           "Pause": "Pause"}
+QT_HOTKEYS = {
+    "pcsx2": {"save": "SaveStateToSlot", "load": "LoadStateFromSlot",
+              "menu": "OpenPauseMenu", "quit": "ShutdownVM"},
+    "duckstation": {"save": "SaveSelectedSaveState", "load": "LoadSelectedSaveState",
+                    "menu": "OpenPauseMenu", "quit": "PowerOff"},
+}
+# PPSSPP: "<device>-<key code>", comma separated; device 1 is the keyboard,
+# key codes are Android's.
+PPSSPP_KEYS = {"Prior": 92, "Next": 93, "Scroll_Lock": 116, "Pause": 121}
+PPSSPP_HOTKEYS = {"save": "Save State", "load": "Load State", "menu": "Pause",
+                  "quit": "Exit App"}
+RETROARCH_PORT = 55355
+RETROARCH_COMMANDS = {"save": "SAVE_STATE", "load": "LOAD_STATE", "menu": "MENU_TOGGLE",
+                      "quit": "QUIT"}
+
+
+def say(msg=""):
+    print(msg, flush=True)
+
+
+def _load(module, filename):
+    import importlib.machinery
+    import importlib.util
+    loader = importlib.machinery.SourceFileLoader(module, os.path.join(HERE, filename))
+    mod = importlib.util.module_from_spec(importlib.util.spec_from_loader(module, loader))
+    loader.exec_module(mod)
+    return mod
+
+
+_CTL = None
+
+
+def ctl():
+    global _CTL
+    if _CTL is None:
+        _CTL = _load("cc_controllers_gm", f"{NAME}-controllers")
+    return _CTL
+
+
+# ---- the emulators' hotkeys -----------------------------------------------------------
+
+def _read(path):
+    try:
+        with open(path, encoding="utf-8", errors="surrogateescape") as fh:
+            return fh.read()
+    except FileNotFoundError:
+        return None
+
+
+def _write(path, text):
+    """All or nothing: a half-written settings file is never left behind."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    tmp = f"{path}.cachy-console.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8", errors="surrogateescape") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        if os.path.exists(path):
+            shutil.copymode(path, tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+def _section(lines, name):
+    """(first line inside [name], the line after its last), or None."""
+    start = None
+    for i, line in enumerate(lines):
+        s = line.strip()
+        if s.startswith("[") and s.endswith("]"):
+            if start is not None:
+                return start, i
+            if s[1:-1].strip() == name:
+                start = i + 1
+    return (start, len(lines)) if start is not None else None
+
+
+def _key_of(line):
+    return line.split("=", 1)[0].strip() if "=" in line and \
+        not line.lstrip().startswith((";", "#")) else None
+
+
+def edit_ini(text, section, change):
+    """text with [section]'s lines run through change(lines) -> lines; the
+    section is made at the end when the file has none."""
+    lines = (text or "").splitlines()
+    where = _section(lines, section)
+    if where is None:
+        if lines and lines[-1].strip():
+            lines.append("")
+        lines.append(f"[{section}]")
+        where = (len(lines), len(lines))
+    start, end = where
+    body = lines[start:end]
+    # keep blank lines between sections where they were
+    trail = []
+    while body and not body[-1].strip():
+        trail.insert(0, body.pop())
+    new = change(body)
+    lines[start:end] = new + trail
+    return "\n".join(lines) + "\n"
+
+
+def bind_dolphin(path):
+    token = {a: f"`{DOLPHIN_KEYBOARD}:{KEYS[a]}`" for a in DOLPHIN_HOTKEYS}
+
+    def change(body):
+        body = list(body)
+        for action, key in DOLPHIN_HOTKEYS.items():
+            for i, line in enumerate(body):
+                if _key_of(line) == key:
+                    value = line.split("=", 1)[1].strip()
+                    if token[action] not in value:
+                        value = f"{value} | {token[action]}" if value else token[action]
+                        body[i] = f"{key} = {value}"
+                    break
+            else:
+                body.append(f"{key} = {token[action]}")
+        return body
+    text = _read(path)
+    new = edit_ini(text, "Hotkeys", change)
+    if new != text:
+        _write(path, new)
+    return set(DOLPHIN_HOTKEYS)
+
+
+def bind_qt(path, names):
+    def change(body):
+        body = list(body)
+        for action, name in names.items():
+            want = f"Keyboard/{QT_KEYS[KEYS[action]]}"
+            have = [line.split("=", 1)[1].strip() for line in body if _key_of(line) == name]
+            if want in have:
+                continue
+            last = max((i for i, line in enumerate(body) if _key_of(line) == name),
+                       default=len(body) - 1)
+            body.insert(last + 1, f"{name} = {want}")
+        return body
+    text = _read(path)
+    if text is None:
+        return set()           # never run yet: its own defaults are made on first start
+    new = edit_ini(text, "Hotkeys", change)
+    if new != text:
+        _write(path, new)
+    return set(names)
+
+
+def bind_ppsspp(path):
+    def change(body):
+        body = list(body)
+        for action, key in PPSSPP_HOTKEYS.items():
+            code = f"1-{PPSSPP_KEYS[KEYS[action]]}"
+            for i, line in enumerate(body):
+                if _key_of(line) == key:
+                    value = line.split("=", 1)[1].strip()
+                    if code not in [v.strip() for v in value.split(",")]:
+                        body[i] = f"{key} = {value + ',' if value else ''}{code}"
+                    break
+            else:
+                body.append(f"{key} = {code}")
+        return body
+    text = _read(path)
+    if text is None:
+        return set()
+    new = edit_ini(text, "ControlMapping", change)
+    if new != text:
+        _write(path, new)
+    return set(PPSSPP_HOTKEYS)
+
+
+def retroarch_config():
+    """The extra settings RetroArch is started with for a game played here."""
+    path = os.path.join(STATE_DIR, "retroarch.cfg")
+    text = f'network_cmd_enable = "true"\nnetwork_cmd_port = "{RETROARCH_PORT}"\n'
+    if _read(path) != text:
+        _write(path, text)
+    return path
+
+
+def duckstation_settings():
+    """DuckStation's settings: ~/.config/duckstation when that is there (newer
+    versions), else the older ~/.local/share/duckstation it keeps using."""
+    config = os.path.join(os.environ.get("XDG_CONFIG_HOME") or os.path.join(HOME, ".config"),
+                          "duckstation", "settings.ini")
+    if os.path.exists(config):
+        return config
+    return os.path.join(ctl().data_dir("duckstation"), "settings.ini")
+
+
+def hotkey_files():
+    c = ctl()
+    return {
+        "dolphin": os.path.join(c.conf_dir("dolphin"), "Hotkeys.ini"),
+        "pcsx2": os.path.join(c.conf_dir("pcsx2"), "inis", "PCSX2.ini"),
+        "duckstation": duckstation_settings(),
+        "ppsspp": os.path.join(c.conf_dir("ppsspp"), "PSP", "SYSTEM", "controls.ini"),
+    }
+
+
+def bind(emu, files=None):
+    """The menu's keys in the emulator's hotkeys; the actions it then takes."""
+    files = files or hotkey_files()
+    if emu == "dolphin":
+        return bind_dolphin(files["dolphin"])
+    if emu in QT_HOTKEYS:
+        return bind_qt(files[emu], QT_HOTKEYS[emu])
+    if emu == "ppsspp":
+        return bind_ppsspp(files["ppsspp"])
+    if emu == "retroarch":
+        return set(RETROARCH_COMMANDS)
+    return set()
+
+
+def extra_args(emu):
+    """What the emulator's command line gets for the menu."""
+    if emu == "retroarch":
+        return [f"--appendconfig={retroarch_config()}"]
+    return []
+
+
+def items(actions):
+    """[(action, label)] the menu shows, for what the emulator takes."""
+    out = [("resume", "Resume")]
+    if "save" in actions:
+        out.append(("save", "Save state"))
+    if "load" in actions:
+        out.append(("load", "Load state"))
+    out.append(("screenshot", "Take a screenshot"))
+    if "menu" in actions:
+        out.append(("menu", "Change controls"))
+    out.append(("quit", "Quit to the Library"))
+    return out
+
+
+# ---- the game's processes -------------------------------------------------------------
+
+def _children():
+    kids = {}
+    for name in os.listdir("/proc"):
+        if not name.isdigit():
+            continue
+        try:
+            with open(f"/proc/{name}/stat") as fh:
+                ppid = int(fh.read().rsplit(")", 1)[1].split()[1])
+        except (OSError, ValueError, IndexError):
+            continue
+        kids.setdefault(ppid, []).append(int(name))
+    return kids
+
+
+def game_pids(pid, flatpak=None):
+    """The emulator's processes: started from pid, and for a flatpak, every
+    process in its sandbox's own scope (they aren't pid's children)."""
+    kids, out, todo = _children(), set(), [pid]
+    while todo:
+        p = todo.pop()
+        if p in out:
+            continue
+        out.add(p)
+        todo += kids.get(p, [])
+    if flatpak:
+        mark = f"app-flatpak-{flatpak}-"
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            try:
+                with open(f"/proc/{name}/cgroup") as fh:
+                    if mark in fh.read():
+                        out.add(int(name))
+            except OSError:
+                continue
+    out.discard(os.getpid())
+    out.discard(os.getppid())
+    return out
+
+
+def signal_all(pids, sig):
+    for p in pids:
+        try:
+            os.kill(p, sig)
+        except OSError:
+            pass
+
+
+def alive(pid):
+    try:
+        with open(f"/proc/{pid}/stat") as fh:
+            return fh.read().rsplit(")", 1)[1].split()[0] != "Z"
+    except (OSError, IndexError):
+        return False
+
+
+# ---- the controllers ------------------------------------------------------------------
+
+EV_KEY, EV_ABS = 0x01, 0x03
+BTN_SELECT = 0x13a
+BUTTONS = {0x130: "a", 0x131: "b", 0x13b: "start", BTN_SELECT: "select",
+           0x220: "up", 0x221: "down", 0x222: "left", 0x223: "right"}
+ABS_Y, ABS_HAT0Y = 0x01, 0x11
+EVIOCGRAB = 0x40044590
+EVENT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT)
+
+
+def gamepad_nodes(sys_input="/sys/class/input", dev_root="/dev/input"):
+    nodes = []
+    try:
+        names = sorted(os.listdir(sys_input))
+    except OSError:
+        return nodes
+    for name in names:
+        if not name.startswith("event"):
+            continue
+        try:
+            with open(os.path.join(sys_input, name, "device", "capabilities", "key")) as fh:
+                words = fh.read().split()
+        except OSError:
+            continue
+        bits = 0
+        for word in words:
+            bits = (bits << 64) | int(word, 16)
+        if bits >> 0x130 & 1:          # BTN_SOUTH: a gamepad
+            nodes.append(os.path.join(dev_root, name))
+    return nodes
+
+
+class Hold:
+    """Select held on its own for HOLD seconds, from button events of every
+    controller (Steam's virtual pad repeats the real one's: same button)."""
+
+    def __init__(self, hold=HOLD):
+        self.hold, self.since, self.fired = hold, None, False
+        self.down = set()
+
+    def key(self, code, value, now):
+        if value == 1:
+            self.down.add(code)
+            if code == BTN_SELECT:
+                if self.since is None and not (self.down - {BTN_SELECT}):
+                    self.since, self.fired = now, False
+            else:
+                self.since = None              # a Select combo: EmuDeck's hotkey
+        elif value == 0:
+            self.down.discard(code)
+            if code == BTN_SELECT:
+                self.since, self.fired = None, False
+
+    def due(self, now):
+        if self.since is not None and not self.fired and now - self.since >= self.hold:
+            self.fired = True
+            return True
+        return False
+
+
+class Pads:
+    """Every controller's events, read in one thread; grabbed while the menu
+    is open so the game sees none of them."""
+
+    def __init__(self, nodes=gamepad_nodes):
+        self.find, self.fds, self.grabbed = nodes, {}, False
+        self.centre = {}                 # fd -> (middle, half) of its left stick's up/down
+        self.lock = threading.Lock()
+        self.rescan()
+
+    def rescan(self):
+        with self.lock:
+            want = set(self.find())
+            for fd, node in list(self.fds.items()):
+                if node not in want:
+                    os.close(fd)
+                    del self.fds[fd]
+            have = set(self.fds.values())
+            for node in want - have:
+                try:
+                    fd = os.open(node, os.O_RDONLY | os.O_NONBLOCK)
+                except OSError:
+                    continue
+                self.fds[fd] = node
+                self._range(fd)
+                if self.grabbed:
+                    self._grab(fd, True)
+
+    def _range(self, fd):
+        import fcntl
+        try:
+            buf = bytearray(24)
+            fcntl.ioctl(fd, 0x80184540 + ABS_Y, buf)          # EVIOCGABS(ABS_Y)
+            _value, lo, hi = struct.unpack("iii", bytes(buf[:12]))
+            if hi > lo:
+                self.centre[fd] = ((lo + hi) / 2, (hi - lo) / 2)
+        except OSError:
+            pass
+
+    def _grab(self, fd, on):
+        import fcntl
+        try:
+            fcntl.ioctl(fd, EVIOCGRAB, 1 if on else 0)
+        except OSError:
+            pass
+
+    def grab(self, on):
+        with self.lock:
+            self.grabbed = on
+            for fd in self.fds:
+                self._grab(fd, on)
+
+    def any_down(self):
+        """Is any button held on any controller (EVIOCGKEY)?"""
+        import fcntl
+        with self.lock:
+            for fd in self.fds:
+                buf = bytearray(96)
+                try:
+                    fcntl.ioctl(fd, 0x80604518, buf)       # EVIOCGKEY(96)
+                except OSError:
+                    continue
+                if any(buf[0x130 // 8:]):
+                    return True
+        return False
+
+    def events(self, timeout=0.2):
+        import select
+        with self.lock:
+            fds = list(self.fds)
+        if not fds:
+            time.sleep(timeout)
+            return []
+        try:
+            ready, _, _ = select.select(fds, [], [], timeout)
+        except (OSError, ValueError):
+            return []
+        out = []
+        for fd in ready:
+            try:
+                data = os.read(fd, EVENT_SIZE * 64)
+            except BlockingIOError:
+                continue
+            except OSError:
+                with self.lock:
+                    self.fds.pop(fd, None)
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+                continue
+            for i in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+                _s, _us, etype, code, value = struct.unpack(EVENT, data[i:i + EVENT_SIZE])
+                out.append((fd, etype, code, value))
+        return out
+
+
+class Nav:
+    """Menu presses from events: a, b, start, select, up, down (D-pad, hat or
+    left stick). A repeat within 150 ms (the same press from two devices) is
+    dropped."""
+
+    def __init__(self, centre=None):
+        self.last, self.at, self.stick = None, 0.0, {}
+        self.centre = centre if centre is not None else {}
+
+    def feed(self, fd, etype, code, value, now):
+        name = None
+        if etype == EV_KEY and value == 1 and code in BUTTONS:
+            name = BUTTONS[code]
+        elif etype == EV_ABS and code == ABS_HAT0Y and value:
+            name = "up" if value < 0 else "down"
+        elif etype == EV_ABS and code == ABS_Y and fd in self.centre:
+            mid, half = self.centre[fd]
+            pos = (value - mid) / half
+            was = self.stick.get(fd, 0)
+            now_dir = -1 if pos < -0.6 else 1 if pos > 0.6 else 0
+            self.stick[fd] = now_dir if abs(pos) > 0.3 else 0
+            if now_dir and now_dir != was:
+                name = "up" if now_dir < 0 else "down"
+        if not name:
+            return None
+        if name == self.last and now - self.at < 0.15:
+            return None
+        self.last, self.at = name, now
+        return name
+
+
+# ---- doing it -------------------------------------------------------------------------
+
+def press_key(display_name, keysym):
+    from Xlib import X, XK, display as xdisplay
+    from Xlib.ext import xtest
+    d = xdisplay.Display(display_name)
+    try:
+        code = d.keysym_to_keycode(XK.string_to_keysym(keysym))
+        if not code:
+            raise OSError(f"no key {keysym} on the display")
+        xtest.fake_input(d, X.KeyPress, code)
+        d.sync()
+        time.sleep(0.12)                 # held long enough for a polled hotkey
+        xtest.fake_input(d, X.KeyRelease, code)
+        d.sync()
+    finally:
+        d.close()
+
+
+def retroarch_command(cmd, port=RETROARCH_PORT):
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as s:
+        s.sendto(cmd.encode(), ("127.0.0.1", port))
+
+
+def screenshot(display_name, title, wait=6.0, shots="/tmp"):
+    """gamescope's own screenshot, moved to Pictures/Cachy Console/<game>/."""
+    from Xlib import X, Xatom, display as xdisplay
+    started = time.time()
+    d = xdisplay.Display(display_name)
+    try:
+        root = d.screen().root
+        root.change_property(d.intern_atom("GAMESCOPECTRL_REQUEST_SCREENSHOT"),
+                             Xatom.CARDINAL, 32, [1], X.PropModeReplace)
+        d.sync()
+    finally:
+        d.close()
+    end = started + wait
+    while time.time() < end:
+        found = [p for p in glob.glob(os.path.join(shots, "gamescope*.png"))
+                 if os.path.getmtime(p) >= started - 1]
+        if found:
+            src = max(found, key=os.path.getmtime)
+            size = -1
+            while time.time() < end:           # written out?
+                now = os.path.getsize(src)
+                if now == size and now > 0:
+                    break
+                size = now
+                time.sleep(0.2)
+            return keep_screenshot(src, title)
+        time.sleep(0.2)
+    raise OSError("gamescope didn't take the screenshot")
+
+
+def keep_screenshot(src, title, now=None):
+    safe = re.sub(r'[\\/:*?"<>|\x00-\x1f]+', " ", title or "Game")
+    safe = re.sub(r"\s+", " ", safe).strip() or "Game"
+    folder = os.path.join(PICTURES, "Cachy Console", safe)
+    os.makedirs(folder, exist_ok=True)
+    stamp = time.strftime("%Y-%m-%d %H-%M-%S", time.localtime(now))
+    dest = os.path.join(folder, f"{safe} {stamp}.png")
+    n = 1
+    while os.path.exists(dest):
+        n += 1
+        dest = os.path.join(folder, f"{safe} {stamp} ({n}).png")
+    shutil.move(src, dest)
+    return dest
+
+
+def polite_close(display_name, pids):
+    """Ask the emulator's windows to close, as their X would."""
+    from Xlib import X, display as xdisplay, protocol
+    d = xdisplay.Display(display_name)
+    try:
+        root = d.screen().root
+        pid_atom = d.intern_atom("_NET_WM_PID")
+        protocols = d.intern_atom("WM_PROTOCOLS")
+        delete = d.intern_atom("WM_DELETE_WINDOW")
+        todo, asked = list(root.query_tree().children), 0
+        while todo:
+            w = todo.pop()
+            try:
+                prop = w.get_full_property(pid_atom, X.AnyPropertyType)
+                todo += w.query_tree().children
+            except Exception:  # noqa: BLE001 -- a window gone meanwhile
+                continue
+            if prop and prop.value and prop.value[0] in pids:
+                ev = protocol.event.ClientMessage(window=w, client_type=protocols,
+                                                  data=(32, [delete, X.CurrentTime, 0, 0, 0]))
+                w.send_event(ev)
+                asked += 1
+        d.sync()
+        return asked
+    finally:
+        d.close()
+
+
+def confirm_box(display_name, pids):
+    """Is one of the game's windows an "are you sure?" box (a dialog over its
+    own window)? DuckStation asks before it closes; the menu has asked already,
+    and a box like that can't be answered with a controller."""
+    from Xlib import X, display as xdisplay
+    d = xdisplay.Display(display_name)
+    try:
+        pid_atom = d.intern_atom("_NET_WM_PID")
+        kind = d.intern_atom("_NET_WM_WINDOW_TYPE")
+        dialog = d.intern_atom("_NET_WM_WINDOW_TYPE_DIALOG")
+        for w in d.screen().root.query_tree().children:
+            try:
+                if w.get_attributes().map_state != X.IsViewable:
+                    continue
+                pid = w.get_full_property(pid_atom, X.AnyPropertyType)
+                types = w.get_full_property(kind, X.AnyPropertyType)
+                if pid and pid.value[0] in pids and types and dialog in types.value and \
+                        w.get_wm_transient_for():
+                    return True
+            except Exception:  # noqa: BLE001 -- a window gone meanwhile
+                continue
+        return False
+    finally:
+        d.close()
+
+
+class Menu:
+    """The menu, drawn as a gamescope overlay."""
+
+    CSS = b"""
+window.gm-overlay { background-color: rgba(0, 0, 0, 0.55); }
+.gm-card { background-color: rgba(23, 26, 33, 0.97); border-radius: 18px;
+           border: 1px solid rgba(255, 255, 255, 0.10); padding: 26px 30px; }
+.gm-title { color: #ffffff; font-size: 26px; font-weight: 700; }
+.gm-sub { color: #8fb8ff; font-size: 14px; font-weight: 700; letter-spacing: 1px; }
+.gm-item { color: #c4c9d4; font-size: 22px; padding: 10px 18px; border-radius: 10px; }
+.gm-item.gm-on { color: #ffffff; background-color: rgba(143, 184, 255, 0.22); }
+.gm-hint { color: #8a909c; font-size: 15px; }
+.gm-toast { background-color: rgba(23, 26, 33, 0.96); border-radius: 14px;
+            border: 1px solid rgba(255, 255, 255, 0.10); padding: 14px 22px;
+            color: #ffffff; font-size: 19px; }
+window.gm-clear { background-color: transparent; }
+"""
+
+    def __init__(self, display_name):
+        os.environ.update(GDK_BACKEND="x11", DISPLAY=display_name)
+        import gi
+        gi.require_version("Gtk", "3.0")
+        gi.require_version("Gdk", "3.0")
+        from gi.repository import GLib, Gdk, Gtk
+        self.GLib, self.Gdk, self.Gtk = GLib, Gdk, Gtk
+        self.name = display_name
+        self.display = Gdk.Display.open(display_name)
+        if self.display is None:
+            raise OSError("gamescope's display can't be opened")
+        self.screen = self.display.get_default_screen()
+        css = Gtk.CssProvider()
+        css.load_from_data(self.CSS)
+        Gtk.StyleContext.add_provider_for_screen(self.screen, css,
+                                                 Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
+        self.win = self.toast_win = None
+        self.labels, self.pos, self.entries = [], 0, []
+
+    def _window(self, cls):
+        Gtk, Gdk = self.Gtk, self.Gdk
+        win = Gtk.Window(type=Gtk.WindowType.TOPLEVEL)
+        win.set_screen(self.screen)
+        win.set_decorated(False)
+        win.set_accept_focus(False)
+        win.set_skip_taskbar_hint(True)
+        win.set_keep_above(True)
+        win.set_type_hint(Gdk.WindowTypeHint.NOTIFICATION)
+        visual = self.screen.get_rgba_visual()
+        if visual:
+            win.set_visual(visual)
+        win.set_app_paintable(True)
+        win.get_style_context().add_class(cls)
+        mon = self.display.get_monitor(0) if self.display.get_n_monitors() else None
+        if mon:
+            geo = mon.get_geometry()
+            win.set_default_size(max(geo.width, 640), max(geo.height, 360))
+        return win
+
+    def _over_game(self, win):
+        from gi.repository import GdkX11
+        win.realize()
+        ach = _load("cc_achievements_gm", f"{NAME}-achievements")
+        ach.mark_overlay(self.name, GdkX11.X11Window.get_xid(win.get_window()))
+        win.show_all()
+
+    def show(self, title, entries):
+        Gtk = self.Gtk
+        self.hide()
+        self.entries, self.pos = entries, 0
+        win = self._window("gm-overlay")
+        card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        card.get_style_context().add_class("gm-card")
+        card.set_halign(Gtk.Align.CENTER)
+        card.set_valign(Gtk.Align.CENTER)
+        card.set_size_request(520, -1)
+        for words, cls in (("PAUSED", "gm-sub"), (title or "Game", "gm-title")):
+            lab = Gtk.Label(label=words, xalign=0)
+            lab.set_ellipsize(3)                 # Pango.EllipsizeMode.END
+            lab.get_style_context().add_class(cls)
+            card.pack_start(lab, False, False, 0)
+        card.pack_start(Gtk.Box(), False, False, 6)
+        self.labels = []
+        for _action, label in entries:
+            lab = Gtk.Label(label=label, xalign=0)
+            lab.get_style_context().add_class("gm-item")
+            card.pack_start(lab, False, False, 0)
+            self.labels.append(lab)
+        hint = Gtk.Label(label="Ⓐ choose    Ⓑ back to the game", xalign=0)
+        hint.get_style_context().add_class("gm-hint")
+        card.pack_start(Gtk.Box(), False, False, 6)
+        card.pack_start(hint, False, False, 0)
+        win.add(card)
+        self.win = win
+        self.move(0)
+        self._over_game(win)
+
+    def move(self, step):
+        if not self.labels:
+            return
+        self.pos = (self.pos + step) % len(self.labels)
+        for i, lab in enumerate(self.labels):
+            ctx = lab.get_style_context()
+            (ctx.add_class if i == self.pos else ctx.remove_class)("gm-on")
+
+    def chosen(self):
+        return self.entries[self.pos][0] if self.entries else "resume"
+
+    def hide(self):
+        if self.win is not None:
+            self.win.destroy()
+            self.win = None
+        self.labels = []
+
+    def toast(self, text, ms=2500):
+        Gtk = self.Gtk
+        if self.toast_win is not None:
+            self.toast_win.destroy()
+        win = self._window("gm-clear")
+        lab = Gtk.Label(label=text)
+        lab.get_style_context().add_class("gm-toast")
+        lab.set_halign(Gtk.Align.END)
+        lab.set_valign(Gtk.Align.START)
+        lab.set_margin_top(40)
+        lab.set_margin_end(40)
+        win.add(lab)
+        self.toast_win = win
+        self._over_game(win)
+
+        def gone():
+            if self.toast_win is win:
+                win.destroy()
+                self.toast_win = None
+            return False
+        self.GLib.timeout_add(ms, gone)
+
+
+class GameMenu:
+    """The whole thing for one game: watch for the hold, pause, show, do."""
+
+    def __init__(self, pid, emu, display_name, title="", flatpak=None, actions=None,
+                 pads=None, menu=None):
+        self.pid, self.emu, self.name = pid, emu, display_name
+        self.title, self.flatpak = title, flatpak
+        self.actions = set(actions if actions is not None else bind(emu))
+        self.pads = pads or Pads()
+        self.menu = menu
+        self.open = False
+        self.paused = set()
+        self.stop = threading.Event()
+
+    # -- pausing --
+    def pause(self):
+        """The game stopped now; the controllers grabbed once Select is let go
+        (grabbed before, Steam would never see it come up and keep it held)."""
+        self.paused = game_pids(self.pid, self.flatpak)
+        signal_all(self.paused, signal.SIGSTOP)
+
+    def grab_when_up(self):
+        if self.open and not self.pads.grabbed and not self.pads.any_down():
+            self.pads.grab(True)
+
+    def resume(self, wait=3.0):
+        """The game going again, once every button is up (or after wait)."""
+        end = time.time() + wait
+        while self.pads.any_down() and time.time() < end:
+            time.sleep(0.03)
+        signal_all(self.paused, signal.SIGCONT)
+        self.paused = set()
+        self.pads.grab(False)
+
+    # -- the actions --
+    def send(self, action):
+        if self.emu == "retroarch":
+            retroarch_command(RETROARCH_COMMANDS[action])
+        else:
+            press_key(self.name, KEYS[action])
+
+    def quit(self):
+        """The emulator's own quit (its saves written as on any quit), else its
+        windows asked to close; SIGTERM only if it is still there after that."""
+        try:
+            if "quit" in self.actions:
+                self.send("quit")
+                if self.emu != "retroarch":
+                    end = time.time() + 4
+                    while alive(self.pid) and time.time() < end:
+                        if confirm_box(self.name, game_pids(self.pid, self.flatpak)):
+                            press_key(self.name, "Return")       # its own "Yes"
+                            break
+                        time.sleep(0.25)
+            else:
+                polite_close(self.name, game_pids(self.pid, self.flatpak))
+        except Exception as exc:  # noqa: BLE001 -- the next way still runs
+            say(f"quit: {exc}")
+        end = time.time() + QUIT_WAIT
+        while alive(self.pid) and time.time() < end:
+            time.sleep(0.25)
+        if alive(self.pid):
+            signal_all(game_pids(self.pid, self.flatpak), signal.SIGTERM)
+            end = time.time() + TERM_WAIT
+            while alive(self.pid) and time.time() < end:
+                time.sleep(0.25)
+
+    def do(self, action):
+        """Runs in a worker thread, the game going again already."""
+        toast = None
+        try:
+            if action == "save":
+                self.send("save")
+                toast = "State saved"
+            elif action == "load":
+                self.send("load")
+                toast = "State loaded"
+            elif action == "menu":
+                self.send("menu")
+            elif action == "screenshot":
+                time.sleep(0.35)           # the menu off the screen first
+                screenshot(self.name, self.title)
+                toast = "Screenshot saved in Pictures › Cachy Console"
+            elif action == "quit":
+                self.quit()
+        except Exception as exc:  # noqa: BLE001 -- said on the TV, never a crash
+            toast = f"That didn't work: {exc}"
+        if toast and self.menu:
+            self.menu.GLib.idle_add(lambda: self.menu.toast(toast) and False)
+
+    # -- the loop --
+    def opened(self):
+        self.open = True
+        self.pause()
+        if self.menu:
+            self.menu.GLib.idle_add(lambda: self.menu.show(self.title, items(self.actions))
+                                    and False)
+
+    def closed(self, action):
+        self.open = False
+        if self.menu:
+            done = threading.Event()
+            self.menu.GLib.idle_add(lambda: (self.menu.hide(), done.set()) and False)
+            done.wait(2)
+        self.resume()
+        if action != "resume":
+            threading.Thread(target=self.do, args=(action,), daemon=True).start()
+
+    def watch(self):
+        hold, nav, last_scan = Hold(), Nav(self.pads.centre), time.time()
+        try:
+            while not self.stop.is_set() and alive(self.pid):
+                now = time.time()
+                if now - last_scan > 2:
+                    self.pads.rescan()
+                    last_scan = now
+                for fd, etype, code, value in self.pads.events():
+                    now = time.monotonic()
+                    if etype == EV_KEY:
+                        hold.key(code, value, now)
+                    if not self.open:
+                        continue
+                    press = nav.feed(fd, etype, code, value, now)
+                    if press is None or self.menu is None:
+                        continue
+                    if press in ("up", "down"):
+                        self.menu.GLib.idle_add(
+                            lambda s=(-1 if press == "up" else 1): self.menu.move(s) and False)
+                    elif press == "a":
+                        got = {}
+                        ev = threading.Event()
+                        self.menu.GLib.idle_add(
+                            lambda: (got.update(a=self.menu.chosen()), ev.set()) and False)
+                        ev.wait(2)
+                        self.closed(got.get("a", "resume"))
+                    elif press in ("b", "start"):
+                        self.closed("resume")
+                if not self.open and hold.due(time.monotonic()):
+                    self.opened()
+                self.grab_when_up()
+        finally:
+            if self.paused:                     # never leave the game stopped
+                signal_all(self.paused, signal.SIGCONT)
+                self.paused = set()
+            self.pads.grab(False)
+            if self.menu:
+                self.menu.GLib.idle_add(lambda: self.menu.Gtk.main_quit() and False)
+
+
+def console_display():
+    try:
+        ach = _load("cc_achievements_gm", f"{NAME}-achievements")
+        return ach.console_display()
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def wanted(cfg=None):
+    """gamescope's display when the menu goes over games here, else None."""
+    if os.environ.get("CACHY_GAME_MENU") == "off":
+        return None
+    if cfg and str(cfg.get("GAME_MENU", "on")).lower() in ("off", "0", "false", "no"):
+        return None
+    return console_display()
+
+
+def start(pid, emu, title="", flatpak=None, log=say):
+    """The menu for a game that just started, in the background."""
+    try:
+        argv = [sys.executable, os.path.realpath(__file__), "run", "--pid", str(pid),
+                "--emu", emu, "--title", title or ""]
+        if flatpak:
+            argv += ["--flatpak", flatpak]
+        import subprocess
+        return subprocess.Popen(argv, stdin=subprocess.DEVNULL, start_new_session=True)
+    except OSError as exc:
+        log(f"the in-game menu didn't start: {exc}")
+        return None
+
+
+def cmd_run(args):
+    name = console_display()
+    if not name:
+        say("not in console mode: no menu")
+        return 0
+    menu = Menu(name)
+    gm = GameMenu(args.pid, args.emu, name, args.title, args.flatpak, menu=menu)
+
+    def stop(*_a):
+        gm.stop.set()
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGINT, stop)
+    threading.Thread(target=gm.watch, daemon=True).start()
+    menu.Gtk.main()
+    gm.stop.set()
+    if gm.paused:
+        signal_all(gm.paused, signal.SIGCONT)
+    return 0
+
+
+def cmd_bind(args):
+    got = bind(args.emu)
+    say(", ".join(sorted(got)) or "nothing: this emulator's actions aren't reached yet")
+    return 0
+
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(prog=f"{NAME}-gamemenu")
+    sub = ap.add_subparsers(dest="cmd")
+    p = sub.add_parser("run")
+    p.add_argument("--pid", type=int, required=True)
+    p.add_argument("--emu", required=True)
+    p.add_argument("--title", default="")
+    p.add_argument("--flatpak")
+    p.set_defaults(func=cmd_run)
+    p = sub.add_parser("bind", help="add the menu's keys to an emulator's hotkeys")
+    p.add_argument("emu")
+    p.set_defaults(func=cmd_bind)
+    args = ap.parse_args(argv)
+    if not getattr(args, "func", None):
+        ap.print_help()
+        return 2
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

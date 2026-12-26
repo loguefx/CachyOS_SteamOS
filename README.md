@@ -27,6 +27,18 @@ PlayStation pad, the Xbox button on an Xbox pad and Home on a Switch pad.
 | Press the guide button twice, from the desktop | Opens console mode on the TV. By default only the player-one kind of controller does this (`PRIMARY_CONTROLLER`, `GUIDE_PRIMARY_ONLY=off` lets any) |
 | Press the guide button twice with a game open on the desktop | Asks *Close all games?* first. A (✕ on PlayStation) closes them and opens console mode, B (○) goes back to the game |
 | Guide button → Power → **Switch to Desktop** | Leaves console mode |
+| Hold **Select** (View, Share, Minus) for a second in a Game Library game | Pauses the game and opens its menu: **Resume**, **Save state**, **Load state**, **Take a screenshot**, **Change controls**, **Quit to the Library** |
+
+The in-game menu works in console mode with every emulator. Save and load
+state follow the slot picked in the emulator (Dolphin, PCSX2, DuckStation,
+PPSSPP and RetroArch). Change controls opens the emulator's own
+controller-friendly menu where it has one (PCSX2, DuckStation, PPSSPP,
+RetroArch). Screenshots go to **Pictures › Cachy Console › the game**, and Quit
+closes the emulator its own way, so the save goes to the NAS as usual. A tap of
+Select still reaches the game, and EmuDeck's Select + button hotkeys keep
+working. To do this, Cachy Console adds four keys to those emulators' hotkeys:
+Page Up, Page Down, Scroll Lock and Pause. `GAME_MENU=off` in the config turns
+the menu off.
 
 **Steam's guide-button chords:** hold the guide button, then press the second
 button.

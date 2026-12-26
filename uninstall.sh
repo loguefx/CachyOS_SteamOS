@@ -45,7 +45,7 @@ for tool in cachy-console cachy-console-display cachy-console-watch \
             cachy-console-session cachy-console-pads \
             cachy-console-prompt cachy-console-compat cachy-console-splash \
             cachy-console-tray cachy-console-guide cachy-console-emudeck \
-            cachy-console-games cachy-console-controllers cachy-console-achievements \
+            cachy-console-games cachy-console-controllers cachy-console-achievements cachy-console-gamemenu \
             cachy-console-emulators; do
     if [[ -e "$BIN_DIR/$tool" ]]; then
         rm -f "$BIN_DIR/$tool"

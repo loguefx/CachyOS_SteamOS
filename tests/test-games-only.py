@@ -66,6 +66,7 @@ def main():
                             "cachy-console-shortcut", "cachy-console-controllers",
                             "cachy-console-art", "cachy-console-pads",
                             "cachy-console-display", "cachy-console-achievements",
+                            "cachy-console-gamemenu",
                             "cachy-console-emulators", "cachy-console-expansions"]))
         calls = open(log).read().splitlines() if os.path.exists(log) else []
         check("never sudo, pacman or pkexec",
